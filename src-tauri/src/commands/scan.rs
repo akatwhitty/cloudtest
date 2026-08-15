@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::process::Command;
+use tokio::process::Command as TokioCommand;
 use std::path::PathBuf;
 use tauri::{AppHandle, Emitter};
 use tauri::Manager;
@@ -64,7 +64,9 @@ pub async fn scan_library_files(
         "message": format!("Listing files in {}...", remote_path)
     }));
 
-    let output = Command::new(&rclone)
+    // A recursive lsjson over a large remote can take minutes — keep it off
+    // the async runtime so other commands stay responsive.
+    let output = TokioCommand::new(&rclone)
         .args([
             "lsjson",
             "--config", &config_path,
@@ -74,6 +76,7 @@ pub async fn scan_library_files(
             &remote_path,
         ])
         .output()
+        .await
         .map_err(|e| format!("Failed to run rclone: {}", e))?;
 
     if !output.status.success() {
@@ -113,10 +116,16 @@ pub async fn scan_library_files(
         let ext = item.name.rsplit('.').next().unwrap_or("").to_lowercase();
         let is_media = matches!(
             ext.as_str(),
-            "mkv" | "mp4" | "avi" | "mov" | "wmv" | "m4v" | "ts" | "webm" |  // video
-            "mp3" | "flac" | "aac" | "ogg" | "m4a" | "wav" | "opus" |          // audio
-            "epub" | "pdf" |                                                       // books
-            "m4b" | "aax"                                                          // audiobooks
+            // video
+            "mkv" | "mp4" | "avi" | "mov" | "wmv" | "m4v" | "ts" | "m2ts" | "mts"
+            | "webm" | "mpg" | "mpeg" | "flv" | "3gp" | "ogv" | "divx" | "vob"
+            // audio
+            | "mp3" | "flac" | "aac" | "ogg" | "oga" | "m4a" | "wav" | "opus"
+            | "wma" | "aiff" | "alac" | "ape"
+            // books
+            | "epub" | "pdf"
+            // audiobooks
+            | "m4b" | "aax" | "aa"
         );
 
         if !is_media { continue; }
@@ -237,16 +246,14 @@ pub fn parse_media_filename(filename: String) -> ParsedTitle {
         }
     }
 
-    // 3. Movie or standard title: check for Year
+    // 3. Movie or standard title: check for Year.
+    //    Use the *last* year in the name — titles like
+    //    "Blade Runner 2049 2017 1080p" carry a year inside the title itself,
+    //    and the release year is the one that follows it.
     let year = extract_year(stem);
-    let title_part = if let Some(caps) = year_regex().captures(stem) {
-        if let Some(m) = caps.get(0) {
-            &stem[..m.start()]
-        } else {
-            stem
-        }
-    } else {
-        stem
+    let title_part = match year_regex().find_iter(stem).last() {
+        Some(m) => &stem[..m.start()],
+        None => stem,
     };
 
     ParsedTitle {
@@ -259,9 +266,10 @@ pub fn parse_media_filename(filename: String) -> ParsedTitle {
 }
 
 fn extract_year(text: &str) -> Option<u32> {
+    // Last match wins — see parse_media_filename for why.
     year_regex()
-        .captures(text)
-        .and_then(|c| c.get(1))
+        .find_iter(text)
+        .last()
         .and_then(|m| m.as_str().parse().ok())
 }
 

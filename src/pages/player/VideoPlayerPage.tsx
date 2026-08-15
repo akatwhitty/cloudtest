@@ -21,13 +21,18 @@ type PlayerState = {
   error: string | null;
 };
 
-type StreamTrack = {
-  index: number;
-  codec_type: "audio" | "subtitle";
-  codec_name: string;
-  language?: string;
-  title?: string;
-  channels?: number;
+/// A libVLC track. `id` is a libVLC track id (not an ffprobe stream index) and
+/// is what player_set_audio_track / player_set_subtitle_track expect.
+type VlcTrack = {
+  id: number;
+  name: string;
+};
+
+type VlcTrackList = {
+  audio: VlcTrack[];
+  subtitle: VlcTrack[];
+  current_audio: number;
+  current_subtitle: number;
 };
 
 export function VideoPlayerPage() {
@@ -70,14 +75,59 @@ export function VideoPlayerPage() {
     error: null,
   });
 
-  // Track selection state
-  const [audioTracks, setAudioTracks] = useState<StreamTrack[]>([]);
-  const [subtitleTracks, setSubtitleTracks] = useState<StreamTrack[]>([]);
+  // Mirror of `ps` for event handlers that must not close over stale state.
+  const psRef = useRef(ps);
+  psRef.current = ps;
+
+  // Track selection state. Only populated on the native VLC path — WebKitGTK's
+  // <video> gives us no way to switch audio or subtitle tracks.
+  const [audioTracks, setAudioTracks] = useState<VlcTrack[]>([]);
+  const [subtitleTracks, setSubtitleTracks] = useState<VlcTrack[]>([]);
   const [activeAudioIndex, setActiveAudioIndex] = useState<number | null>(null);
   const [activeSubtitleIndex, setActiveSubtitleIndex] = useState<number | null>(null);
   const [showTrackMenu, setShowTrackMenu] = useState(false);
 
   // ── Start playback & resolve stream URL ────────────────────────────────────
+
+  // Where this item lives, kept so the <video> onError fallback can hand off to
+  // VLC without recomputing it.
+  const sourceRef = useRef<{ remoteRoot: string; relPath: string; startMs: number } | null>(null);
+  const vlcStartedRef = useRef(false);
+
+  const startVlcPlayback = useCallback(async () => {
+    const src = sourceRef.current;
+    if (!src || vlcStartedRef.current) return;
+    vlcStartedRef.current = true;
+    try {
+      await invoke("open_media", {
+        configPath: rcloneConfigPath,
+        remoteRoot: src.remoteRoot,
+        filePath: src.relPath,
+        startMs: src.startMs,
+      });
+      setUseHtml5Video(false);
+      setLoading(false);
+      setPs((s) => ({ ...s, error: null }));
+
+      // libVLC only knows the track list once the media is open.
+      setTimeout(() => {
+        invoke<VlcTrackList>("player_get_tracks")
+          .then((tracks) => {
+            setAudioTracks(tracks.audio);
+            setSubtitleTracks(tracks.subtitle);
+            setActiveAudioIndex(tracks.current_audio);
+            setActiveSubtitleIndex(
+              tracks.current_subtitle === -1 ? null : tracks.current_subtitle
+            );
+          })
+          .catch(() => {});
+      }, 1500);
+    } catch (err) {
+      vlcStartedRef.current = false;
+      setPs((s) => ({ ...s, error: String(err), buffering: false }));
+      setLoading(false);
+    }
+  }, [rcloneConfigPath]);
 
   useEffect(() => {
     if (!item) return;
@@ -102,6 +152,9 @@ export function VideoPlayerPage() {
     const existing = watchProgress[item.id];
     const startMs = Math.round((resumeAt ?? existing?.position ?? 0) * 1000);
 
+    sourceRef.current = { remoteRoot: matchingRoot, relPath, startMs };
+    vlcStartedRef.current = false;
+
     // Get HTTP stream session URL for flicker-free HTML5 video playback
     invoke<{ file_url: string }>("start_stream_session", {
       configPath: rcloneConfigPath,
@@ -112,64 +165,49 @@ export function VideoPlayerPage() {
       .then((res) => {
         setStreamUrl(res.file_url);
         setLoading(false);
-
-        // Fetch stream tracks via ffprobe
-        invoke<{ streams: any[] }>("get_media_info", { fileUrl: res.file_url })
-          .then((info) => {
-            if (info?.streams) {
-              const audios: StreamTrack[] = [];
-              const subs: StreamTrack[] = [];
-
-              info.streams.forEach((st: any) => {
-                if (st.codec_type === "audio") {
-                  audios.push({
-                    index: st.index,
-                    codec_type: "audio",
-                    codec_name: st.codec_name,
-                    language: st.tags?.language ?? st.tags?.LANG,
-                    title: st.tags?.title ?? st.tags?.handler_name,
-                    channels: st.channels,
-                  });
-                } else if (st.codec_type === "subtitle") {
-                  subs.push({
-                    index: st.index,
-                    codec_type: "subtitle",
-                    codec_name: st.codec_name,
-                    language: st.tags?.language ?? st.tags?.LANG,
-                    title: st.tags?.title ?? st.tags?.handler_name,
-                  });
-                }
-              });
-
-              setAudioTracks(audios);
-              setSubtitleTracks(subs);
-              if (audios.length > 0) setActiveAudioIndex(audios[0].index);
-            }
-          })
-          .catch(() => {});
       })
-      .catch((e) => {
-        // Fallback to native VLC player if HTTP stream failed
-        invoke("open_media", {
-          configPath: rcloneConfigPath,
-          remoteRoot: matchingRoot,
-          filePath: relPath,
-          startMs,
-        })
-          .then(() => {
-            setUseHtml5Video(false);
-            setLoading(false);
-          })
-          .catch((err) => {
-            setPs((s) => ({ ...s, error: String(err), buffering: false }));
-            setLoading(false);
-          });
+      .catch(() => {
+        // HTTP stream unavailable — hand straight off to native VLC.
+        void startVlcPlayback();
       });
 
     return () => {
       invoke("player_stop").catch(() => {});
     };
   }, [item?.id]);
+
+  // ── Native VLC playback events (only active on the VLC path) ───────────────
+
+  useEffect(() => {
+    if (useHtml5Video) return;
+
+    const unlisteners: Array<() => void> = [];
+
+    listen<{ time_ms: number; duration_ms: number }>("vlc:time", (ev) => {
+      const timeS = ev.payload.time_ms / 1000;
+      const durS = ev.payload.duration_ms / 1000;
+      currentTimeRef.current = timeS;
+      if (durS > 0) durationRef.current = durS;
+      setPs((s) => ({
+        ...s,
+        currentTime: timeS,
+        duration: durS > 0 ? durS : s.duration,
+      }));
+    }).then((fn) => unlisteners.push(fn));
+
+    listen<{ playing: boolean; buffering: boolean; ended: boolean }>("vlc:state", (ev) => {
+      const { playing, buffering, ended } = ev.payload;
+      setPs((s) => ({ ...s, playing, buffering, ...(ended ? { playing: false } : {}) }));
+    }).then((fn) => unlisteners.push(fn));
+
+    listen<{ message: string }>("vlc:error", (ev) => {
+      setPs((s) => ({ ...s, error: ev.payload.message, buffering: false }));
+    }).then((fn) => unlisteners.push(fn));
+
+    return () => {
+      unlisteners.forEach((fn) => fn());
+    };
+  }, [useHtml5Video]);
 
   // ── HTML5 Video Handlers ───────────────────────────────────────────────────
 
@@ -199,18 +237,18 @@ export function VideoPlayerPage() {
 
   // ── Track Selector ─────────────────────────────────────────────────────────
 
-  const handleSelectAudioTrack = (index: number) => {
-    setActiveAudioIndex(index);
-    invoke("player_set_audio_track", { trackId: index }).catch(() => {});
+  const handleSelectAudioTrack = (trackId: number) => {
+    setActiveAudioIndex(trackId);
+    invoke("player_set_audio_track", { trackId }).catch((e) =>
+      setPs((s) => ({ ...s, error: `Could not switch audio track: ${e}` }))
+    );
   };
 
-  const handleSelectSubtitleTrack = (index: number | null) => {
-    setActiveSubtitleIndex(index);
-    if (index === null) {
-      invoke("player_set_subtitle_track", { trackId: -1 }).catch(() => {});
-    } else {
-      invoke("player_set_subtitle_track", { trackId: index }).catch(() => {});
-    }
+  const handleSelectSubtitleTrack = (trackId: number | null) => {
+    setActiveSubtitleIndex(trackId);
+    invoke("player_set_subtitle_track", { trackId: trackId ?? -1 }).catch((e) =>
+      setPs((s) => ({ ...s, error: `Could not switch subtitles: ${e}` }))
+    );
   };
 
   // ── Progress saving every 10 s ──────────────────────────────────────────────
@@ -339,6 +377,58 @@ export function VideoPlayerPage() {
     [useHtml5Video]
   );
 
+  // ── Keyboard shortcuts ──────────────────────────────────────────────────────
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      // Don't hijack typing in a field (there are none today, but the player
+      // is a full-screen surface and this is cheap insurance).
+      const target = e.target as HTMLElement | null;
+      if (target && /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName)) return;
+
+      switch (e.key) {
+        case " ":
+        case "k":
+        case "K":
+          e.preventDefault();
+          togglePlay();
+          break;
+        case "ArrowRight":
+          e.preventDefault();
+          skipBy(10);
+          break;
+        case "ArrowLeft":
+          e.preventDefault();
+          skipBy(-10);
+          break;
+        case "f":
+        case "F":
+          e.preventDefault();
+          toggleFullscreen();
+          break;
+        case "m":
+        case "M":
+          e.preventDefault();
+          setVolume(psRef.current.volume, !psRef.current.muted);
+          break;
+        case "Escape":
+          if (document.fullscreenElement) {
+            document.exitFullscreen().catch(() => {});
+            setPs((s) => ({ ...s, fullscreen: false }));
+          } else {
+            handleBack();
+          }
+          break;
+        default:
+          return;
+      }
+      showControlsTemp();
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [togglePlay, skipBy, toggleFullscreen, setVolume, handleBack, showControlsTemp]);
+
   const formatTime = (s: number) => {
     if (!s || isNaN(s)) return "0:00";
     const h = Math.floor(s / 3600);
@@ -377,7 +467,11 @@ export function VideoPlayerPage() {
           onWaiting={() => setPs((s) => ({ ...s, buffering: true }))}
           onPlaying={() => setPs((s) => ({ ...s, buffering: false, playing: true }))}
           onPause={() => setPs((s) => ({ ...s, playing: false }))}
-          onError={() => setUseHtml5Video(false)}
+          onError={() => {
+            // Codec the webview can't decode (HEVC, AC3/DTS…) — hand off to VLC.
+            setStreamUrl(null);
+            void startVlcPlayback();
+          }}
         />
       )}
 
@@ -476,16 +570,15 @@ export function VideoPlayerPage() {
                           <div className="flex flex-col gap-1 max-h-32 overflow-y-auto">
                             {audioTracks.map((tr) => (
                               <button
-                                key={tr.index}
-                                onClick={() => handleSelectAudioTrack(tr.index)}
+                                key={tr.id}
+                                onClick={() => handleSelectAudioTrack(tr.id)}
                                 className={`text-left text-xs px-2.5 py-1.5 rounded-md flex items-center justify-between transition-colors ${
-                                  activeAudioIndex === tr.index
+                                  activeAudioIndex === tr.id
                                     ? "bg-accent/20 text-accent font-medium"
                                     : "hover:bg-white/5 text-white/80"
                                 }`}
                               >
-                                <span>{tr.language?.toUpperCase() || tr.title || `Track ${tr.index}`}</span>
-                                <span className="text-[10px] text-white/40">{tr.codec_name}</span>
+                                <span>{tr.name || `Track ${tr.id}`}</span>
                               </button>
                             ))}
                           </div>
@@ -507,20 +600,21 @@ export function VideoPlayerPage() {
                             >
                               Off
                             </button>
-                            {subtitleTracks.map((tr) => (
-                              <button
-                                key={tr.index}
-                                onClick={() => handleSelectSubtitleTrack(tr.index)}
-                                className={`text-left text-xs px-2.5 py-1.5 rounded-md flex items-center justify-between transition-colors ${
-                                  activeSubtitleIndex === tr.index
-                                    ? "bg-accent/20 text-accent font-medium"
-                                    : "hover:bg-white/5 text-white/80"
-                                }`}
-                              >
-                                <span>{tr.language?.toUpperCase() || tr.title || `Subtitle ${tr.index}`}</span>
-                                <span className="text-[10px] text-white/40">{tr.codec_name}</span>
-                              </button>
-                            ))}
+                            {subtitleTracks
+                              .filter((tr) => tr.id !== -1)
+                              .map((tr) => (
+                                <button
+                                  key={tr.id}
+                                  onClick={() => handleSelectSubtitleTrack(tr.id)}
+                                  className={`text-left text-xs px-2.5 py-1.5 rounded-md flex items-center justify-between transition-colors ${
+                                    activeSubtitleIndex === tr.id
+                                      ? "bg-accent/20 text-accent font-medium"
+                                      : "hover:bg-white/5 text-white/80"
+                                  }`}
+                                >
+                                  <span>{tr.name || `Subtitle ${tr.id}`}</span>
+                                </button>
+                              ))}
                           </div>
                         </div>
                       )}

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, useCallback } from "react";
 import { motion } from "framer-motion";
 import {
   Play, Pause, SkipBack, SkipForward, Volume2, VolumeX,
-  ChevronDown, Music, Loader2, Disc,
+  ChevronDown, Disc, Loader2,
 } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { useAppStore, type MediaItem } from "../../store/appStore";
@@ -26,7 +26,6 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, onClose
   const [volume, setVolume] = useState(1);
   const [muted, setMuted] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [expanded, setExpanded] = useState(false);
 
   const currentTrack = playlist[currentIndex] ?? null;
 
@@ -55,36 +54,83 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, onClose
     [rcloneConfigPath, libraries]
   );
 
-  // Load stream URL when track index changes
+  // Global unmount cleanup: STOP playback immediately when closed
+  useEffect(() => {
+    return () => {
+      if (audioRef.current) {
+        audioRef.current.pause();
+        audioRef.current.src = "";
+        audioRef.current = null;
+      }
+    };
+  }, []);
+
+  // Track playback effect
   useEffect(() => {
     if (!currentTrack) return;
 
     let mounted = true;
-    if (audioRef.current) {
-      audioRef.current.pause();
-      audioRef.current.src = "";
+
+    // Reuse or create single HTMLAudioElement instance
+    if (!audioRef.current) {
+      audioRef.current = new Audio();
     }
+    const audio = audioRef.current;
+    audio.pause();
 
     setLoading(true);
     setCurrentTime(0);
     setDuration(0);
     setError(null);
 
-    // Restore saved progress if audio / audiobook
     const saved = watchProgress[currentTrack.id];
     const initialPos = saved?.position ?? 0;
+
+    // Attach event listeners directly to the persistent audio element
+    const onTimeUpdate = () => {
+      if (mounted) setCurrentTime(audio.currentTime);
+    };
+    const onLoadedMetadata = () => {
+      if (!mounted) return;
+      setDuration(audio.duration);
+      if (initialPos > 5 && initialPos < audio.duration - 5) {
+        audio.currentTime = initialPos;
+      }
+    };
+    const onEnded = () => {
+      if (!mounted) return;
+      setPlaying(false);
+      updateWatchProgress({
+        itemId: currentTrack.id,
+        position: audio.duration,
+        duration: audio.duration,
+        completed: true,
+        lastWatchedAt: Date.now(),
+      });
+      if (currentIndex < playlist.length - 1) {
+        setCurrentIndex((i) => i + 1);
+      }
+    };
+    const onError = (e: Event) => {
+      if (!mounted) return;
+      const err = (e.target as HTMLAudioElement)?.error;
+      console.error("Audio playback error:", err);
+      setError(`Playback error: ${err?.message || "Unsupported format"}`);
+      setLoading(false);
+      setPlaying(false);
+    };
+
+    audio.addEventListener("timeupdate", onTimeUpdate);
+    audio.addEventListener("loadedmetadata", onLoadedMetadata);
+    audio.addEventListener("ended", onEnded);
+    audio.addEventListener("error", onError);
 
     getStreamUrlForTrack(currentTrack)
       .then((url) => {
         if (!mounted) return;
         setCurrentUrl(url);
-
-        if (!audioRef.current) audioRef.current = new Audio();
-        const audio = audioRef.current;
         audio.src = url;
         audio.volume = muted ? 0 : volume;
-
-        if (initialPos > 5) audio.currentTime = initialPos;
 
         audio
           .play()
@@ -96,66 +142,28 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, onClose
           })
           .catch((err) => {
             if (mounted) {
-              console.warn("Autoplay blocked or error:", err);
+              console.warn("Autoplay error or blocked:", err);
               setLoading(false);
             }
           });
       })
       .catch((e) => {
         if (!mounted) return;
-        console.error("Audio stream URL error:", e);
+        console.error("Audio stream URL fetch error:", e);
         setError(`Stream failed: ${e instanceof Error ? e.message : String(e)}`);
         setLoading(false);
       });
 
     return () => {
       mounted = false;
-    };
-  }, [currentIndex, currentTrack?.id]);
-
-  // Event listeners on HTML5 Audio
-  useEffect(() => {
-    const audio = audioRef.current;
-    if (!audio) return;
-
-    const onTimeUpdate = () => setCurrentTime(audio.currentTime);
-    const onDurationChange = () => setDuration(audio.duration);
-    const onEnded = () => {
-      setPlaying(false);
-      if (currentTrack) {
-        updateWatchProgress({
-          itemId: currentTrack.id,
-          position: audio.duration,
-          duration: audio.duration,
-          completed: true,
-          lastWatchedAt: Date.now(),
-        });
-      }
-      if (currentIndex < playlist.length - 1) {
-        setCurrentIndex((i) => i + 1);
-      }
-    };
-    const onError = (e: Event) => {
-      const err = (e.target as HTMLAudioElement)?.error;
-      console.error("Audio player error:", err);
-      setError(`Playback error: ${err?.message || "Format unsupported"}`);
-      setLoading(false);
-    };
-
-    audio.addEventListener("timeupdate", onTimeUpdate);
-    audio.addEventListener("durationchange", onDurationChange);
-    audio.addEventListener("ended", onEnded);
-    audio.addEventListener("error", onError);
-
-    return () => {
       audio.removeEventListener("timeupdate", onTimeUpdate);
-      audio.removeEventListener("durationchange", onDurationChange);
+      audio.removeEventListener("loadedmetadata", onLoadedMetadata);
       audio.removeEventListener("ended", onEnded);
       audio.removeEventListener("error", onError);
     };
   }, [currentIndex, currentTrack?.id]);
 
-  // Save listen progress periodically
+  // Periodic progress persistence
   useEffect(() => {
     if (!currentTrack) return;
     const interval = setInterval(() => {
@@ -168,7 +176,7 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, onClose
           lastWatchedAt: Date.now(),
         });
       }
-    }, 10000);
+    }, 5000);
     return () => clearInterval(interval);
   }, [currentTrack?.id, duration]);
 
@@ -239,51 +247,57 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, onClose
 
         {/* Center Controls & Seek Bar */}
         <div className="flex-1 max-w-2xl flex flex-col items-center gap-1.5">
-          <div className="flex items-center gap-4">
-            <button
-              onClick={() => setCurrentIndex((i) => Math.max(0, i - 1))}
-              disabled={currentIndex === 0}
-              className="text-white/60 hover:text-white disabled:opacity-30 transition-colors"
-            >
-              <SkipBack size={18} />
-            </button>
-            <button
-              onClick={togglePlay}
-              disabled={loading}
-              className="w-9 h-9 rounded-full bg-accent text-black flex items-center justify-center hover:scale-105 transition-transform"
-            >
-              {loading ? (
-                <Loader2 size={18} className="animate-spin text-black" />
-              ) : playing ? (
-                <Pause size={18} className="fill-black" />
-              ) : (
-                <Play size={18} className="fill-black ml-0.5" />
-              )}
-            </button>
-            <button
-              onClick={() => setCurrentIndex((i) => Math.min(playlist.length - 1, i + 1))}
-              disabled={currentIndex === playlist.length - 1}
-              className="text-white/60 hover:text-white disabled:opacity-30 transition-colors"
-            >
-              <SkipForward size={18} />
-            </button>
-          </div>
+          {error ? (
+            <p className="text-xs font-body text-danger">{error}</p>
+          ) : (
+            <>
+              <div className="flex items-center gap-4">
+                <button
+                  onClick={() => setCurrentIndex((i) => Math.max(0, i - 1))}
+                  disabled={currentIndex === 0}
+                  className="text-white/60 hover:text-white disabled:opacity-30 transition-colors"
+                >
+                  <SkipBack size={18} />
+                </button>
+                <button
+                  onClick={togglePlay}
+                  disabled={loading}
+                  className="w-9 h-9 rounded-full bg-accent text-black flex items-center justify-center hover:scale-105 transition-transform"
+                >
+                  {loading ? (
+                    <Loader2 size={18} className="animate-spin text-black" />
+                  ) : playing ? (
+                    <Pause size={18} className="fill-black" />
+                  ) : (
+                    <Play size={18} className="fill-black ml-0.5" />
+                  )}
+                </button>
+                <button
+                  onClick={() => setCurrentIndex((i) => Math.min(playlist.length - 1, i + 1))}
+                  disabled={currentIndex === playlist.length - 1}
+                  className="text-white/60 hover:text-white disabled:opacity-30 transition-colors"
+                >
+                  <SkipForward size={18} />
+                </button>
+              </div>
 
-          <div className="w-full flex items-center gap-3">
-            <span className="text-[11px] font-mono text-white/50">{formatTime(currentTime)}</span>
-            <input
-              type="range"
-              min={0}
-              max={duration || 100}
-              value={currentTime}
-              onChange={(e) => handleSeek(parseFloat(e.target.value))}
-              className="flex-1 h-1 appearance-none rounded-full cursor-pointer bg-white/20"
-              style={{
-                background: `linear-gradient(to right, #E8A020 ${progressPct}%, rgba(255,255,255,0.2) ${progressPct}%)`,
-              }}
-            />
-            <span className="text-[11px] font-mono text-white/50">{formatTime(duration)}</span>
-          </div>
+              <div className="w-full flex items-center gap-3">
+                <span className="text-[11px] font-mono text-white/50">{formatTime(currentTime)}</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={duration || 100}
+                  value={currentTime}
+                  onChange={(e) => handleSeek(parseFloat(e.target.value))}
+                  className="flex-1 h-1 appearance-none rounded-full cursor-pointer bg-white/20"
+                  style={{
+                    background: `linear-gradient(to right, #E8A020 ${progressPct}%, rgba(255,255,255,0.2) ${progressPct}%)`,
+                  }}
+                />
+                <span className="text-[11px] font-mono text-white/50">{formatTime(duration)}</span>
+              </div>
+            </>
+          )}
         </div>
 
         {/* Right Volume & Close */}
@@ -302,7 +316,15 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, onClose
               className="w-16 h-1 appearance-none bg-white/20 rounded-full cursor-pointer"
             />
           </div>
-          <button onClick={onClose} className="p-1 rounded hover:bg-white/10 text-white/50 hover:text-white transition-colors">
+          <button
+            onClick={() => {
+              if (audioRef.current) {
+                audioRef.current.pause();
+              }
+              onClose();
+            }}
+            className="p-1 rounded hover:bg-white/10 text-white/50 hover:text-white transition-colors"
+          >
             <ChevronDown size={20} />
           </button>
         </div>

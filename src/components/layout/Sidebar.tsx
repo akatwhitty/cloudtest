@@ -1,8 +1,10 @@
+import { useEffect, useState } from "react";
 import { NavLink, useNavigate } from "react-router-dom";
 import {
   Home, Film, Tv, Music, BookOpen, Headphones,
   Shield, Settings, RefreshCw, Cloud, CloudOff, Lock,
 } from "lucide-react";
+import { getVersion } from "@tauri-apps/api/app";
 import { useAppStore } from "../../store/appStore";
 import { scanAllLibraries } from "../../lib/scanner";
 
@@ -21,6 +23,12 @@ export function Sidebar() {
     libraries, adultSettings, scanState, googleAccount, resetConfig,
   } = useAppStore();
   const navigate = useNavigate();
+
+  // Read from tauri.conf.json so the badge can never drift from the real build.
+  const [version, setVersion] = useState("");
+  useEffect(() => {
+    getVersion().then(setVersion).catch(() => {});
+  }, []);
 
   const configuredTypes = new Set(libraries.map((l) => l.type));
   const isScanning = scanState.status === "scanning";
@@ -109,7 +117,7 @@ export function Sidebar() {
 
         <div className="pt-2 px-3 text-center border-t border-white/5">
           <span className="font-mono text-[11px] font-bold text-accent/80 bg-accent/10 px-2 py-0.5 rounded-full border border-accent/20">
-            v0.2.1
+            v{version || "—"}
           </span>
         </div>
       </div>

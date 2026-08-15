@@ -11,6 +11,7 @@ import {
   type RcloneRemote,
 } from "../store/appStore";
 import { useToastStore } from "../store/toastStore";
+import { hashPin } from "../lib/pin";
 import {
   startGoogleSignIn,
   exchangeOAuthCode,
@@ -20,7 +21,7 @@ import {
 } from "../lib/sync";
 import { RemoteBrowser } from "../components/common/RemoteBrowser";
 
-type SettingsSection = "libraries" | "apikeys" | "sync";
+type SettingsSection = "libraries" | "apikeys" | "adult" | "sync";
 
 const LIBRARY_TYPES: { value: LibraryType; label: string }[] = [
   { value: "movies", label: "Movies" },
@@ -41,6 +42,7 @@ export function SettingsPage() {
     remotes,
     googleAccount,
     syncState,
+    adultSettings,
     setTmdbApiKey,
     setThePornDbApiKey,
     setGoogleClientId,
@@ -48,10 +50,13 @@ export function SettingsPage() {
     removeLibrary,
     updateLibrary,
     setGoogleAccount,
+    setAdultPin,
+    setAdultHidden,
+    clearAdultPin,
   } = useAppStore();
 
   const [section, setSection] = useState<SettingsSection>("libraries");
-  const [version, setVersion] = useState("0.2.1");
+  const [version, setVersion] = useState("");
 
   // Form states
   const [tmdbInput, setTmdbInput] = useState(tmdbApiKey);
@@ -66,13 +71,17 @@ export function SettingsPage() {
   // Remote browser modal state
   const [showBrowserFor, setShowBrowserFor] = useState<{ mode: "new" | "edit"; pathIndex: number } | null>(null);
 
+  // Adult PIN form state
+  const [pinInput, setPinInput] = useState("");
+  const [pinConfirm, setPinConfirm] = useState("");
+
   // Sync state
   const [syncMsg, setSyncMsg] = useState("");
   const [oauthState, setOauthState] = useState<"idle" | "waiting" | "exchanging" | "error">("idle");
   const [oauthError, setOauthError] = useState("");
 
   useEffect(() => {
-    getVersion().then(setVersion).catch(() => setVersion("0.2.1"));
+    getVersion().then(setVersion).catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -170,6 +179,32 @@ export function SettingsPage() {
     setTimeout(() => setSyncMsg(""), 4000);
   };
 
+  const handleSetPin = async () => {
+    const pin = pinInput.trim();
+    const confirmPin = pinConfirm.trim();
+
+    if (!/^\d+$/.test(pin) || ![4, 5, 6].includes(pin.length)) {
+      useToastStore.getState().addToast("PIN must be 4, 5 or 6 digits", "error");
+      return;
+    }
+    if (pin !== confirmPin) {
+      useToastStore.getState().addToast("PINs do not match", "error");
+      return;
+    }
+
+    setAdultPin(await hashPin(pin), pin.length as 4 | 5 | 6);
+    setPinInput("");
+    setPinConfirm("");
+    useToastStore.getState().addToast("Adult PIN set — the library is now locked", "success");
+  };
+
+  const handleClearPin = () => {
+    clearAdultPin();
+    setPinInput("");
+    setPinConfirm("");
+    useToastStore.getState().addToast("Adult PIN removed", "info");
+  };
+
   const handleGoogleSignIn = async () => {
     setOauthState("waiting");
     setOauthError("");
@@ -219,6 +254,14 @@ export function SettingsPage() {
             <Key size={16} /> API Keys & Client ID
           </button>
           <button
+            onClick={() => setSection("adult")}
+            className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg font-body text-sm transition-colors ${
+              section === "adult" ? "bg-panel text-accent font-semibold" : "text-subtle hover:text-text"
+            }`}
+          >
+            <Shield size={16} /> Adult & Privacy
+          </button>
+          <button
             onClick={() => setSection("sync")}
             className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg font-body text-sm transition-colors ${
               section === "sync" ? "bg-panel text-accent font-semibold" : "text-subtle hover:text-text"
@@ -229,7 +272,7 @@ export function SettingsPage() {
         </nav>
 
         <div className="mt-auto pt-4 border-t border-border">
-          <span className="font-mono text-xs text-subtle">RcloneFlix v{version}</span>
+          <span className="font-mono text-xs text-subtle">RcloneFlix v{version || "—"}</span>
         </div>
       </div>
 
@@ -513,6 +556,109 @@ export function SettingsPage() {
                 {savedApiKeys ? <Check size={16} /> : <Save size={16} />}
                 {savedApiKeys ? "Saved!" : "Save Credentials"}
               </button>
+            </div>
+          </div>
+        )}
+
+        {/* Adult & Privacy */}
+        {section === "adult" && (
+          <div className="max-w-xl space-y-6">
+            <div>
+              <h2 className="font-display text-3xl text-bright tracking-wide">ADULT &amp; PRIVACY</h2>
+              <p className="text-subtle font-body text-sm mt-1">
+                Lock the Adult library behind a PIN and hide it from the sidebar.
+              </p>
+            </div>
+
+            <div className="bg-panel border border-border rounded-xl p-4 flex items-center justify-between">
+              <div className="pr-4">
+                <p className="font-heading font-semibold text-white text-sm flex items-center gap-2">
+                  {adultSettings.pinEnabled ? (
+                    <>
+                      <Lock size={14} className="text-teal" /> PIN protection is on
+                    </>
+                  ) : (
+                    <>
+                      <EyeOff size={14} className="text-subtle" /> No PIN set
+                    </>
+                  )}
+                </p>
+                <p className="text-subtle font-body text-xs mt-1">
+                  {adultSettings.pinEnabled
+                    ? `${adultSettings.pinLength}-digit PIN required to open the Adult library.`
+                    : "The Adult library opens without a prompt."}
+                </p>
+              </div>
+              {adultSettings.pinEnabled && (
+                <button onClick={handleClearPin} className="btn-secondary text-xs py-1.5 px-3 text-danger border-danger/30 flex-shrink-0">
+                  Remove PIN
+                </button>
+              )}
+            </div>
+
+            <div className="space-y-4">
+              <div>
+                <label className="text-sm font-heading font-medium text-white mb-1.5 block">
+                  {adultSettings.pinEnabled ? "New PIN" : "Set PIN"} (4–6 digits)
+                </label>
+                <input
+                  type="password"
+                  inputMode="numeric"
+                  maxLength={6}
+                  value={pinInput}
+                  onChange={(e) => setPinInput(e.target.value.replace(/\D/g, ""))}
+                  placeholder="••••"
+                  className="input-field font-mono text-sm tracking-widest"
+                />
+              </div>
+              <div>
+                <label className="text-sm font-heading font-medium text-white mb-1.5 block">Confirm PIN</label>
+                <input
+                  type="password"
+                  inputMode="numeric"
+                  maxLength={6}
+                  value={pinConfirm}
+                  onChange={(e) => setPinConfirm(e.target.value.replace(/\D/g, ""))}
+                  placeholder="••••"
+                  className="input-field font-mono text-sm tracking-widest"
+                />
+              </div>
+              <button onClick={handleSetPin} className="btn-primary text-xs py-2 px-5 flex items-center gap-1.5">
+                <Lock size={14} />
+                {adultSettings.pinEnabled ? "Change PIN" : "Enable PIN"}
+              </button>
+            </div>
+
+            <div className="bg-panel border border-border rounded-xl p-4 flex items-center justify-between">
+              <div className="pr-4">
+                <p className="font-heading font-semibold text-white text-sm">Hide from sidebar</p>
+                <p className="text-subtle font-body text-xs mt-1">
+                  Removes the Adult entry from navigation and the home screen rows.
+                </p>
+              </div>
+              <button
+                onClick={() => setAdultHidden(!adultSettings.hidden)}
+                role="switch"
+                aria-checked={adultSettings.hidden}
+                className={`w-12 h-6 rounded-full flex-shrink-0 transition-colors relative ${
+                  adultSettings.hidden ? "bg-accent" : "bg-muted"
+                }`}
+              >
+                <span
+                  className={`absolute top-1 w-4 h-4 rounded-full bg-white transition-all ${
+                    adultSettings.hidden ? "left-7" : "left-1"
+                  }`}
+                />
+              </button>
+            </div>
+
+            <div className="flex items-start gap-2 text-xs text-subtle font-body bg-white/5 border border-white/10 rounded-lg p-3">
+              <AlertCircle size={14} className="flex-shrink-0 mt-0.5 text-accent" />
+              <span>
+                This is a casual deterrent, not real access control — the PIN hash is stored on
+                this machine and anyone with filesystem access can clear it. Don't rely on it to
+                protect sensitive material.
+              </span>
             </div>
           </div>
         )}

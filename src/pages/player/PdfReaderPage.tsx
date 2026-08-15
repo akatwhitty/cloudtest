@@ -84,31 +84,52 @@ export function PdfReaderPage() {
       });
   }, [streamUrl]);
 
-  // Render page
+  // Render page. pdf.js throws if two render tasks share a canvas, so the
+  // previous task is cancelled before a new page or zoom level starts.
+  const renderTaskRef = useRef<{ cancel: () => void } | null>(null);
+
   useEffect(() => {
     const pdf = pdfRef.current;
     const canvas = canvasRef.current;
     if (!pdf || !canvas || loading) return;
 
+    let cancelled = false;
+    renderTaskRef.current?.cancel();
     setRendering(true);
-    pdf.getPage(currentPage).then((page) => {
-      const viewport = page.getViewport({ scale });
-      canvas.width = viewport.width;
-      canvas.height = viewport.height;
-      const ctx = canvas.getContext("2d")!;
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
-      return page.render({ canvasContext: ctx, viewport }).promise;
-    }).then(() => {
-      setRendering(false);
-      // Save progress
-      updateWatchProgress({
-        itemId: item.id,
-        position: currentPage,
-        duration: totalPages,
-        completed: currentPage >= totalPages,
-        lastWatchedAt: Date.now(),
+
+    pdf
+      .getPage(currentPage)
+      .then((page) => {
+        if (cancelled) return;
+        const viewport = page.getViewport({ scale });
+        canvas.width = viewport.width;
+        canvas.height = viewport.height;
+        const ctx = canvas.getContext("2d")!;
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        const task = page.render({ canvasContext: ctx, viewport });
+        renderTaskRef.current = task;
+        return task.promise;
+      })
+      .then(() => {
+        if (cancelled) return;
+        renderTaskRef.current = null;
+        setRendering(false);
+        updateWatchProgress({
+          itemId: item.id,
+          position: currentPage,
+          duration: totalPages,
+          completed: currentPage >= totalPages,
+          lastWatchedAt: Date.now(),
+        });
+      })
+      .catch(() => {
+        // A cancelled task rejects — that's expected, not an error.
+        if (!cancelled) setRendering(false);
       });
-    }).catch(() => setRendering(false));
+
+    return () => {
+      cancelled = true;
+    };
   }, [currentPage, scale, loading]);
 
   const goTo = (page: number) => {

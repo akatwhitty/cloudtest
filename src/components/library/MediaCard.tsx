@@ -2,7 +2,8 @@ import { memo, useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { Play, MoreVertical, Wrench, CheckCircle2, Clock } from "lucide-react";
 import { useNavigate } from "react-router-dom";
-import { useAppStore, type MediaItem, type WatchProgress } from "../../store/appStore";
+import { type MediaItem, type WatchProgress } from "../../store/appStore";
+import { FixMatchModal } from "./FixMatchModal";
 
 type Props = {
   item: MediaItem;
@@ -36,12 +37,18 @@ function ProgressBar({ progress }: { progress: WatchProgress }) {
 export const MediaCard = memo(function MediaCard({ item, progress, onPlay, onFixMatch, index = 0 }: Props) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [imgError, setImgError] = useState(false);
+  const [showFixMatch, setShowFixMatch] = useState(false);
   const colorClass = PLACEHOLDER_COLORS[index % PLACEHOLDER_COLORS.length];
   const isLowConfidence = item.metadataConfidence === "low";
   const navigate = useNavigate();
-  // Scoped selectors so this card only re-renders when these specific
-  // values change — not on every unrelated store update (scan progress,
-  // other items' watch progress, adult unlock, etc.)
+
+  // Callers may supply their own handler; otherwise the card owns the modal so
+  // the menu entry is never a dead end.
+  const openFixMatch = (mediaItem: MediaItem) => {
+    if (onFixMatch) onFixMatch(mediaItem);
+    else setShowFixMatch(true);
+  };
+
   // Determine play route based on file extension and library type
   const handlePlay = (mediaItem: MediaItem) => {
     if (onPlay) { onPlay(mediaItem); return; }
@@ -149,7 +156,7 @@ export const MediaCard = memo(function MediaCard({ item, progress, onPlay, onFix
                 </button>
                 {progress && !progress.completed && (
                   <button
-                    onClick={() => setMenuOpen(false)}
+                    onClick={() => { handlePlay(item); setMenuOpen(false); }}
                     className="flex items-center gap-2.5 w-full px-4 py-3 text-text hover:bg-muted text-sm font-body transition-colors"
                   >
                     <Clock size={14} />
@@ -158,7 +165,7 @@ export const MediaCard = memo(function MediaCard({ item, progress, onPlay, onFix
                 )}
                 <div className="border-t border-border" />
                 <button
-                  onClick={() => { onFixMatch?.(item); setMenuOpen(false); }}
+                  onClick={() => { setMenuOpen(false); openFixMatch(item); }}
                   className="flex items-center gap-2.5 w-full px-4 py-3 text-subtle hover:text-text hover:bg-muted text-sm font-body transition-colors"
                 >
                   <Wrench size={14} />
@@ -187,6 +194,10 @@ export const MediaCard = memo(function MediaCard({ item, progress, onPlay, onFix
           {item.author && <span>{item.author}</span>}
         </p>
       </div>
+
+      {showFixMatch && (
+        <FixMatchModal item={item} onClose={() => setShowFixMatch(false)} />
+      )}
     </motion.div>
   );
 });

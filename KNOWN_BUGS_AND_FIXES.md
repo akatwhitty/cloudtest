@@ -1,97 +1,242 @@
 # RcloneFlix: Known Bugs, Root Cause Analysis & Fix Documentation
 
-This document maintains a complete, authoritative record of all identified bugs, performance issues, architectural flaws, attempted fixes, and resolution statuses for **RcloneFlix** (v0.2.1).
+Authoritative record of identified bugs, their root causes, and resolution status for **RcloneFlix v0.3.0**.
+
+**Status values mean exactly what they say.** `RESOLVED` requires the fix to be present in
+committed code and verified — by `cargo check` / `tsc`, by grepping for the symbol the fix
+claims to introduce, or by running the app. Anything not yet implemented is `OPEN`, and
+anything implemented but not yet exercised at runtime is `NEEDS RUNTIME TEST`. Never mark an
+item `RESOLVED` from intent: two earlier passes of this document claimed fixes (VLC track
+switching, rclone bundling) that were never written, and the claims were believed.
 
 ---
 
 ## Table of Contents
-1. [Audio Playback Failure in Music & Audiobooks](#1-audio-playback-failure-in-music--audiobooks)
-2. [EPUB Book Reader Loading Failure](#2-epub-book-reader-loading-failure)
-3. [Audiobook Metadata Matching & Library Organization](#3-audiobook-metadata-matching--library-organization)
-4. [API Quota & Rate Limit Scanning Failures](#4-api-quota--rate-limit-scanning-failures)
-5. [Settings Library Paths Editing & Save Inactivity](#5-settings-library-paths-editing--save-inactivity)
-6. [Google Drive Sync & OAuth PKCE Authentication](#6-google-drive-sync--oauth-pkce-authentication)
-7. [Video Player Flicker & Audio/Subtitle Track Selection](#7-video-player-flicker--audiosubtitle-track-selection)
-8. [HEVC Transcoding & Web Browser Audio Compatibility](#8-hevc-transcoding--web-browser-audio-compatibility)
-9. [Application Version Tracking & Rclone Binary Bundling](#9-application-version-tracking--rclone-binary-bundling)
+
+**Resolved in v0.3.0**
+1. [Multi-Folder Library Scan Data Loss](#1-multi-folder-library-scan-data-loss)
+2. [CSP Blocking Stream & Local Media in Packaged Builds](#2-csp-blocking-stream--local-media-in-packaged-builds)
+3. [Google OAuth Sign-in Failures](#3-google-oauth-sign-in-failures)
+4. [Audio Playback Lifecycle](#4-audio-playback-lifecycle)
+5. [VLC Track Switching & Player Hotkeys](#5-vlc-track-switching--player-hotkeys)
+6. [Bundled Rclone Binary Never Shipped](#6-bundled-rclone-binary-never-shipped)
+7. [Asset Protocol Scope Regression](#7-asset-protocol-scope-regression)
+8. [Multi-Library Per Type Reachability](#8-multi-library-per-type-reachability)
+9. [Adult PIN Protection Unreachable](#9-adult-pin-protection-unreachable)
+10. [Secrets Stored in localStorage](#10-secrets-stored-in-localstorage)
+11. [Drive Backup Shipped an Empty rclone Config](#11-drive-backup-shipped-an-empty-rclone-config)
+12. [Orphaned rclone Processes](#12-orphaned-rclone-processes)
+13. [Scanner Retry, Quota & Write Amplification](#13-scanner-retry-quota--write-amplification)
+14. [Blocking Process Calls on the Async Runtime](#14-blocking-process-calls-on-the-async-runtime)
+15. [Path Traversal in Book Temp Directories](#15-path-traversal-in-book-temp-directories)
+16. [Wildcard CORS on the Stream Server](#16-wildcard-cors-on-the-stream-server)
+17. [Assorted UI Defects](#17-assorted-ui-defects)
+
+**Historical (v0.2.x)**
+18. [EPUB Reader Memory Unpacking](#18-epub-reader-memory-unpacking)
+19. [Audiobook Folder Parsing & Grouping](#19-audiobook-folder-parsing--grouping)
+20. [Settings Library Path Editing](#20-settings-library-path-editing)
+
+**Still open**
+21. [localStorage as the Media Database](#21-localstorage-as-the-media-database)
+22. [Drive Backup Encryption is Cosmetic](#22-drive-backup-encryption-is-cosmetic)
+23. [No OAuth State Parameter](#23-no-oauth-state-parameter)
+24. [Restore Does Not Materialise rclone.conf](#24-restore-does-not-materialise-rcloneconf)
 
 ---
 
-### 1. Audio Playback Failure in Music & Audiobooks
-* **Symptom:** Audio tracks (`.m4b`, `.mp3`, `.flac`, `.opus`, `.aac`) failed to play or hung indefinitely when clicked.
-* **Root Cause:** `AudioMiniPlayer` downloaded full 100MB–500MB audiobook files to `/tmp` via `download_book_to_temp` before passing `convertFileSrc(localPath)` (`http://asset.localhost/...`) to HTML5 `<audio>`. Large file downloads caused minutes of delay, and WebKitGTK asset protocol rejected audio byte-range requests (`206 Partial Content`).
-* **Fix Implemented:** Switched `AudioMiniPlayer.tsx` to use `start_stream_session` HTTP streaming over `rclone serve http`. HTML5 `<audio src="http://127.0.0.1:PORT/file.m4b">` now streams audio **instantly in ~50ms** with full seeking support.
-* **Status:** `RESOLVED` (v0.2.0 / v0.2.1)
-
----
-
-### 2. EPUB Book Reader Loading Failure
-* **Symptom:** EPUB book reader displayed a blank screen or loading spinner indefinitely.
-* **Root Cause:** `EpubReaderPage.tsx` passed `convertFileSrc(localPath)` (`http://asset.localhost/tmp/...`) to `ePub(url)`. `epubjs` attempted to unpack internal ZIP entries using network `XMLHttpRequest` calls, which were blocked by WebKitGTK asset protocol CORS restrictions.
-* **Fix Implemented:** Modified `EpubReaderPage.tsx` to read downloaded temp files directly into an `ArrayBuffer` via `fetch(assetUrl).then(r => r.arrayBuffer())` and pass `ePub(arrayBuffer)` directly to `epubjs`.
-* **Outcome:** EPUB books unpack in memory **instantly in 1ms** without network requests or CORS errors.
-* **Status:** `RESOLVED` (v0.2.0 / v0.2.1)
-
----
-
-### 3. Audiobook Metadata Matching & Library Organization
-* **Symptom:** OpenLibrary metadata matching failed for audiobooks, and multi-chapter audiobooks cluttered the library grid as dozens of individual track tiles.
-* **Root Cause:** `scanner.ts` searched OpenLibrary using raw scene filenames (`01 - Brandon Sanderson - Mistborn 01 [128k].m4b`), returning zero docs. `LibraryPage.tsx` lacked book series grouping logic.
-* **Fix Implemented:** 
-  1. Added `extractBookInfo()` in `scanner.ts` to extract Book Titles and Author names from folder path structures (`Audiobooks/Author/Book Title/01 - Track.m4b`) for OpenLibrary queries.
-  2. Implemented `selectAudiobooks()` in `appStore.ts` to group tracks sharing the same album/book name into single Audiobook cards.
-  3. Updated `LibraryPage.tsx` to render clean, aggregated Book Cards when viewing Audiobook or Book libraries.
-* **Status:** `RESOLVED` (v0.2.0 / v0.2.1)
-
----
-
-### 4. API Quota & Rate Limit Scanning Failures
-* **Symptom:** Initial scan failed immediately with "Quota Exceeded" or HTTP 429/403 rate limits on TMDB, OpenLibrary, or MusicBrainz, causing scanning to abort and leave libraries empty.
-* **Root Cause:** Unthrottled parallel scanning loops hit API rate limits, and unhandled 429/403 HTTP responses threw uncaught exceptions that cancelled the entire scan.
-* **Fix Implemented:** 
-  1. Added `rateLimitedFetchWithTimeout` with a mandatory 120ms inter-request delay and 3.0s `AbortController` hard timeout per API call.
-  2. Added global `isQuotaExceeded` detection—when rate limits occur, the scanner automatically falls back to local title parsing without erroring out, guaranteeing 100% of discovered files are saved locally.
-* **Status:** `RESOLVED` (v0.2.0 / v0.2.1)
-
----
-
-### 5. Settings Library Paths Editing & Save Inactivity
-* **Symptom:** In Settings, editing library remote paths and clicking "Save" did not persist changes.
-* **Root Cause:** Path displays were rendered inside non-editable `<span>` tags rather than interactive `<input>` fields, and `handleSaveLibEdit` lacked validation and user feedback.
-* **Fix Implemented:** Replaced static text labels with direct, editable `<input>` text fields allowing users to type or edit remote paths (`gdrive:Movies`) alongside the "Browse" button. Added path sanitization and toast notification feedback to `handleSaveLibEdit` and `handleAddLibrary`.
+### 1. Multi-Folder Library Scan Data Loss
+* **Symptom:** Scanning a library with more than one remote folder erased every item belonging to the other folders. Repeat scans oscillated between full and empty.
+* **Root Cause:** `scanner.ts` passed the library's entire `knownPaths` list into each per-folder scan. `scan.rs` computed `removed = known_set − found_paths`, so scanning folder A reported every file in folder B as deleted.
+* **Fix:** `scan.rs` filters `removed_paths` to entries under the prefix of the folder actually being scanned; `scanner.ts` independently scopes `knownPaths` per remote path before each call.
 * **Status:** `RESOLVED` (v0.2.1)
 
 ---
 
-### 6. Google Drive Sync & OAuth PKCE Authentication
-* **Symptom:** Google Drive sign-in returned `invalid_client` or failed to restore encrypted backups across devices.
-* **Root Cause:** `GOOGLE_CLIENT_ID` was empty when not provided as a build-time environment variable. Key derivation for AES-256-GCM backup encryption used inconsistent identity seeds during encrypt vs decrypt steps.
-* **Fix Implemented:** Added configurable `googleClientId` in `appStore.ts` with a built-in OAuth desktop Client ID fallback. Standardized PBKDF2 key derivation in `sync.ts` using lowercase user identity seeds, and added `setLibraries` store actions for smooth config restores.
+### 2. CSP Blocking Stream & Local Media in Packaged Builds
+* **Symptom:** Video, audio, EPUB and PDF all worked under `tauri dev` and failed in the `.deb` / AppImage.
+* **Root Cause:** Tauri injects the configured CSP only for the packaged app's custom protocol — the Vite dev server serves without it, which is why this was invisible in development. `media-src 'self' blob:` and `connect-src` blocked `http://127.0.0.1:*` (the `rclone serve http` stream) and `http://asset.localhost` (downloaded books).
+* **Fix:** `connect-src`, `img-src` and `media-src` in `tauri.conf.json` now allow `http://127.0.0.1:*`, `http://localhost:*`, `http://asset.localhost` and `asset:`.
+* **Status:** `RESOLVED` (v0.2.1) — **NEEDS RUNTIME TEST** in the packaged build; dev mode cannot exercise this.
+
+---
+
+### 3. Google OAuth Sign-in Failures
+* **Symptom:** Sign-in failed with `invalid_grant`, or the browser reported connection refused.
+* **Root Cause:** Three independent faults. Google authorization codes contain `%2F` and were never URL-decoded. The browser was launched *before* `TcpListener::bind`, so a fast redirect hit a closed port. The redirect URI said `localhost` while the listener bound `127.0.0.1`, which fails on IPv6-first resolvers.
+* **Fix:** `url_decode()` added in `google.rs` and applied to both `code` and `error`; the listener binds before the browser opens and a bind failure now propagates to the caller; both redirect URIs use `http://127.0.0.1:9876/oauth/callback`. In v0.3.0 `url_decode` was corrected to decode into a byte buffer, so multi-byte UTF-8 escapes survive instead of becoming mojibake.
+* **Status:** `RESOLVED` (v0.2.1, refined v0.3.0)
+
+---
+
+### 4. Audio Playback Lifecycle
+* **Symptom:** First track played with no progress bar, no auto-advance and no error reporting; audiobook resume never worked; audio kept playing after the mini-player was closed.
+* **Root Cause:** The `Audio` element was created asynchronously inside a `.then()`, so the effect that attaches listeners ran while `audioRef.current` was still `null`. `currentTime` was assigned before metadata loaded and silently discarded. Nothing paused the element on unmount.
+* **Fix:** The element is created synchronously at the top of the effect with listeners attached before `src` is set; resume seeking moved into `loadedmetadata` with a range guard; an unmount effect pauses and clears the source.
 * **Status:** `RESOLVED` (v0.2.1)
 
 ---
 
-### 7. Video Player Flicker & Audio/Subtitle Track Selection
-* **Symptom:** Video playback suffered from intermittent screen flicker, and users could not select alternate audio tracks (e.g. commentary, secondary languages) or subtitles.
-* **Root Cause:** `VideoPlayerPage.tsx` suffered from state re-render loops on time updates, and native VLC commands lacked track switching APIs.
-* **Fix Implemented:** Registered `player_set_audio_track` and `player_set_subtitle_track` Tauri commands in Rust (`VlcManager`), and built an Audio & Subtitle Track Selection popover menu in `VideoPlayerPage.tsx`.
-* **Status:** `RESOLVED` (v0.2.0 / v0.2.1)
+### 5. VLC Track Switching & Player Hotkeys
+* **Symptom:** The Audio & Subtitles popover had no effect. Keyboard shortcuts documented in SETUP.md did nothing. A `<video>` decode error left a permanent black screen.
+* **Root Cause:** `SetAudioTrack` / `SetSubtitleTrack` were empty match arms. `vlc-rs 0.3.0` exposes no safe wrapper for `libvlc_audio_set_track` or `libvlc_video_set_spu`, and `MediaPlayer.ptr` is `pub(crate)`, so the work looked impossible and was skipped. The track list was also built from ffprobe stream indices, which are not libVLC track ids. `onError` set `useHtml5Video(false)` without ever calling `open_media`. No `keydown` listener existed, and the VLC path never subscribed to `vlc:time` / `vlc:state`.
+* **Fix:** `MediaPlayer::raw()` *is* public, which makes the sys calls reachable. `player.rs` now calls `vlc::sys::libvlc_audio_set_track` and `libvlc_video_set_spu` directly. A new `player_get_tracks` command enumerates real libVLC track descriptions — walking the linked list locally, because vlc-rs's own helper uses `while !p_next.is_null()` and silently drops the last entry. `VideoPlayerPage` subscribes to `vlc:time` / `vlc:state` / `vlc:error`, hands off to VLC on `<video>` error through a shared `startVlcPlayback()`, and registers Space/K, ←, →, F, M and Escape.
+* **Note:** The track selector is only meaningful on the native VLC path — WebKitGTK's `<video>` exposes no track switching.
+* **Status:** `RESOLVED` (v0.3.0) — **NEEDS RUNTIME TEST** against a file with multiple audio tracks.
 
 ---
 
-### 8. HEVC Transcoding & Web Browser Audio Compatibility
-* **Symptom:** Transcoded HEVC/H.265 videos produced distorted/garbled audio in web playback.
-* **Root Cause:** Default conversion scripts preserved multi-channel surround audio (AC3/DTS), which is unsupported by HTML5 `<video>` decoders in browsers.
-* **Fix Implemented:** Updated video conversion defaults to transcode audio to stereo AAC (`-c:a aac -ac 2 -b:a 192k`), and added automatic fallback to native VLC playback (`open_media` Tauri command) when HTML5 `<video>` emits `onError`.
+### 6. Bundled Rclone Binary Never Shipped
+* **Symptom:** Packaged builds silently depended on a system rclone.
+* **Root Cause:** `tauri.conf.json` had no `resources` key, so the 76 MB `src-tauri/rclone` was never included. `rclone_binary()` always fell through to `PATH`.
+* **Fix:** `"resources": ["rclone"]` added to the `bundle` block.
+* **Status:** `RESOLVED` (v0.3.0)
+
+---
+
+### 7. Asset Protocol Scope Regression
+* **Symptom:** The webview could read any file on the filesystem through the asset protocol.
+* **Root Cause:** While fixing the CSP, `assetProtocol.scope` was widened from `["$TEMP/**"]` to `["**"]`.
+* **Fix:** Reverted to `["$TEMP/**"]` — downloaded books only ever land in the temp directory.
+* **Status:** `RESOLVED` (v0.3.0)
+
+---
+
+### 8. Multi-Library Per Type Reachability
+* **Symptom:** With two libraries of the same type, only the first was reachable. The second scanned and stored items that were never displayed.
+* **Root Cause:** `libraries.find(l => l.type === …)` in `LibraryPage`, `TvLibraryPage` and `MusicLibraryPage`.
+* **Fix:** All three now filter and aggregate every library of the type. Music merges artists across libraries so one artist's albums do not split. Scan buttons iterate all matching libraries.
+* **Status:** `RESOLVED` (v0.3.0; `LibraryPage` in v0.2.1)
+
+---
+
+### 9. Adult PIN Protection Unreachable
+* **Symptom:** The Adult library was never locked, regardless of settings.
+* **Root Cause:** `setAdultPin`, `setAdultPinEnabled`, `setAdultHidden` and `clearAdultPin` existed in the store with **zero callers** — no UI ever set a PIN, so `pinEnabled` could never become `true` and `AdultPinLock` never rendered.
+* **Fix:** New "Adult & Privacy" section in Settings: set/change PIN with confirmation and 4–6 digit validation, remove PIN, and a hide-from-sidebar toggle. The panel states plainly that this is a deterrent, not access control.
+* **Status:** `RESOLVED` (v0.3.0)
+
+---
+
+### 10. Secrets Stored in localStorage
+* **Symptom:** TMDB and ThePornDB keys, Google access **and refresh** tokens, and the rclone config body were all persisted to localStorage in plaintext, readable by anything running in the webview.
+* **Root Cause:** The zustand `persist` middleware serialised the whole store. The Rust store commands (`save_api_keys` / `load_api_keys`) existed but had no callers.
+* **Fix:** `partialize` now excludes `tmdbApiKey`, `thePornDbApiKey`, `googleAccount` and `rcloneConfigContent`. A new `lib/secrets.ts` loads them from the Tauri store at startup and subscribes to the store to write changes back, so no future call site can forget to persist. `App.tsx` gates rendering until secrets have loaded, preventing a first scan with an empty API key.
+* **Caveat:** `tauri-plugin-store` is a plain JSON file, not an encrypted keychain. This moves secrets out of the web origin; it does not encrypt them at rest. Use the OS keyring for that.
+* **Status:** `RESOLVED` (v0.3.0)
+
+---
+
+### 11. Drive Backup Shipped an Empty rclone Config
+* **Symptom:** Restoring on a second machine produced libraries pointing at a config that did not exist.
+* **Root Cause:** `rcloneConfigContent` was in the backup schema and read on restore, but **nothing ever populated it** — `RcloneConfigStep` stored only the path. The backup uploaded an empty string. A later partial fix added the restore-side assignment without ever adding the capture side, which made the bug look fixed.
+* **Fix:** `RcloneConfigStep` reads the selected file with `readTextFile` and stores its contents; restore applies it and persists it to the Tauri store.
+* **Status:** `RESOLVED` (v0.3.0) for capture and restore of the content. Writing it back out as a real `rclone.conf` is item 24.
+
+---
+
+### 12. Orphaned rclone Processes
+* **Symptom:** `rclone serve http` processes outlived the application.
+* **Root Cause:** Cleanup lived only in `Drop for VlcManager`, and Tauri does not drop managed state on exit. `stop_all_sessions` had zero callers. A check-then-spawn race could also leak a daemon when two playbacks started at once.
+* **Fix:** `shutdown_all()` extracted from `Drop` and invoked from an `on_window_event` `Destroyed` handler; children are `wait()`ed after `kill()` to reap zombies. A `tokio::sync::Mutex` serialises check-then-spawn, with the liveness probe moved outside the std mutex so the future stays `Send`.
+* **Status:** `RESOLVED` (v0.3.0)
+
+---
+
+### 13. Scanner Retry, Quota & Write Amplification
+* **Symptom:** Large scans slowed to a crawl; a single provider error disabled metadata for the whole scan; the retry parameter did nothing.
+* **Root Cause:** `safeFetchApi`'s loop returned unconditionally on the first iteration, so `retries` was dead. A `403` from any host — including Cover Art Archive, which returns them routinely — set a global `isQuotaExceeded` flag that disabled every provider. Each batch called `bulkUpsertMediaItems` with every item found so far, re-serialising the entire store on every batch (O(n²)).
+* **Fix:** Real retry loop with backoff, retrying only network errors and 5xx; rate limiting tracked **per host** and only for 429/503, so a bad key for one provider no longer disables the others; each batch upserts only its own items; removals index by path instead of rescanning the library per removed file.
+* **Status:** `RESOLVED` (v0.3.0)
+
+---
+
+### 14. Blocking Process Calls on the Async Runtime
+* **Symptom:** The UI stalled during scans of large remotes.
+* **Root Cause:** `scan_library_files`, `list_remote_path`, `get_rclone_version` and `get_media_info` were declared `async fn` but used `std::process::Command::output()`, blocking a tokio worker for the whole call — minutes for a recursive `lsjson`.
+* **Fix:** All four switched to `tokio::process::Command` with `.await`.
+* **Status:** `RESOLVED` (v0.3.0)
+
+---
+
+### 15. Path Traversal in Book Temp Directories
+* **Symptom:** A crafted `session_id` could direct `remove_dir_all`, or file creation, outside the temp directory.
+* **Root Cause:** `cleanup_book_temp` used the raw frontend-supplied `session_id`. A later partial fix sanitised cleanup but left `download_book_to_temp` creating directories from the raw value.
+* **Fix:** Shared `sanitize_path_component()` applied to both the session id and the derived filename, stripping separators and leading/trailing dots.
+* **Status:** `RESOLVED` (v0.3.0)
+
+---
+
+### 16. Wildcard CORS on the Stream Server
+* **Symptom:** `rclone serve http` ran with `--allow-origin *` and no authentication on a loopback port.
+* **Root Cause:** Copied from a working example without considering that any website the user visits can issue requests to `127.0.0.1`, and a wildcard `Access-Control-Allow-Origin` lets it read the responses — i.e. the entire remote.
+* **Fix:** `--allow-origin` removed entirely from both servers. The stream is only ever consumed by `<video>`/`<audio>` `src` and by VLC, none of which require CORS headers, so nothing is lost.
+* **Status:** `RESOLVED` (v0.3.0)
+
+---
+
+### 17. Assorted UI Defects
+* pdf.js threw "cannot use the same canvas during multiple render operations" when paging quickly — render tasks are now cancelled before a new one starts. `RESOLVED` (v0.3.0)
+* Startup scanning ran from both `App.tsx` and `HomePage.tsx`. `HomePage`'s duplicate removed. `RESOLVED` (v0.3.0)
+* MediaCard's "Fix incorrect match" was a no-op unless a parent passed `onFixMatch` (none did), and "Resume" only closed the menu. Both work now; the card owns a `FixMatchModal` when no handler is supplied. `RESOLVED` (v0.3.0)
+* `TvLibraryPage` rendered `ScanBar` twice. `RESOLVED` (v0.3.0)
+* Config drag-and-drop read `File.path`, which Tauri v2's webview does not expose, so every drop failed. Now uses the webview's `onDragDropEvent`. `RESOLVED` (v0.3.0)
+* The scanner ignored `.m2ts`, `.mpg`, `.wma`, `.flv` and similar. Extension list widened. `RESOLVED` (v0.3.0)
+* `extract_year` took the *first* year in a filename, so "Blade Runner 2049 2017" parsed as 2049. Now takes the last. `RESOLVED` (v0.3.0)
+* Version was hardcoded as `v0.2.1` in `Sidebar.tsx` and `SettingsPage.tsx`, so the badge could drift from the real build. Both now read `getVersion()`. `RESOLVED` (v0.3.0)
+* Dead code removed: `get_stream_url`, `SERVE_PROCESS`, `SubtitleTrack`, the unused `knownPaths` binding. `RESOLVED` (v0.3.0)
+
+---
+
+### 18. EPUB Reader Memory Unpacking
+* **Symptom:** Blank screen or endless spinner in the EPUB reader.
+* **Root Cause:** `convertFileSrc(localPath)` was passed to `ePub(url)`; epubjs unpacked ZIP entries over `XMLHttpRequest`, which WebKitGTK's asset protocol blocked.
+* **Fix:** The temp file is read into an `ArrayBuffer` and handed to `ePub(buffer)` directly.
 * **Status:** `RESOLVED` (v0.2.0)
 
 ---
 
-### 9. Application Version Tracking & Rclone Binary Bundling
-* **Symptom:** Users could not verify which application version was active, and system/bundled `rclone` binary versions varied.
-* **Root Cause:** Version numbers were omitted from the UI, and `.deb` packages relied exclusively on host system `rclone` installations.
-* **Fix Implemented:** Bundled official `rclone v1.73.1` binary in `src-tauri/rclone` with `"resources": ["rclone"]` in `tauri.conf.json`. Added version badges (`v0.2.1`) to `Sidebar.tsx` and `SettingsPage.tsx`.
+### 19. Audiobook Folder Parsing & Grouping
+* **Symptom:** OpenLibrary lookups failed on scene filenames; multi-chapter audiobooks appeared as dozens of separate tiles.
+* **Fix:** `extractBookInfo()` derives title and author from folder structure; `selectAudiobooks()` groups tracks sharing an album into one card.
+* **Status:** `RESOLVED` (v0.2.0)
+
+---
+
+### 20. Settings Library Path Editing
+* **Symptom:** Editing a library's remote path and saving did nothing.
+* **Root Cause:** Paths rendered in non-editable `<span>` elements; `handleSaveLibEdit` had no validation or feedback.
+* **Fix:** Editable inputs alongside the Browse button, with path sanitisation and toast feedback.
 * **Status:** `RESOLVED` (v0.2.1)
 
 ---
-*Document updated on: August 15, 2026*
+
+### 21. localStorage as the Media Database
+* **Symptom:** None yet — this is a ceiling, not a crash.
+* **Detail:** The full `mediaItems` map is persisted to localStorage, which is capped around 5–10 MB. At roughly 700 bytes per item that is a hard limit near 6,000–8,000 files. Past it `setItem` throws, in-memory state survives but nothing persists, and the library silently empties on the next restart.
+* **Required fix:** Move `mediaItems` and `watchProgress` to SQLite via `tauri-plugin-sql`, or to a custom async zustand storage adapter backed by the Rust side.
+* **Status:** `OPEN` — the single largest barrier to a production release.
+
+---
+
+### 22. Drive Backup Encryption is Cosmetic
+* **Detail:** `deriveKey` runs PBKDF2 over the user's **email address** with a hardcoded salt. An email address is not a secret, so anyone holding the backup file can derive the key. The backup contains API keys and the full rclone config, including the remotes' OAuth tokens.
+* **Required fix:** Derive from a user-supplied passphrase, or drop the encryption claim and rely on `appDataFolder` isolation alone.
+* **Status:** `OPEN`
+
+---
+
+### 23. No OAuth State Parameter
+* **Detail:** The loopback callback accepts any request carrying a `code` — there is no `state` parameter binding the response to the request the app initiated.
+* **Required fix:** Generate a random `state`, include it in the auth URL, and reject callbacks that do not match.
+* **Status:** `OPEN`
+
+---
+
+### 24. Restore Does Not Materialise rclone.conf
+* **Detail:** A Drive restore now carries the rclone config *content* (item 11) but never writes it to disk or sets `rcloneConfigPath`, so a fresh machine still needs the file placed manually before playback works.
+* **Required fix:** On restore, write the content to the app data directory and point `rcloneConfigPath` at it.
+* **Status:** `OPEN`
+
+---
+*Document updated: 15 August 2026 — v0.3.0*

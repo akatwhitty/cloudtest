@@ -47,15 +47,7 @@ export async function listRemotePath(
   });
 }
 
-// Get a streaming URL for a remote file
-export async function getStreamUrl(
-  configPath: string,
-  remotePath: string
-): Promise<string> {
-  return invoke<string>("get_stream_url", { configPath, remotePath });
-}
-
-// Save API keys to Tauri's encrypted store
+// Save API keys to the Tauri store
 export async function saveApiKeys(keys: {
   tmdb?: string;
   theporndb?: string;
@@ -63,7 +55,7 @@ export async function saveApiKeys(keys: {
   return invoke("save_api_keys", { keys });
 }
 
-// Load API keys from Tauri's encrypted store
+// Load API keys from the Tauri store
 export async function loadApiKeys(): Promise<{
   tmdb: string;
   theporndb: string;

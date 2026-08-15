@@ -12,12 +12,16 @@ export function TvLibraryPage() {
   const [search, setSearch] = useState("");
   const navigate = useNavigate();
 
-  const library = libraries.find((l) => l.type === "tv");
+  const tvLibraries = useMemo(
+    () => libraries.filter((l) => l.type === "tv"),
+    [libraries]
+  );
+  const library = tvLibraries[0];
 
-  const shows = useMemo(() => {
-    if (!library) return [];
-    return selectTvShows(mediaItems, library.id);
-  }, [mediaItems, library]);
+  const shows = useMemo(
+    () => tvLibraries.flatMap((lib) => selectTvShows(mediaItems, lib.id)),
+    [mediaItems, tvLibraries]
+  );
 
   const filtered = useMemo(() => {
     if (!search.trim()) return shows;
@@ -27,10 +31,10 @@ export function TvLibraryPage() {
 
   // Continue watching - TV episodes only
   const inProgress = useMemo(() => {
-    if (!library) return [];
+    const libIds = new Set(tvLibraries.map((l) => l.id));
     return selectInProgress(mediaItems, watchProgress)
-      .filter((i) => i.libraryId === library.id);
-  }, [mediaItems, watchProgress, library]);
+      .filter((i) => libIds.has(i.libraryId));
+  }, [mediaItems, watchProgress, tvLibraries]);
 
   return (
     <div className="flex flex-col h-full">
@@ -44,7 +48,6 @@ export function TvLibraryPage() {
               {shows.length} series · {Object.keys(mediaItems).filter(id => mediaItems[id].libraryType === "tv").length} episodes
             </p>
           </div>
-          <ScanBar libraryId={library?.id} compact />
         </div>
 
         {/* Continue Watching */}

@@ -294,12 +294,27 @@ export const useAppStore = create<AppStore>()(
         }
         return state as unknown as AppStore;
       },
-      partialize: (s) => ({
-        ...s,
-        adultSettings: { ...s.adultSettings, unlocked: false },
-        scanState: { ...s.scanState, status: "idle" as ScanStatus, progress: undefined },
-        syncState: { ...s.syncState, syncing: false },
-      }),
+      // Secrets are deliberately excluded from localStorage and kept in the
+      // OS-level Tauri store instead (see lib/secrets.ts). localStorage in a
+      // webview is trivially readable and survives uninstall.
+      partialize: (s) => {
+        const {
+          tmdbApiKey: _tmdb,
+          thePornDbApiKey: _porn,
+          googleAccount: _google,
+          rcloneConfigContent: _conf,
+          ...rest
+        } = s;
+        // Cast: persist() types partialize as returning the full state, but
+        // omitting keys is exactly the point — they're restored from the
+        // Tauri store instead.
+        return {
+          ...rest,
+          adultSettings: { ...s.adultSettings, unlocked: false },
+          scanState: { ...s.scanState, status: "idle" as ScanStatus, progress: undefined },
+          syncState: { ...s.syncState, syncing: false },
+        } as unknown as AppStore;
+      },
     }
   )
 );

@@ -31,15 +31,24 @@ type ParsedTitle = {
 
 let lastRequestTime = 0;
 const MIN_REQUEST_GAP = 120; // ms between requests
-const REQUEST_TIMEOUT_MS = 3000; // 3.0s strict timeout per API call
-let isQuotaExceeded = false; // Global flag if quota/rate limit is hit during scan
+const REQUEST_TIMEOUT_MS = 5000; // hard timeout per API call
+let isQuotaExceeded = false; // Set only on a genuine rate-limit response
+
+/** Hosts that have rate-limited us this scan; skipped until the scan restarts. */
+const throttledHosts = new Set<string>();
+
+function hostOf(url: string): string {
+  try {
+    return new URL(url).host;
+  } catch {
+    return url;
+  }
+}
 
 async function rateLimitedFetchWithTimeout(
   url: string,
   options: RequestInit = {}
 ): Promise<Response | null> {
-  if (isQuotaExceeded) return null;
-
   const now = Date.now();
   const wait = Math.max(0, MIN_REQUEST_GAP - (now - lastRequestTime));
   if (wait > 0) await new Promise((r) => setTimeout(r, wait));
@@ -49,39 +58,53 @@ async function rateLimitedFetchWithTimeout(
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 
   try {
-    const resp = await fetch(url, {
-      ...options,
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
-
-    if (resp.status === 429 || resp.status === 403) {
-      isQuotaExceeded = true;
-      return null;
-    }
-    return resp;
+    return await fetch(url, { ...options, signal: controller.signal });
   } catch {
-    clearTimeout(timer);
     return null;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
+/**
+ * Fetch with a real retry loop and per-host rate-limit tracking.
+ *
+ * Only 429 (and 503) mark a host as throttled — a 403 usually means a bad or
+ * missing API key for *that* provider, so it must not silently disable
+ * metadata for every other provider too.
+ */
 async function safeFetchApi(
   url: string,
   options?: RequestInit,
   retries = 2
 ): Promise<Response | null> {
-  if (isQuotaExceeded) return null;
+  const host = hostOf(url);
+  if (throttledHosts.has(host)) return null;
 
-  for (let i = 0; i < retries; i++) {
+  let lastResponse: Response | null = null;
+
+  for (let attempt = 0; attempt <= retries; attempt++) {
     const resp = await rateLimitedFetchWithTimeout(url, options);
-    if (resp && resp.status === 429) {
+    lastResponse = resp;
+
+    if (resp && resp.ok) return resp;
+
+    if (resp && (resp.status === 429 || resp.status === 503)) {
+      throttledHosts.add(host);
       isQuotaExceeded = true;
       return null;
     }
-    return resp;
+
+    // 4xx other than rate limits won't fix themselves — don't burn retries.
+    if (resp && resp.status >= 400 && resp.status < 500) return resp;
+
+    // Network error or 5xx: back off and retry.
+    if (attempt < retries) {
+      await new Promise((r) => setTimeout(r, 300 * (attempt + 1)));
+    }
   }
-  return null;
+
+  return lastResponse;
 }
 
 // ─── Book & Audiobook Directory Helper ──────────────────────────────────────
@@ -399,6 +422,7 @@ export async function scanLibrary(
   if (currentStatus === "scanning") return;
 
   isQuotaExceeded = false;
+  throttledHosts.clear();
 
   const store = useAppStore.getState();
   const {
@@ -408,10 +432,6 @@ export async function scanLibrary(
     bulkUpsertMediaItems,
     removeMediaItem,
   } = store;
-
-  const knownPaths = Object.values(mediaItems)
-    .filter((i) => i.libraryId === library.id)
-    .map((i) => i.remotePath);
 
   setScanState({
     status: "scanning",
@@ -444,16 +464,20 @@ export async function scanLibrary(
       }
     }
 
-    // Remove deleted files locally
-    for (const removedPath of allRemovedPaths) {
-      const item = Object.values(mediaItems).find(
-        (i) => i.remotePath === removedPath
+    // Remove deleted files locally. Index by path first so this is O(n),
+    // not a linear scan of the whole library per removed file.
+    if (allRemovedPaths.length > 0) {
+      const byPath = new Map(
+        Object.values(mediaItems).map((i) => [i.remotePath, i])
       );
-      if (item) removeMediaItem(item.id);
+      for (const removedPath of allRemovedPaths) {
+        const item = byPath.get(removedPath);
+        if (item) removeMediaItem(item.id);
+      }
     }
 
     const total = allNewFiles.length;
-    const newItems: MediaItem[] = [];
+    let newItemCount = 0;
 
     // Parallel batch processing with fail-safe isolation
     const BATCH_SIZE = 5;
@@ -463,32 +487,33 @@ export async function scanLibrary(
         batch.map((file) => processSingleFile(file, library, apiKeys))
       );
 
-      newItems.push(...processedBatch);
+      newItemCount += processedBatch.length;
 
       setScanState({
         progress: Math.round(((i + batch.length) / Math.max(total, 1)) * 100),
-        newItemsFound: newItems.length,
+        newItemsFound: newItemCount,
       });
 
-      // Immediately persist batch to local storage
-      bulkUpsertMediaItems([...newItems]);
+      // Persist only this batch — re-writing every item found so far turned
+      // a large scan into O(n²) serialisations of the whole store.
+      bulkUpsertMediaItems(processedBatch);
     }
 
     setScanState({
       status: "idle",
       progress: 100,
       lastScanAt: Date.now(),
-      newItemsFound: newItems.length,
+      newItemsFound: newItemCount,
       currentLibrary: undefined,
     });
 
     const msg = isQuotaExceeded
-      ? `Scan complete — ${newItems.length} items saved (API rate-limit hit, used local titles)`
-      : `Scan complete — ${newItems.length} new item${newItems.length !== 1 ? "s" : ""} saved locally`;
+      ? `Scan complete — ${newItemCount} items saved (API rate-limit hit, used local titles)`
+      : `Scan complete — ${newItemCount} new item${newItemCount !== 1 ? "s" : ""} saved locally`;
 
     useToastStore.getState().addToast(msg, isQuotaExceeded ? "info" : "success");
 
-    return { newItems: newItems.length, estimatedQuotaExceeded: isQuotaExceeded };
+    return { newItems: newItemCount, estimatedQuotaExceeded: isQuotaExceeded };
   } catch (e) {
     const errorMessage = e instanceof Error ? e.message : String(e);
     setScanState({

@@ -1,7 +1,8 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Routes, Route, Navigate } from "react-router-dom";
 import { useAppStore } from "./store/appStore";
 import { scanAllLibraries } from "./lib/scanner";
+import { loadSecrets, startSecretSync } from "./lib/secrets";
 import { SetupPage } from "./pages/SetupPage";
 import { AppShell } from "./components/layout/AppShell";
 import { HomePage } from "./pages/HomePage";
@@ -18,16 +19,35 @@ import { PdfReaderPage } from "./pages/player/PdfReaderPage";
 export default function App() {
   const { setupComplete } = useAppStore();
 
+  // Secrets live in the Tauri store, not localStorage, so they arrive
+  // asynchronously. Hold rendering until they're in — otherwise the first
+  // scan would run with an empty TMDB key and cache metadata-less items.
+  const [secretsReady, setSecretsReady] = useState(false);
+  useEffect(() => {
+    let stopSync: (() => void) | undefined;
+    loadSecrets()
+      .catch(() => {})
+      .finally(() => {
+        stopSync = startSecretSync();
+        setSecretsReady(true);
+      });
+    return () => stopSync?.();
+  }, []);
+
   // Run a background scan on every launch once setup is complete.
   // The scanner only picks up new/removed files since it passes knownPaths
   // to rclone, so repeated launches are cheap.
   const hasAutoScanned = useRef(false);
   useEffect(() => {
-    if (setupComplete && !hasAutoScanned.current) {
+    if (secretsReady && setupComplete && !hasAutoScanned.current) {
       hasAutoScanned.current = true;
       scanAllLibraries().catch(() => {});
     }
-  }, [setupComplete]);
+  }, [setupComplete, secretsReady]);
+
+  if (!secretsReady) {
+    return <div className="h-screen w-screen bg-void" />;
+  }
 
   return (
     <Routes>

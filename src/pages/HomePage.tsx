@@ -1,4 +1,3 @@
-import { useEffect } from "react";
 import { motion } from "framer-motion";
 import { useAppStore, selectInProgress, selectRecentlyAdded } from "../store/appStore";
 import { MediaShelf } from "../components/library/MediaShelf";
@@ -25,17 +24,7 @@ export function HomePage() {
     adultSettings,
   } = useAppStore();
 
-  // Run partial scan on startup (only if never scanned or last scan > 1hr ago)
-  useEffect(() => {
-    const oneHour = 60 * 60 * 1000;
-    const shouldScan =
-      !scanState.lastScanAt ||
-      Date.now() - scanState.lastScanAt > oneHour;
-
-    if (shouldScan && scanState.status === "idle" && libraries.length > 0) {
-      scanAllLibraries();
-    }
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  // Startup scanning is owned by App.tsx — see the auto-scan effect there.
 
   const inProgress = selectInProgress(mediaItems, watchProgress);
 

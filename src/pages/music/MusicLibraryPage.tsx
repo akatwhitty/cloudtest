@@ -36,12 +36,37 @@ export function MusicLibraryPage() {
   const [selectedAlbum, setSelectedAlbum] = useState<MusicAlbum | null>(null);
   const [search, setSearch] = useState("");
 
-  const library = libraries.find((l) => l.type === "music");
+  const musicLibraries = useMemo(
+    () => libraries.filter((l) => l.type === "music"),
+    [libraries]
+  );
+  const library = musicLibraries[0];
 
+  // Artists are merged across every music library so a second library's
+  // albums land under the same artist rather than disappearing.
   const artists = useMemo(() => {
-    if (!library) return [];
-    return selectMusicArtists(mediaItems, library.id);
-  }, [mediaItems, library]);
+    const merged = new Map<string, MusicArtist>();
+    for (const lib of musicLibraries) {
+      for (const artist of selectMusicArtists(mediaItems, lib.id)) {
+        const existing = merged.get(artist.name);
+        if (!existing) {
+          merged.set(artist.name, artist);
+          continue;
+        }
+        for (const [albumName, album] of Object.entries(artist.albums)) {
+          if (existing.albums[albumName]) {
+            existing.albums[albumName].tracks.push(...album.tracks);
+          } else {
+            existing.albums[albumName] = album;
+            existing.albumCount++;
+          }
+        }
+        existing.trackCount += artist.trackCount;
+        if (!existing.posterUrl) existing.posterUrl = artist.posterUrl;
+      }
+    }
+    return [...merged.values()].sort((a, b) => a.name.localeCompare(b.name));
+  }, [mediaItems, musicLibraries]);
 
   const filteredArtists = useMemo(() => {
     if (!search.trim()) return artists;
@@ -154,7 +179,11 @@ export function MusicLibraryPage() {
           </div>
           {library && view === "artists" && (
             <button
-              onClick={() => scanLibrary(library, { tmdb: tmdbApiKey, theporndb: thePornDbApiKey })}
+              onClick={async () => {
+                for (const lib of musicLibraries) {
+                  await scanLibrary(lib, { tmdb: tmdbApiKey, theporndb: thePornDbApiKey });
+                }
+              }}
               className="btn-secondary text-xs py-2 px-3"
             >
               Scan Library

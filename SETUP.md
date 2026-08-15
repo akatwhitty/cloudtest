@@ -16,8 +16,8 @@ This is the complete RcloneFlix app including:
 - ✅ Audio mini-player bar (persists while browsing, for music & audiobooks)
 - ✅ EPUB reader (dark/sepia/light themes, font size, page position saved)
 - ✅ PDF reader (zoom, page navigation, position saved)
-- ✅ Adult library PIN protection + hide from sidebar
-- ✅ Settings page (API keys, library management, adult PIN setup)
+- ✅ Adult library PIN protection + hide from sidebar (Settings → Adult & Privacy)
+- ✅ Settings page (API keys, library management, adult PIN, Google sync)
 - ✅ Google OAuth scaffolding (requires your own Google Cloud client ID)
 
 **Note on Google Sync:** The UI and OAuth flow are fully built. To activate it, you need to create a free Google Cloud project and add your Client ID to Settings. Instructions are at the bottom of this file.
@@ -56,11 +56,14 @@ sudo apt install -y \
 
 ### rclone
 
+The `.deb` bundles rclone v1.73.1, so you do not need a system install to run the packaged
+app. For development (`npm run tauri dev`) it falls back to whatever is on `PATH`:
+
 ```bash
 sudo apt install -y rclone
 ```
 
-If you get an outdated version, use the official installer instead:
+If that gives an outdated version, use the official installer instead:
 ```bash
 curl https://rclone.org/install.sh | sudo bash
 ```
@@ -113,6 +116,22 @@ npm install
 
 ---
 
+## Fetching the bundled rclone binary
+
+`tauri.conf.json` ships `src-tauri/rclone` as a bundled resource so the packaged app does not
+depend on a system install. The binary is not in git (76 MB), so fetch it once before your
+first `tauri build`:
+
+```bash
+curl -fsSL -o /tmp/rclone.zip https://downloads.rclone.org/v1.73.1/rclone-v1.73.1-linux-amd64.zip
+unzip -jo /tmp/rclone.zip '*/rclone' -d src-tauri/
+chmod +x src-tauri/rclone
+```
+
+`npm run tauri dev` does not need this — it falls back to rclone on `PATH`.
+
+---
+
 ## Step 5: Run in development mode
 
 ```bash
@@ -138,21 +157,21 @@ This creates two packages in `src-tauri/target/release/bundle/`:
 
 **`.deb` package** (recommended for Zorin OS):
 ```
-src-tauri/target/release/bundle/deb/rcloneflix_0.1.0_amd64.deb
+src-tauri/target/release/bundle/deb/RcloneFlix_0.3.0_amd64.deb
 ```
 Install it by double-clicking in Files, or via terminal:
 ```bash
-sudo dpkg -i src-tauri/target/release/bundle/deb/rcloneflix_0.1.0_amd64.deb
+sudo dpkg -i src-tauri/target/release/bundle/deb/RcloneFlix_0.3.0_amd64.deb
 ```
 
 **`.AppImage`** (portable, no install needed):
 ```
-src-tauri/target/release/bundle/appimage/rcloneflix_0.1.0_amd64.AppImage
+src-tauri/target/release/bundle/appimage/RcloneFlix_0.3.0_amd64.AppImage
 ```
 Make it executable and run:
 ```bash
-chmod +x rcloneflix_0.1.0_amd64.AppImage
-./rcloneflix_0.1.0_amd64.AppImage
+chmod +x RcloneFlix_0.3.0_amd64.AppImage
+./RcloneFlix_0.3.0_amd64.AppImage
 ```
 
 ---
@@ -210,12 +229,17 @@ In the Files app: press **Ctrl+H** to show hidden files, then navigate to `.conf
 
 | Key | Action |
 |-----|--------|
-| Space | Play / Pause |
+| Space or K | Play / Pause |
 | → | Skip forward 10s |
 | ← | Skip back 10s |
 | F | Toggle fullscreen |
 | M | Toggle mute |
-| Escape | Back to library |
+| Escape | Leave fullscreen, or go back to the library |
+
+**Audio & subtitle tracks.** The track selector appears only when playback has fallen back to
+the native VLC engine (which happens automatically when the webview cannot decode the file,
+e.g. HEVC video or AC3/DTS audio). WebKitGTK's HTML5 `<video>` provides no way to switch
+tracks, so the menu is hidden on that path rather than shown as a control that does nothing.
 
 ---
 
@@ -229,7 +253,15 @@ In the Files app: press **Ctrl+H** to show hidden files, then navigate to `.conf
 
 **Video won't play / blank screen:** Make sure rclone can access your remote — test with `rclone ls yourremote:` in Terminal.
 
-**epub.js / pdf.js not loading:** The reader pages load these from CDN. You need an internet connection the first time.
+**epub.js / pdf.js not loading:** Both are bundled locally — no internet connection needed.
+
+**Video plays but there's no Audio & Subtitles button:** That button only appears on the
+native VLC path. If the webview can decode the file itself, it plays through HTML5 `<video>`,
+which cannot switch tracks.
+
+**Secrets:** API keys and Google tokens live in the Tauri store under
+`~/.local/share/com.rcloneflix.app/`, not in localStorage. They are not encrypted at rest —
+treat that directory as sensitive.
 
 **"No remotes found" after importing config:** Make sure you selected `~/.config/rclone/rclone.conf`. In Files, press Ctrl+H to see hidden folders.
 
@@ -250,6 +282,8 @@ rcloneflix/
 │   ├── lib/
 │   │   ├── pin.ts          PIN hashing (SHA-256)
 │   │   ├── scanner.ts      Scan orchestrator + metadata fetching
+│   │   ├── secrets.ts      API keys / tokens via the Tauri store (not localStorage)
+│   │   ├── sync.ts         Google Drive backup & restore (OAuth PKCE)
 │   │   └── tauri.ts        Typed Tauri IPC wrappers
 │   ├── pages/
 │   │   ├── player/
@@ -268,7 +302,7 @@ rcloneflix/
         └── commands/
             ├── rclone.rs   Config parsing, file listing
             ├── scan.rs     File discovery, filename parsing
-            ├── player.rs   rclone serve HTTP, stream sessions
-            ├── google.rs   Google OAuth helpers
-            └── store.rs    Encrypted key storage
+            ├── player.rs   rclone serve HTTP, stream sessions, libVLC control
+            ├── google.rs   Google OAuth loopback listener
+            └── store.rs    Key/secret storage (Tauri store — not encrypted at rest)
 ```

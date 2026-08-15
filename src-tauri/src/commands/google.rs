@@ -15,25 +15,41 @@ pub struct GoogleTokens {
     pub display_name: String,
 }
 
+/// Percent-decode a query-string value. Decodes into a byte buffer first so
+/// multi-byte UTF-8 sequences (`%C3%A9`) survive; a byte-per-char decode would
+/// turn them into mojibake.
 fn url_decode(s: &str) -> String {
-    let mut result = String::new();
+    let mut out: Vec<u8> = Vec::with_capacity(s.len());
     let mut bytes = s.bytes();
     while let Some(b) = bytes.next() {
-        if b == b'%' {
-            let h1 = bytes.next().and_then(|b| (b as char).to_digit(16));
-            let h2 = bytes.next().and_then(|b| (b as char).to_digit(16));
-            if let (Some(h1), Some(h2)) = (h1, h2) {
-                result.push(((h1 << 4) | h2) as u8 as char);
-            } else {
-                result.push('%');
+        match b {
+            b'%' => {
+                let h1 = bytes.next();
+                let h2 = bytes.next();
+                match (h1, h2) {
+                    (Some(h1), Some(h2)) => {
+                        let hex = [h1, h2];
+                        match std::str::from_utf8(&hex)
+                            .ok()
+                            .and_then(|h| u8::from_str_radix(h, 16).ok())
+                        {
+                            Some(byte) => out.push(byte),
+                            None => {
+                                // Not a valid escape — keep the literal text.
+                                out.push(b'%');
+                                out.push(h1);
+                                out.push(h2);
+                            }
+                        }
+                    }
+                    _ => out.push(b'%'),
+                }
             }
-        } else if b == b'+' {
-            result.push(' ');
-        } else {
-            result.push(b as char);
+            b'+' => out.push(b' '),
+            other => out.push(other),
         }
     }
-    result
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Open the Google OAuth URL in the system browser after binding the local
@@ -137,7 +153,7 @@ fn extract_error(request: &str) -> Option<String> {
     None
 }
 
-/// Save Google tokens to encrypted store
+/// Save Google tokens to the Tauri store
 #[tauri::command]
 pub async fn save_google_tokens(
     app: AppHandle,

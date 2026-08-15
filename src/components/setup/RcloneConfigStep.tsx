@@ -1,6 +1,8 @@
-import { useState, useCallback } from "react";
+import { useState, useCallback, useEffect } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { Upload, FolderOpen, CheckCircle2, AlertCircle, Loader2, ChevronRight } from "lucide-react";
+import { readTextFile } from "@tauri-apps/plugin-fs";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { pickRcloneConfig, parseRcloneConfig } from "../../lib/tauri";
 import { useAppStore } from "../../store/appStore";
 import type { RcloneRemote } from "../../lib/tauri";
@@ -18,7 +20,12 @@ export function RcloneConfigStep({ onNext, onBack }: Props) {
   const [remotes, setRemotes] = useState<RcloneRemote[]>([]);
   const [isDragOver, setIsDragOver] = useState(false);
 
-  const { setRcloneConfigPath, setRemotes: storeSetRemotes, rcloneConfigPath } = useAppStore();
+  const {
+    setRcloneConfigPath,
+    setRemotes: storeSetRemotes,
+    setRcloneConfigContent,
+    rcloneConfigPath,
+  } = useAppStore();
 
   const processConfigFile = useCallback(async (path: string) => {
     setState("loading");
@@ -28,6 +35,15 @@ export function RcloneConfigStep({ onNext, onBack }: Props) {
       setRemotes(found);
       storeSetRemotes(found.map((r) => ({ name: r.name, type: r.remote_type })));
       setRcloneConfigPath(path);
+
+      // Capture the file itself so a Drive restore can rebuild it on another
+      // machine — without this the backup ships an empty config.
+      try {
+        setRcloneConfigContent(await readTextFile(path));
+      } catch {
+        // Non-fatal: local playback only needs the path.
+      }
+
       setState("success");
     } catch (e) {
       setState("error");
@@ -37,7 +53,7 @@ export function RcloneConfigStep({ onNext, onBack }: Props) {
           : "Could not parse config file. Make sure it's a valid rclone config."
       );
     }
-  }, [setRcloneConfigPath, storeSetRemotes]);
+  }, [setRcloneConfigPath, storeSetRemotes, setRcloneConfigContent]);
 
   const handlePickFile = async () => {
     const path = await pickRcloneConfig();
@@ -46,19 +62,29 @@ export function RcloneConfigStep({ onNext, onBack }: Props) {
     }
   };
 
-  const handleDrop = useCallback(
-    async (e: React.DragEvent) => {
-      e.preventDefault();
-      setIsDragOver(false);
-      const file = e.dataTransfer.files[0];
-      if (file) {
-        // In Tauri, we can get the path from the drag event
-        const path = (file as unknown as { path?: string }).path ?? file.name;
-        await processConfigFile(path);
-      }
-    },
-    [processConfigFile]
-  );
+  // Tauri v2's webview does not expose File.path, so HTML drag-and-drop cannot
+  // yield a real filesystem path. Real drops arrive via the window's
+  // onDragDropEvent instead; the DOM handler only tells the user to click.
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    getCurrentWebview()
+      .onDragDropEvent((event) => {
+        if (event.payload.type === "over") {
+          setIsDragOver(true);
+        } else if (event.payload.type === "drop") {
+          setIsDragOver(false);
+          const path = event.payload.paths?.[0];
+          if (path) void processConfigFile(path);
+        } else {
+          setIsDragOver(false);
+        }
+      })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => unlisten?.();
+  }, [processConfigFile]);
 
   return (
     <motion.div
@@ -91,7 +117,7 @@ export function RcloneConfigStep({ onNext, onBack }: Props) {
       <motion.div
         onDragOver={(e) => { e.preventDefault(); setIsDragOver(true); }}
         onDragLeave={() => setIsDragOver(false)}
-        onDrop={handleDrop}
+        onDrop={(e) => { e.preventDefault(); setIsDragOver(false); }}
         animate={{
           borderColor: isDragOver
             ? "#E8A020"

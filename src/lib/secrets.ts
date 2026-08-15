@@ -1,0 +1,117 @@
+/**
+ * Secret storage.
+ *
+ * API keys, the Google account tokens, and the rclone config body live in the
+ * Tauri store (a file under the app's data dir) rather than localStorage.
+ * localStorage is readable by anything running in the webview and is easy to
+ * exfiltrate; the store at least keeps secrets out of the web origin.
+ *
+ * The zustand store remains the single source of truth at runtime — these
+ * helpers only load secrets in at startup and write them back on change.
+ */
+
+import { invoke } from "@tauri-apps/api/core";
+import { useAppStore, type GoogleAccount } from "../store/appStore";
+
+type ApiKeys = { tmdb: string; theporndb: string };
+
+let loaded = false;
+
+/** Read secrets from the Tauri store into the app store. Call once at startup. */
+export async function loadSecrets(): Promise<void> {
+  const store = useAppStore.getState();
+
+  try {
+    const keys = await invoke<ApiKeys>("load_api_keys");
+    if (keys.tmdb) store.setTmdbApiKey(keys.tmdb);
+    if (keys.theporndb) store.setThePornDbApiKey(keys.theporndb);
+  } catch {
+    // No keys stored yet.
+  }
+
+  try {
+    const tokens = await invoke<{
+      access_token: string;
+      refresh_token: string;
+      expires_at: number;
+      email: string;
+      display_name: string;
+    } | null>("load_google_tokens");
+    if (tokens?.refresh_token) {
+      store.setGoogleAccount({
+        accessToken: tokens.access_token,
+        refreshToken: tokens.refresh_token,
+        expiresAt: tokens.expires_at,
+        email: tokens.email,
+        displayName: tokens.display_name,
+      });
+    }
+  } catch {
+    // Not signed in.
+  }
+
+  try {
+    const content = await invoke<string>("load_rclone_config_content");
+    if (content) store.setRcloneConfigContent(content);
+  } catch {
+    // No config captured yet.
+  }
+
+  loaded = true;
+}
+
+export async function persistApiKeys(keys: ApiKeys): Promise<void> {
+  await invoke("save_api_keys", { keys });
+}
+
+export async function persistGoogleAccount(account: GoogleAccount | null): Promise<void> {
+  if (!account) {
+    await invoke("clear_google_tokens");
+    return;
+  }
+  await invoke("save_google_tokens", {
+    tokens: {
+      access_token: account.accessToken,
+      refresh_token: account.refreshToken,
+      expires_at: account.expiresAt,
+      email: account.email,
+      display_name: account.displayName,
+    },
+  });
+}
+
+export async function persistRcloneConfigContent(content: string): Promise<void> {
+  await invoke("save_rclone_config_content", { content });
+}
+
+/**
+ * Mirror in-memory secret changes back to the Tauri store. Subscribing rather
+ * than writing at each call site means no future caller can forget to persist.
+ */
+export function startSecretSync(): () => void {
+  let prev = {
+    tmdb: useAppStore.getState().tmdbApiKey,
+    theporndb: useAppStore.getState().thePornDbApiKey,
+    account: useAppStore.getState().googleAccount,
+    config: useAppStore.getState().rcloneConfigContent,
+  };
+
+  return useAppStore.subscribe((s) => {
+    if (!loaded) return; // don't write back before the initial load finishes
+
+    if (s.tmdbApiKey !== prev.tmdb || s.thePornDbApiKey !== prev.theporndb) {
+      prev = { ...prev, tmdb: s.tmdbApiKey, theporndb: s.thePornDbApiKey };
+      void persistApiKeys({ tmdb: s.tmdbApiKey, theporndb: s.thePornDbApiKey }).catch(() => {});
+    }
+
+    if (s.googleAccount !== prev.account) {
+      prev = { ...prev, account: s.googleAccount };
+      void persistGoogleAccount(s.googleAccount).catch(() => {});
+    }
+
+    if (s.rcloneConfigContent !== prev.config) {
+      prev = { ...prev, config: s.rcloneConfigContent };
+      void persistRcloneConfigContent(s.rcloneConfigContent).catch(() => {});
+    }
+  });
+}

@@ -9,6 +9,49 @@ use tokio::process::Command as TokioCommand;
 use tauri::{AppHandle, Emitter, Manager, State};
 use vlc::MediaPlayerAudioEx;
 
+/// Track descriptions surfaced to the UI. `id` is a libVLC track id, not an
+/// ffprobe stream index — libVLC ids are what `libvlc_audio_set_track` and
+/// `libvlc_video_set_spu` expect, and `-1` always means "disabled".
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VlcTrack {
+    pub id: i32,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct VlcTrackList {
+    pub audio: Vec<VlcTrack>,
+    pub subtitle: Vec<VlcTrack>,
+    pub current_audio: i32,
+    pub current_subtitle: i32,
+}
+
+/// Enumerate a libVLC track description linked list.
+///
+/// vlc-rs's own `get_audio_track_description` walks with `while !p_next.is_null()`,
+/// which silently drops the final entry, so we walk the list ourselves.
+unsafe fn collect_track_descriptions(
+    head: *mut vlc::sys::libvlc_track_description_t,
+) -> Vec<VlcTrack> {
+    let mut out = Vec::new();
+    let mut p = head;
+    while !p.is_null() {
+        let name = if (*p).psz_name.is_null() {
+            String::new()
+        } else {
+            std::ffi::CStr::from_ptr((*p).psz_name)
+                .to_string_lossy()
+                .into_owned()
+        };
+        out.push(VlcTrack { id: (*p).i_id, name });
+        p = (*p).p_next;
+    }
+    if !head.is_null() {
+        vlc::sys::libvlc_track_description_list_release(head);
+    }
+    out
+}
+
 // ── VLC thread command ────────────────────────────────────────────────────────
 
 enum VlcCmd {
@@ -20,6 +63,8 @@ enum VlcCmd {
     SetVolume(i32), // 0-100
     SetAudioTrack(i32),
     SetSubtitleTrack(i32),
+    /// Ask the VLC thread for the current track lists; reply on the channel.
+    QueryTracks(mpsc::Sender<VlcTrackList>),
     #[cfg(target_os = "linux")]
     SetWindow(u32), // X11 drawable XID
     Shutdown,
@@ -38,6 +83,9 @@ pub struct VlcManager {
     serve_daemons: Mutex<HashMap<String, DaemonSession>>,
     /// rclone serve http processes for epub/pdf readers, keyed by session id
     book_sessions: Mutex<HashMap<String, Child>>,
+    /// Serialises daemon startup so two concurrent plays of the same remote
+    /// cannot both spawn an rclone process and leak the loser.
+    spawn_lock: tokio::sync::Mutex<()>,
 }
 
 impl VlcManager {
@@ -48,6 +96,7 @@ impl VlcManager {
             cmd_tx: Mutex::new(tx),
             serve_daemons: Mutex::new(HashMap::new()),
             book_sessions: Mutex::new(HashMap::new()),
+            spawn_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -64,16 +113,26 @@ impl VlcManager {
         config_path: &str,
         remote_root: &str,
     ) -> Result<u16, String> {
-        // 1. Check if an active server process exists for remote_root
-        {
+        // Hold the spawn lock across the whole check-then-spawn sequence so
+        // concurrent callers reuse one daemon instead of racing to create two.
+        let _guard = self.spawn_lock.lock().await;
+
+        // 1. Check if an active server process exists for remote_root.
+        //    The liveness probe must happen with the std mutex released,
+        //    otherwise its guard would be held across an await point.
+        let existing_port = {
+            let daemons = self.serve_daemons.lock().unwrap();
+            daemons.get(remote_root).map(|s| s.port)
+        };
+
+        if let Some(port) = existing_port {
+            if is_port_open(port).await {
+                return Ok(port);
+            }
             let mut daemons = self.serve_daemons.lock().unwrap();
-            if let Some(session) = daemons.get_mut(remote_root) {
-                if std::net::TcpStream::connect(format!("127.0.0.1:{}", session.port)).is_ok() {
-                    return Ok(session.port);
-                } else {
-                    let _ = session.child.kill();
-                    daemons.remove(remote_root);
-                }
+            if let Some(mut session) = daemons.remove(remote_root) {
+                let _ = session.child.kill();
+                let _ = session.child.wait();
             }
         }
 
@@ -96,8 +155,10 @@ impl VlcManager {
                 &format!("127.0.0.1:{}", port),
                 "--read-only",
                 "--no-checksum",
-                "--allow-origin",
-                "*",
+                // No --allow-origin: the stream is only ever consumed by
+                // <video>/<audio> src and by VLC, none of which need CORS.
+                // A wildcard would let any site the user visits read the whole
+                // remote over loopback.
                 remote_root,
             ])
             .spawn()
@@ -119,20 +180,30 @@ impl VlcManager {
     }
 }
 
-impl Drop for VlcManager {
-    fn drop(&mut self) {
-        if let Ok(tx) = self.cmd_tx.lock() {
-            let _ = tx.send(VlcCmd::Shutdown);
-        }
+impl VlcManager {
+    /// Stop playback and reap every child process. Safe to call more than once.
+    pub fn shutdown_all(&self) {
+        let _ = self.send(VlcCmd::Stop);
         if let Ok(mut map) = self.serve_daemons.lock() {
             for (_, mut session) in map.drain() {
                 let _ = session.child.kill();
+                let _ = session.child.wait();
             }
         }
         if let Ok(mut map) = self.book_sessions.lock() {
             for (_, mut c) in map.drain() {
                 let _ = c.kill();
+                let _ = c.wait();
             }
+        }
+    }
+}
+
+impl Drop for VlcManager {
+    fn drop(&mut self) {
+        self.shutdown_all();
+        if let Ok(tx) = self.cmd_tx.lock() {
+            let _ = tx.send(VlcCmd::Shutdown);
         }
     }
 }
@@ -226,9 +297,30 @@ fn vlc_thread(rx: mpsc::Receiver<VlcCmd>, app: AppHandle) {
                 let _ = player.set_volume(vol);
             }
 
+            Ok(VlcCmd::SetAudioTrack(id)) => {
+                // libVLC applies this to the playing media immediately.
+                unsafe { vlc::sys::libvlc_audio_set_track(player.raw(), id) };
+            }
+            Ok(VlcCmd::SetSubtitleTrack(id)) => {
+                // -1 disables subtitles.
+                unsafe { vlc::sys::libvlc_video_set_spu(player.raw(), id) };
+            }
+            Ok(VlcCmd::QueryTracks(reply)) => {
+                let tracks = unsafe {
+                    VlcTrackList {
+                        audio: collect_track_descriptions(
+                            vlc::sys::libvlc_audio_get_track_description(player.raw()),
+                        ),
+                        subtitle: collect_track_descriptions(
+                            vlc::sys::libvlc_video_get_spu_description(player.raw()),
+                        ),
+                        current_audio: vlc::sys::libvlc_audio_get_track(player.raw()),
+                        current_subtitle: vlc::sys::libvlc_video_get_spu(player.raw()),
+                    }
+                };
+                let _ = reply.send(tracks);
+            }
             #[cfg(target_os = "linux")]
-            Ok(VlcCmd::SetAudioTrack(_id)) => {}
-            Ok(VlcCmd::SetSubtitleTrack(_id)) => {}
             Ok(VlcCmd::SetWindow(xid)) => {
                 player.set_xwindow(xid);
             }
@@ -376,11 +468,16 @@ fn find_fuse_local_path(_remote_name: &str, _relative_path: &str) -> Option<Path
     None
 }
 
+/// Non-blocking liveness probe for a loopback port.
+pub async fn is_port_open(port: u16) -> bool {
+    tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok()
+}
+
 /// Poll until the TCP port is accepting connections (rclone serve http is ready).
 pub async fn wait_for_port(port: u16) -> Result<(), String> {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while std::time::Instant::now() < deadline {
-        if std::net::TcpStream::connect(format!("127.0.0.1:{}", port)).is_ok() {
+        if is_port_open(port).await {
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -487,14 +584,30 @@ pub async fn player_stop(vlc: State<'_, VlcManager>) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn player_set_audio_track(vlc: State<'_, VlcManager>, track_id: i32) -> Result<(), String> {
-    let _ = vlc.send(VlcCmd::SetAudioTrack(track_id));
+    if !vlc.send(VlcCmd::SetAudioTrack(track_id)) {
+        return Err("VLC player is not available".to_string());
+    }
     Ok(())
 }
 
 #[tauri::command]
 pub async fn player_set_subtitle_track(vlc: State<'_, VlcManager>, track_id: i32) -> Result<(), String> {
-    let _ = vlc.send(VlcCmd::SetSubtitleTrack(track_id));
+    if !vlc.send(VlcCmd::SetSubtitleTrack(track_id)) {
+        return Err("VLC player is not available".to_string());
+    }
     Ok(())
+}
+
+/// Ask libVLC which audio/subtitle tracks the currently playing media exposes.
+/// Only meaningful while the native VLC path is in use.
+#[tauri::command]
+pub async fn player_get_tracks(vlc: State<'_, VlcManager>) -> Result<VlcTrackList, String> {
+    let (tx, rx) = mpsc::channel();
+    if !vlc.send(VlcCmd::QueryTracks(tx)) {
+        return Err("VLC player is not available".to_string());
+    }
+    rx.recv_timeout(Duration::from_millis(2000))
+        .map_err(|_| "Timed out querying VLC tracks".to_string())
 }
 
 /// Start an rclone HTTP server for an epub/pdf file and return its URL.
@@ -561,6 +674,21 @@ pub async fn stop_all_sessions(vlc: State<'_, VlcManager>) -> Result<(), String>
 
 // ── Book download (epub / pdf) ────────────────────────────────────────────────
 
+/// Strip anything that could escape the temp directory. Returns None when the
+/// input has no usable characters left.
+fn sanitize_path_component(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ' '))
+        .collect();
+    let cleaned = cleaned.trim_matches(['.', ' ']).to_string();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
 #[tauri::command]
 pub async fn download_book_to_temp(
     app: AppHandle,
@@ -568,18 +696,21 @@ pub async fn download_book_to_temp(
     remote_path: String,
     session_id: String,
 ) -> Result<String, String> {
-    let filename = remote_path
+    let raw_filename = remote_path
         .rsplit('/')
         .find(|s| !s.is_empty() && !s.ends_with(':'))
         .unwrap_or("book");
+    let filename = sanitize_path_component(raw_filename).unwrap_or_else(|| "book".to_string());
+    let session_dir = sanitize_path_component(&session_id)
+        .ok_or_else(|| "Invalid session id".to_string())?;
 
     let temp_dir = std::env::temp_dir()
         .join("rcloneflix-books")
-        .join(&session_id);
+        .join(&session_dir);
     std::fs::create_dir_all(&temp_dir)
         .map_err(|e| format!("Failed to create temp dir: {}", e))?;
 
-    let local_path = temp_dir.join(filename);
+    let local_path = temp_dir.join(&filename);
     let rclone = rclone_binary(&app);
 
     let output = TokioCommand::new(&rclone)
@@ -604,26 +735,23 @@ pub async fn download_book_to_temp(
 
 #[tauri::command]
 pub fn cleanup_book_temp(session_id: String) {
+    let Some(clean_id) = sanitize_path_component(&session_id) else {
+        return;
+    };
     let temp_dir = std::env::temp_dir()
         .join("rcloneflix-books")
-        .join(&session_id);
+        .join(&clean_id);
     if temp_dir.exists() {
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }
 
-// ── Legacy media info (ffprobe) ───────────────────────────────────────────────
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct SubtitleTrack {
-    pub index: u32,
-    pub language: Option<String>,
-    pub title: Option<String>,
-}
+// ── Media info (ffprobe) ──────────────────────────────────────────────────────
 
 #[tauri::command]
 pub async fn get_media_info(file_url: String) -> Result<serde_json::Value, String> {
-    let output = Command::new("ffprobe")
+    // ffprobe against a remote stream can take seconds — keep it off the runtime.
+    let output = TokioCommand::new("ffprobe")
         .args([
             "-v",
             "quiet",
@@ -632,7 +760,8 @@ pub async fn get_media_info(file_url: String) -> Result<serde_json::Value, Strin
             "-show_streams",
             &file_url,
         ])
-        .output();
+        .output()
+        .await;
 
     match output {
         Ok(o) if o.status.success() => {

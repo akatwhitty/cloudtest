@@ -1,12 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
-use tauri::{AppHandle, Emitter, Manager};
-use crate::commands::player::{parse_remote_root, percent_encode_path, wait_for_port};
-
-// Global storage for the rclone serve child process (so it doesn't get dropped)
-use std::sync::Mutex;
-static SERVE_PROCESS: Mutex<Option<Child>> = Mutex::new(None);
+use tokio::process::Command as TokioCommand;
+use tauri::{AppHandle, Manager};
 
 /// Represents a single rclone remote parsed from the config file
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -111,7 +106,7 @@ pub async fn list_remote_path(
 ) -> Result<Vec<RcloneListItem>, String> {
     let rclone = rclone_binary(&app);
 
-    let output = Command::new(&rclone)
+    let output = TokioCommand::new(&rclone)
         .args([
             "lsjson",
             "--config",
@@ -120,6 +115,7 @@ pub async fn list_remote_path(
             &remote_path,
         ])
         .output()
+        .await
         .map_err(|e| format!("Failed to run rclone: {}. Is rclone installed?", e))?;
 
     if !output.status.success() {
@@ -165,85 +161,13 @@ pub async fn list_remote_path(
 pub async fn get_rclone_version(app: AppHandle) -> Result<String, String> {
     let rclone = rclone_binary(&app);
 
-    let output = Command::new(&rclone)
+    let output = TokioCommand::new(&rclone)
         .arg("version")
         .output()
+        .await
         .map_err(|e| format!("rclone not found: {}", e))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let first_line = stdout.lines().next().unwrap_or("rclone unknown").to_string();
     Ok(first_line)
-}
-
-/// Start rclone serve http for a remote path and return the local URL.
-/// This is used for streaming video/audio via libVLC.
-/// Spins up a dedicated rclone serve http process and returns the local URL.
-#[tauri::command]
-pub async fn get_stream_url(
-    app: AppHandle,
-    config_path: String,
-    remote_path: String,
-) -> Result<String, String> {
-    let rclone = rclone_binary(&app);
-    
-    // Pick an available port with retry logic
-    let mut last_error = None;
-    for _ in 0..3 {
-        let port = portpicker::pick_unused_port().ok_or("No available port")?;
-        
-        // Parse remote path to get root and sub-path
-        let (remote_name, sub_path) = parse_remote_root(&remote_path);
-        let remote_root = format!("{}:{}", remote_name, 
-            if sub_path.starts_with('/') { &sub_path[1..] } else { &sub_path });
-        
-        let _ = app.emit(
-            "rclone:status",
-            serde_json::json!({ "state": "starting", "message": "Starting stream server…" }),
-        );
-
-        let mut child = Command::new(&rclone)
-            .args([
-                "serve", "http",
-                "--config", &config_path,
-                "--addr", &format!("127.0.0.1:{}", port),
-                "--read-only",
-                "--no-checksum",
-                "--allow-origin", "*",
-                &remote_root,
-            ])
-            .spawn()
-            .map_err(|e| format!("Failed to start rclone serve: {}", e))?;
-
-        // Wait for server to be ready
-        match wait_for_port(port).await {
-            Ok(()) => {
-                // Store child process in global so it doesn't get killed when dropped
-                if let Ok(mut guard) = SERVE_PROCESS.lock() {
-                    // Kill any previous process
-                    if let Some(mut old) = guard.take() {
-                        let _ = old.kill();
-                    }
-                    *guard = Some(child);
-                }
-                
-                let _ = app.emit(
-                    "rclone:status",
-                    serde_json::json!({ "state": "ready", "message": "Stream ready" }),
-                );
-                
-                // Build URL - the file path within the served root
-                let file_name = remote_path.rsplit('/').next().unwrap_or(&remote_path);
-                let encoded = percent_encode_path(file_name);
-                return Ok(format!("http://127.0.0.1:{}/{}", port, encoded));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                last_error = Some(e);
-                // Try again with a different port
-                continue;
-            }
-        }
-    }
-    
-    Err(last_error.unwrap_or_else(|| "Failed to start stream server".to_string()))
 }

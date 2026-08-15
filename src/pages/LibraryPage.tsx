@@ -35,7 +35,10 @@ export function LibraryPage({ libraryType }: Props) {
   const [search, setSearch] = useState("");
   const [sort, setSort] = useState<SortKey>("addedAt");
 
-  const library = libraries.find((l) => l.type === libraryType);
+  const matchingLibraries = useMemo(
+    () => libraries.filter((l) => l.type === libraryType),
+    [libraries, libraryType]
+  );
 
   const isAdult = libraryType === "adult";
   const pinLocked = isAdult && adultSettings.pinEnabled && !adultSettings.unlocked;
@@ -43,33 +46,39 @@ export function LibraryPage({ libraryType }: Props) {
   const isBookLibrary = libraryType === "audiobooks" || libraryType === "books";
 
   const allItems = useMemo(() => {
-    if (!library) return [];
+    if (matchingLibraries.length === 0) return [];
 
-    if (isBookLibrary) {
-      const groups = selectAudiobooks(mediaItems, library.id);
-      return groups.map((g) => {
-        const first = g.tracks[0];
-        return {
-          ...first,
-          id: g.id,
-          title: g.title,
-          author: g.author,
-          posterUrl: g.posterUrl || first.posterUrl,
-          overview: g.overview || first.overview,
-          year: g.year || first.year,
-        };
-      });
+    let items: MediaItem[] = [];
+    for (const lib of matchingLibraries) {
+      if (isBookLibrary) {
+        const groups = selectAudiobooks(mediaItems, lib.id);
+        const bookItems = groups.map((g) => {
+          const first = g.tracks[0];
+          return {
+            ...first,
+            id: g.id,
+            title: g.title,
+            author: g.author,
+            posterUrl: g.posterUrl || first.posterUrl,
+            overview: g.overview || first.overview,
+            year: g.year || first.year,
+          };
+        });
+        items.push(...bookItems);
+      } else {
+        items.push(...selectItemsByLibrary(mediaItems, lib.id));
+      }
     }
-
-    return selectItemsByLibrary(mediaItems, library.id);
-  }, [mediaItems, library, isBookLibrary]);
+    return items;
+  }, [mediaItems, matchingLibraries, isBookLibrary]);
 
   const inProgress = useMemo(() => {
-    if (!library) return [];
-    return selectInProgress(mediaItems, watchProgress).filter(
-      (i) => i.libraryId === library.id
+    if (matchingLibraries.length === 0) return [];
+    const libIds = new Set(matchingLibraries.map((l) => l.id));
+    return selectInProgress(mediaItems, watchProgress).filter((i) =>
+      libIds.has(i.libraryId)
     );
-  }, [mediaItems, watchProgress, library]);
+  }, [mediaItems, watchProgress, matchingLibraries]);
 
   const filtered = useMemo(() => {
     let items = [...allItems];
@@ -100,17 +109,26 @@ export function LibraryPage({ libraryType }: Props) {
     navigate("/detail", { state: { item } });
   };
 
+  const handleScanAllTypeLibraries = async () => {
+    for (const lib of matchingLibraries) {
+      await scanLibrary(lib, {
+        tmdb: tmdbApiKey,
+        theporndb: thePornDbApiKey,
+      });
+    }
+  };
+
   if (pinLocked) {
     return <AdultPinLock />;
   }
 
   const displayName =
-    library?.name ??
+    matchingLibraries[0]?.name ??
     libraryType.charAt(0).toUpperCase() + libraryType.slice(1);
 
   return (
     <div className="flex flex-col h-full">
-      <ScanBar libraryId={library?.id} />
+      <ScanBar libraryId={matchingLibraries[0]?.id} />
       <div className="flex-1 overflow-y-auto">
         {/* Header */}
         <div className="px-8 pt-8 pb-4 flex items-end justify-between">
@@ -119,34 +137,27 @@ export function LibraryPage({ libraryType }: Props) {
               {displayName.toUpperCase()}
             </h1>
             <p className="text-subtle font-body text-sm mt-1">
-              {filtered.length} {filtered.length === 1 ? "book / item" : "books / items"}
-              {library && (
+              {filtered.length} {filtered.length === 1 ? "item" : "items"}
+              {matchingLibraries.length > 0 && (
                 <span className="ml-2 font-mono text-xs">
-                  ·{" "}
-                  {library.remotePaths.length === 1
-                    ? library.remotePaths[0]
-                    : `${library.remotePaths.length} folders`}
+                  · {matchingLibraries.length}{" "}
+                  {matchingLibraries.length === 1 ? "library" : "libraries"}
                 </span>
               )}
             </p>
           </div>
-          {library && (
+          {matchingLibraries.length > 0 && (
             <button
-              onClick={() =>
-                scanLibrary(library, {
-                  tmdb: tmdbApiKey,
-                  theporndb: thePornDbApiKey,
-                })
-              }
+              onClick={handleScanAllTypeLibraries}
               className="btn-secondary text-xs py-2 px-3 flex items-center gap-1.5"
             >
-              Scan Library
+              Scan Libraries
             </button>
           )}
         </div>
 
         {/* No library configured */}
-        {!library && (
+        {matchingLibraries.length === 0 && (
           <div className="px-8 py-16 text-center">
             <p className="text-subtle font-body text-sm mb-3">
               No {libraryType} library configured yet.
@@ -160,7 +171,7 @@ export function LibraryPage({ libraryType }: Props) {
           </div>
         )}
 
-        {library && (
+        {matchingLibraries.length > 0 && (
           <>
             {/* Continue Watching / Listening */}
             {inProgress.length > 0 && (
@@ -186,7 +197,7 @@ export function LibraryPage({ libraryType }: Props) {
                   type="text"
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
-                  placeholder="Search books or authors..."
+                  placeholder="Search titles or authors..."
                   className="input-field pl-9 py-2 text-sm"
                 />
               </div>
