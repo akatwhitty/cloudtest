@@ -1,6 +1,6 @@
 [package]
 name = "rcloneflix"
-version = "0.1.0"
+version = "0.2.1"
 description = "RcloneFlix - Stream media from rclone remotes"
 authors = ["RcloneFlix"]
 edition = "2021"
@@ -17,7 +17,7 @@ path = "src/main.rs"
 tauri-build = { version = "2.0", features = [] }
 
 [dependencies]
-tauri = { version = "2.0", features = [] }
+tauri = { version = "2.0", features = ["protocol-asset"] }
 tauri-plugin-dialog = "2.0"
 tauri-plugin-fs = "2.0"
 tauri-plugin-store = "2.0"
@@ -30,3 +30,5 @@ anyhow = "1"
 portpicker = "0.1"
 vlc-rs = "0.3"
 raw-window-handle = "0.6"
+regex = "1.10"
+

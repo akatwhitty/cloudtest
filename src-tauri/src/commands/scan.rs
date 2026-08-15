@@ -3,6 +3,8 @@ use std::process::Command;
 use std::path::PathBuf;
 use tauri::{AppHandle, Emitter};
 use tauri::Manager;
+use regex::Regex;
+use std::sync::OnceLock;
 
 /// A discovered file from a remote path
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -133,9 +135,11 @@ pub async fn scan_library_files(
         }
     }
 
-    // Find removed files (in known but not in current scan)
+    // Find removed files (only among files in known_set that belong to the remote_path being scanned)
+    let prefix = format!("{}/", remote_path.trim_end_matches('/'));
     let removed_paths: Vec<String> = known_set
-        .difference(&found_paths)
+        .iter()
+        .filter(|p| (p.starts_with(&prefix) || *p == &remote_path) && !found_paths.contains(*p))
         .cloned()
         .collect();
 
@@ -158,157 +162,119 @@ pub async fn scan_library_files(
     })
 }
 
-/// Parse a filename into title, year, season, episode
-/// Handles common naming conventions:
-///   "The.Dark.Knight.2008.mkv"
-///   "Breaking.Bad.S03E07.mkv"
-///   "The Wire - 1x01 - The Target.mkv"
+// ── Compiled Regex Singletons ───────────────────────────────────────────────────
+
+static RE_SEASON_EPISODE: OnceLock<Regex> = OnceLock::new();
+static RE_ALT_EPISODE: OnceLock<Regex> = OnceLock::new();
+static RE_YEAR: OnceLock<Regex> = OnceLock::new();
+static RE_SCENE_TAGS: OnceLock<Regex> = OnceLock::new();
+
+fn season_episode_regex() -> &'static Regex {
+    RE_SEASON_EPISODE.get_or_init(|| {
+        Regex::new(r"(?i)[sS](\d{1,2})[eE](\d{1,2})").unwrap()
+    })
+}
+
+fn alt_episode_regex() -> &'static Regex {
+    RE_ALT_EPISODE.get_or_init(|| {
+        Regex::new(r"(?i)\b(\d{1,2})x(\d{1,2})\b").unwrap()
+    })
+}
+
+fn year_regex() -> &'static Regex {
+    RE_YEAR.get_or_init(|| {
+        Regex::new(r"\b(19\d\d|20\d\d)\b").unwrap()
+    })
+}
+
+fn scene_tags_regex() -> &'static Regex {
+    RE_SCENE_TAGS.get_or_init(|| {
+        Regex::new(r"(?i)\b(1080p|720p|2160p|4k|hdr|web[-.]?dl|webrip|bluray|hdtv|x264|x265|h264|hevc|aac|ddp?\d?\.?\d?|proper|repack|remux|dsnp|atvp|amzn|netflix|hbo)\b.*").unwrap()
+    })
+}
+
+/// Parse a media filename into clean title, year, season, episode
 #[tauri::command]
 pub fn parse_media_filename(filename: String) -> ParsedTitle {
-    let stem = filename
-        .rsplit('.')
-        .skip(1)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect::<Vec<_>>()
-        .join(".");
+    // Strip extension
+    let stem = if let Some(pos) = filename.rfind('.') {
+        &filename[..pos]
+    } else {
+        &filename
+    };
 
-    // Try to detect TV episode: S01E01 or 1x01 patterns
-    let season_episode_re = [
-        // SxxExx
-        (r"[Ss](\d{1,2})[Ee](\d{1,2})", true),
-        // NxNN
-        (r"(\d{1,2})[xX](\d{1,2})", true),
-    ];
-
-    for (pattern, _) in &season_episode_re {
-        if let Some(caps) = simple_regex_match(&stem, pattern) {
-            let before_match = &stem[..caps.start];
-            let title = clean_title(before_match);
+    // 1. Check TV Season/Episode S01E01 pattern
+    if let Some(caps) = season_episode_regex().captures(stem) {
+        if let (Some(m), Some(s_m), Some(e_m)) = (caps.get(0), caps.get(1), caps.get(2)) {
+            let before = &stem[..m.start()];
+            let title = clean_title(before);
+            let season = s_m.as_str().parse().ok();
+            let episode = e_m.as_str().parse().ok();
             return ParsedTitle {
                 title,
-                year: None,
-                season: caps.group1.parse().ok(),
-                episode: caps.group2.parse().ok(),
+                year: extract_year(before),
+                season,
+                episode,
                 is_episode: true,
             };
         }
     }
 
-    // Try to extract year: 4-digit number between 1900-2099
-    if let Some(year_match) = find_year(&stem) {
-        let before_year = &stem[..year_match.start];
-        let title = clean_title(before_year);
-        return ParsedTitle {
-            title,
-            year: Some(year_match.year),
-            season: None,
-            episode: None,
-            is_episode: false,
-        };
+    // 2. Check TV Season/Episode 1x01 pattern
+    if let Some(caps) = alt_episode_regex().captures(stem) {
+        if let (Some(m), Some(s_m), Some(e_m)) = (caps.get(0), caps.get(1), caps.get(2)) {
+            let before = &stem[..m.start()];
+            let title = clean_title(before);
+            let season = s_m.as_str().parse().ok();
+            let episode = e_m.as_str().parse().ok();
+            return ParsedTitle {
+                title,
+                year: extract_year(before),
+                season,
+                episode,
+                is_episode: true,
+            };
+        }
     }
 
-    // Fallback: just clean the whole stem
+    // 3. Movie or standard title: check for Year
+    let year = extract_year(stem);
+    let title_part = if let Some(caps) = year_regex().captures(stem) {
+        if let Some(m) = caps.get(0) {
+            &stem[..m.start()]
+        } else {
+            stem
+        }
+    } else {
+        stem
+    };
+
     ParsedTitle {
-        title: clean_title(&stem),
-        year: None,
+        title: clean_title(title_part),
+        year,
         season: None,
         episode: None,
         is_episode: false,
     }
 }
 
-// ── Simple regex helpers (no regex crate dependency) ──────────────────────────
-
-struct RegexMatch {
-    start: usize,
-    group1: String,
-    group2: String,
-}
-
-fn simple_regex_match(text: &str, pattern: &str) -> Option<RegexMatch> {
-    // Minimal pattern matching for S01E01 and 1x01 without regex crate
-    let bytes = text.as_bytes();
-
-    if pattern.contains("[Ss]") {
-        // SxxExx pattern
-        for i in 0..bytes.len().saturating_sub(5) {
-            if bytes[i] == b'S' || bytes[i] == b's' {
-                let rest = &text[i+1..];
-                let mut s_end = 0;
-                while s_end < rest.len() && rest.as_bytes()[s_end].is_ascii_digit() { s_end += 1; }
-                if s_end == 0 || s_end > 2 { continue; }
-                let season_str = &rest[..s_end];
-                let rest2 = &rest[s_end..];
-                if rest2.len() < 3 { continue; }
-                if rest2.as_bytes()[0] != b'E' && rest2.as_bytes()[0] != b'e' { continue; }
-                let rest3 = &rest2[1..];
-                let mut e_end = 0;
-                while e_end < rest3.len() && rest3.as_bytes()[e_end].is_ascii_digit() { e_end += 1; }
-                if e_end == 0 || e_end > 2 { continue; }
-                let episode_str = &rest3[..e_end];
-                return Some(RegexMatch {
-                    start: i,
-                    group1: season_str.to_string(),
-                    group2: episode_str.to_string(),
-                });
-            }
-        }
-    } else {
-        // NxNN pattern
-        for i in 0..bytes.len().saturating_sub(3) {
-            if bytes[i].is_ascii_digit() {
-                let mut s_end = i;
-                while s_end < bytes.len() && bytes[s_end].is_ascii_digit() { s_end += 1; }
-                if s_end - i > 2 { continue; }
-                if s_end >= bytes.len() { continue; }
-                if bytes[s_end] != b'x' && bytes[s_end] != b'X' { continue; }
-                let e_start = s_end + 1;
-                let mut e_end = e_start;
-                while e_end < bytes.len() && bytes[e_end].is_ascii_digit() { e_end += 1; }
-                if e_end == e_start || e_end - e_start > 2 { continue; }
-                return Some(RegexMatch {
-                    start: i,
-                    group1: text[i..s_end].to_string(),
-                    group2: text[e_start..e_end].to_string(),
-                });
-            }
-        }
-    }
-    None
-}
-
-struct YearMatch {
-    start: usize,
-    year: u32,
-}
-
-fn find_year(text: &str) -> Option<YearMatch> {
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i + 4 <= bytes.len() {
-        if bytes[i..i+4].iter().all(|b| b.is_ascii_digit()) {
-            let year: u32 = text[i..i+4].parse().unwrap_or(0);
-            if year >= 1900 && year <= 2099 {
-                // Make sure it's surrounded by non-digit chars or boundaries
-                let before_ok = i == 0 || !bytes[i-1].is_ascii_digit();
-                let after_ok = i + 4 >= bytes.len() || !bytes[i+4].is_ascii_digit();
-                if before_ok && after_ok {
-                    return Some(YearMatch { start: i, year });
-                }
-            }
-        }
-        i += 1;
-    }
-    None
+fn extract_year(text: &str) -> Option<u32> {
+    year_regex()
+        .captures(text)
+        .and_then(|c| c.get(1))
+        .and_then(|m| m.as_str().parse().ok())
 }
 
 fn clean_title(raw: &str) -> String {
-    raw
+    // Strip scene quality tags
+    let stripped = scene_tags_regex().replace(raw, "");
+
+    let cleaned = stripped
         .replace('.', " ")
         .replace('_', " ")
-        .replace('-', " ")
+        .replace('-', " ");
+
+    let words: Vec<String> = cleaned
         .split_whitespace()
         .filter(|w| !w.is_empty())
         .map(|w| {
@@ -318,10 +284,14 @@ fn clean_title(raw: &str) -> String {
                 Some(f) => f.to_uppercase().to_string() + c.as_str(),
             }
         })
-        .collect::<Vec<_>>()
-        .join(" ")
-        .trim()
-        .to_string()
+        .collect();
+
+    let result = words.join(" ").trim().to_string();
+    if result.is_empty() {
+        raw.trim().to_string()
+    } else {
+        result
+    }
 }
 
 /// Generate a stable ID for a media item from its remote path

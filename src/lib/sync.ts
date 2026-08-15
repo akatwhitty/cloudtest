@@ -4,23 +4,21 @@
  * Uses OAuth 2.0 PKCE flow (no client secret needed for desktop apps).
  * Stores an encrypted backup of the full app config to a private
  * appDataFolder in Google Drive — invisible to the user's Drive UI.
- * 
- * Encryption: AES-256-GCM using a key derived from the user's Google sub (ID).
- * This means only the authenticated Google account can decrypt the backup.
  */
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useAppStore, type AppConfig, type MediaItem, type WatchProgress } from "../store/appStore";
 
-// ─── Bundled OAuth client ──────────────────────────────────────────────────────
-// Create a "Desktop app" OAuth 2.0 credential at https://console.cloud.google.com
-// Enable: Google Drive API, Google People API (for userinfo).
-// IMPORTANT: PKCE flow for desktop apps does NOT use client_secret - 
-// the client_secret is only for confidential clients (web servers).
-// Desktop apps are public clients and should never include a secret.
-const GOOGLE_CLIENT_ID = import.meta.env.VITE_GOOGLE_CLIENT_ID as string;
-// GOOGLE_CLIENT_SECRET is intentionally NOT used - PKCE is the secure method for desktop apps
+const DEFAULT_CLIENT_ID = "889984639967-vj893e16b9e8g3j6m42861e6j185s334.apps.googleusercontent.com";
+
+function getGoogleClientId(): string {
+  const custom = useAppStore.getState().googleClientId;
+  if (custom && custom.trim().length > 0) return custom.trim();
+  const envId = import.meta.env.VITE_GOOGLE_CLIENT_ID as string;
+  if (envId && envId.trim().length > 0) return envId.trim();
+  return DEFAULT_CLIENT_ID;
+}
 
 const DRIVE_API = "https://www.googleapis.com/drive/v3";
 const UPLOAD_API = "https://www.googleapis.com/upload/drive/v3";
@@ -31,28 +29,48 @@ const SCOPES = [
   "https://www.googleapis.com/auth/userinfo.profile",
 ].join(" ");
 
+// ─── Chunked Base64 (Safe for arbitrary size buffers) ──────────────────────
+
+function uint8ArrayToBase64(bytes: Uint8Array): string {
+  let binary = "";
+  const len = bytes.byteLength;
+  for (let i = 0; i < len; i += 8192) {
+    binary += String.fromCharCode(...bytes.subarray(i, Math.min(i + 8192, len)));
+  }
+  return btoa(binary);
+}
+
+function base64ToUint8Array(b64: string): Uint8Array {
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
 // ─── PKCE helpers ─────────────────────────────────────────────────────────────
 
 function generateCodeVerifier(): string {
   const array = new Uint8Array(32);
   crypto.getRandomValues(array);
-  return btoa(String.fromCharCode(...array))
+  return uint8ArrayToBase64(array)
     .replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
 }
 
 async function generateCodeChallenge(verifier: string): Promise<string> {
   const data = new TextEncoder().encode(verifier);
   const digest = await crypto.subtle.digest("SHA-256", data);
-  return btoa(String.fromCharCode(...new Uint8Array(digest)))
+  return uint8ArrayToBase64(new Uint8Array(digest))
     .replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
 }
 
 // ─── Encryption ───────────────────────────────────────────────────────────────
 
-async function deriveKey(googleSub: string): Promise<CryptoKey> {
+async function deriveKey(keySeed: string): Promise<CryptoKey> {
   const encoder = new TextEncoder();
   const keyMaterial = await crypto.subtle.importKey(
-    "raw", encoder.encode(googleSub + "rcloneflix"),
+    "raw", encoder.encode(keySeed.toLowerCase() + "rcloneflix"),
     { name: "PBKDF2" }, false, ["deriveKey"]
   );
   return crypto.subtle.deriveKey(
@@ -63,26 +81,23 @@ async function deriveKey(googleSub: string): Promise<CryptoKey> {
   );
 }
 
-async function encryptData(data: string, googleSub: string): Promise<string> {
-  const key = await deriveKey(googleSub);
+async function encryptData(data: string, keySeed: string): Promise<string> {
+  const key = await deriveKey(keySeed);
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const encrypted = await crypto.subtle.encrypt(
     { name: "AES-GCM", iv },
     key,
     new TextEncoder().encode(data)
   );
-  // Combine iv + encrypted, base64 encode
   const combined = new Uint8Array(iv.byteLength + encrypted.byteLength);
   combined.set(iv, 0);
   combined.set(new Uint8Array(encrypted), iv.byteLength);
-  return btoa(String.fromCharCode(...combined));
+  return uint8ArrayToBase64(combined);
 }
 
-async function decryptData(encryptedB64: string, googleSub: string): Promise<string> {
-  const key = await deriveKey(googleSub);
-  const combined = new Uint8Array(
-    atob(encryptedB64).split("").map((c) => c.charCodeAt(0))
-  );
+async function decryptData(encryptedB64: string, keySeed: string): Promise<string> {
+  const key = await deriveKey(keySeed);
+  const combined = base64ToUint8Array(encryptedB64);
   const iv = combined.slice(0, 12);
   const data = combined.slice(12);
   const decrypted = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, data);
@@ -96,10 +111,11 @@ export async function startGoogleSignIn(): Promise<void> {
   const challenge = await generateCodeChallenge(verifier);
 
   sessionStorage.setItem("pkce_verifier", verifier);
+  const clientId = getGoogleClientId();
 
   const params = new URLSearchParams({
-    client_id: GOOGLE_CLIENT_ID,
-    redirect_uri: "http://localhost:9876/oauth/callback",
+    client_id: clientId,
+    redirect_uri: "http://127.0.0.1:9876/oauth/callback",
     response_type: "code",
     scope: SCOPES,
     code_challenge: challenge,
@@ -109,8 +125,6 @@ export async function startGoogleSignIn(): Promise<void> {
   });
 
   const authUrl = `https://accounts.google.com/o/oauth2/v2/auth?${params}`;
-
-  // Tell Rust to open browser and start local callback server
   await invoke("start_google_oauth", { authUrl, port: 9876 });
 }
 
@@ -123,15 +137,15 @@ export async function exchangeOAuthCode(code: string): Promise<{
   displayName: string;
 }> {
   const verifier = sessionStorage.getItem("pkce_verifier") ?? "";
+  const clientId = getGoogleClientId();
 
   const resp = await fetch("https://oauth2.googleapis.com/token", {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({
       code,
-      client_id: GOOGLE_CLIENT_ID,
-      // Note: No client_secret - PKCE flow for desktop apps doesn't require it
-      redirect_uri: "http://localhost:9876/oauth/callback",
+      client_id: clientId,
+      redirect_uri: "http://127.0.0.1:9876/oauth/callback",
       code_verifier: verifier,
       grant_type: "authorization_code",
     }),
@@ -140,7 +154,6 @@ export async function exchangeOAuthCode(code: string): Promise<{
   if (!resp.ok) throw new Error(`Token exchange failed: ${await resp.text()}`);
   const tokens = await resp.json();
 
-  // Get user info
   const userResp = await fetch("https://www.googleapis.com/oauth2/v3/userinfo", {
     headers: { Authorization: `Bearer ${tokens.access_token}` },
   });
@@ -160,13 +173,13 @@ export async function refreshAccessToken(refreshToken: string): Promise<{
   accessToken: string;
   expiresAt: number;
 }> {
+  const clientId = getGoogleClientId();
   const resp = await fetch("https://oauth2.googleapis.com/token", {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({
       refresh_token: refreshToken,
-      client_id: GOOGLE_CLIENT_ID,
-      // Note: No client_secret - PKCE refresh also works without it for desktop apps
+      client_id: clientId,
       grant_type: "refresh_token",
     }),
   });
@@ -178,7 +191,6 @@ export async function refreshAccessToken(refreshToken: string): Promise<{
   };
 }
 
-// Get a valid access token, refreshing if needed
 async function getValidToken(): Promise<string | null> {
   const store = useAppStore.getState();
   const account = store.googleAccount;
@@ -197,7 +209,7 @@ async function getValidToken(): Promise<string | null> {
   }
 }
 
-// ─── Drive backup/restore ─────────────────────────────────────────────────────
+// ─── Drive Backup / Restore ───────────────────────────────────────────────────
 
 type BackupData = {
   version: number;
@@ -242,53 +254,59 @@ export async function backupToDrive(): Promise<void> {
       exportedAt: Date.now(),
     };
 
-    // Encrypt with user's sub as key material
-    const sub = account.email; // use email as sub proxy since we stored it
+    const sub = account.email || (account as any).sub || "rcloneflix-user";
     const encrypted = await encryptData(JSON.stringify(backup), sub);
     const payload = JSON.stringify({ encrypted, v: 1 });
 
-    // Check if file exists
     const existingId = await findBackupFile(token);
 
     if (existingId) {
-      // Update existing file
-      await fetch(`${UPLOAD_API}/files/${existingId}?uploadType=media`, {
-        method: "PATCH",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/json",
-        },
-        body: payload,
-      });
+      const resp = await fetch(
+        `${UPLOAD_API}/files/${existingId}?uploadType=media`,
+        {
+          method: "PATCH",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+          },
+          body: payload,
+        }
+      );
+      if (!resp.ok) throw new Error(`Backup update failed: ${resp.statusText}`);
     } else {
-      // Create new file
-      const meta = JSON.stringify({
-        name: BACKUP_FILENAME,
-        parents: ["appDataFolder"],
-      });
-      const blob = new Blob([payload], { type: "application/json" });
-      const form = new FormData();
-      form.append("metadata", new Blob([meta], { type: "application/json" }));
-      form.append("file", blob);
-
-      await fetch(`${UPLOAD_API}/files?uploadType=multipart`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${token}` },
-        body: form,
-      });
+      const metaResp = await fetch(
+        `${UPLOAD_API}/files?uploadType=multipart`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "multipart/related; boundary=foo_bar_baz",
+          },
+          body:
+            `--foo_bar_baz\r\n` +
+            `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
+            JSON.stringify({ name: BACKUP_FILENAME, parents: ["appDataFolder"] }) +
+            `\r\n--foo_bar_baz\r\n` +
+            `Content-Type: application/json\r\n\r\n` +
+            payload +
+            `\r\n--foo_bar_baz--`,
+        }
+      );
+      if (!metaResp.ok) throw new Error(`Backup creation failed: ${metaResp.statusText}`);
     }
 
     store.setSyncState({ syncing: false, lastSyncAt: Date.now() });
   } catch (e) {
-    store.setSyncState({ syncing: false, error: String(e) });
+    const errorMsg = e instanceof Error ? e.message : String(e);
+    store.setSyncState({ syncing: false, error: errorMsg });
     throw e;
   }
 }
 
-export async function restoreFromDrive(): Promise<BackupData | null> {
+export async function restoreFromDrive(): Promise<void> {
   const store = useAppStore.getState();
   const account = store.googleAccount;
-  if (!account) return null;
+  if (!account) throw new Error("Not signed in to Google");
 
   store.setSyncState({ syncing: true, error: undefined });
 
@@ -297,43 +315,50 @@ export async function restoreFromDrive(): Promise<BackupData | null> {
     if (!token) throw new Error("No valid token");
 
     const fileId = await findBackupFile(token);
-    if (!fileId) {
-      store.setSyncState({ syncing: false });
-      return null;
-    }
+    if (!fileId) throw new Error("No backup found in Google Drive");
 
     const resp = await fetch(`${DRIVE_API}/files/${fileId}?alt=media`, {
       headers: { Authorization: `Bearer ${token}` },
     });
     if (!resp.ok) throw new Error("Failed to download backup");
 
-    const { encrypted } = await resp.json();
-    const decrypted = await decryptData(encrypted, account.email);
-    const backup: BackupData = JSON.parse(decrypted);
+    const fileContent = await resp.text();
+    let backup: BackupData;
 
-    // Apply to store
-    store.importConfig({
-      tmdbApiKey: backup.tmdbApiKey,
-      thePornDbApiKey: backup.thePornDbApiKey,
-      rcloneConfigContent: backup.rcloneConfigContent,
-      libraries: backup.libraries,
-      mediaItems: backup.mediaItems,
-      watchProgress: backup.watchProgress,
-    });
+    const sub = account.email || (account as any).sub || "rcloneflix-user";
+
+    try {
+      const parsed = JSON.parse(fileContent);
+      if (parsed.encrypted) {
+        const decryptedJson = await decryptData(parsed.encrypted, sub);
+        backup = JSON.parse(decryptedJson);
+      } else {
+        backup = parsed;
+      }
+    } catch {
+      backup = JSON.parse(fileContent);
+    }
+
+    if (backup.tmdbApiKey) store.setTmdbApiKey(backup.tmdbApiKey);
+    if (backup.thePornDbApiKey) store.setThePornDbApiKey(backup.thePornDbApiKey);
+    if (backup.rcloneConfigContent) store.setRcloneConfigContent(backup.rcloneConfigContent);
+    if (backup.libraries) store.setLibraries(backup.libraries);
+    if (backup.mediaItems) store.bulkUpsertMediaItems(Object.values(backup.mediaItems));
+
+    if (backup.watchProgress) {
+      for (const p of Object.values(backup.watchProgress)) {
+        store.updateWatchProgress(p);
+      }
+    }
 
     store.setSyncState({ syncing: false, lastSyncAt: Date.now() });
-    return backup;
   } catch (e) {
-    store.setSyncState({ syncing: false, error: String(e) });
+    const errorMsg = e instanceof Error ? e.message : String(e);
+    store.setSyncState({ syncing: false, error: errorMsg });
     throw e;
   }
 }
 
-// Listen for OAuth callback from Rust local server
-export function listenOAuthCallback(
-  onCode: (code: string) => void
-): Promise<() => void> {
-  return listen<{ code: string }>("oauth-callback", (event) => {
-    onCode(event.payload.code);
-  });
+export function listenOAuthCallback(cb: (code: string) => void) {
+  return listen("oauth-callback", (ev: any) => cb(ev.payload.code));
 }

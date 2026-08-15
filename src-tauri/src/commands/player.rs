@@ -18,6 +18,8 @@ enum VlcCmd {
     Stop,
     Seek(i64),      // ms
     SetVolume(i32), // 0-100
+    SetAudioTrack(i32),
+    SetSubtitleTrack(i32),
     #[cfg(target_os = "linux")]
     SetWindow(u32), // X11 drawable XID
     Shutdown,
@@ -25,10 +27,15 @@ enum VlcCmd {
 
 // ── Managed state ─────────────────────────────────────────────────────────────
 
+pub struct DaemonSession {
+    pub port: u16,
+    pub child: Child,
+}
+
 pub struct VlcManager {
     cmd_tx: Mutex<mpsc::SyncSender<VlcCmd>>,
-    /// rclone serve http child process for video (VLC path)
-    serve_child: Mutex<Option<Child>>,
+    /// Shared daemon pool for rclone serve http, keyed by remote_root
+    serve_daemons: Mutex<HashMap<String, DaemonSession>>,
     /// rclone serve http processes for epub/pdf readers, keyed by session id
     book_sessions: Mutex<HashMap<String, Child>>,
 }
@@ -39,7 +46,7 @@ impl VlcManager {
         thread::spawn(move || vlc_thread(rx, app));
         VlcManager {
             cmd_tx: Mutex::new(tx),
-            serve_child: Mutex::new(None),
+            serve_daemons: Mutex::new(HashMap::new()),
             book_sessions: Mutex::new(HashMap::new()),
         }
     }
@@ -50,6 +57,66 @@ impl VlcManager {
             .map(|tx| tx.send(cmd).is_ok())
             .unwrap_or(false)
     }
+
+    pub async fn get_or_start_serve(
+        &self,
+        app: &AppHandle,
+        config_path: &str,
+        remote_root: &str,
+    ) -> Result<u16, String> {
+        // 1. Check if an active server process exists for remote_root
+        {
+            let mut daemons = self.serve_daemons.lock().unwrap();
+            if let Some(session) = daemons.get_mut(remote_root) {
+                if std::net::TcpStream::connect(format!("127.0.0.1:{}", session.port)).is_ok() {
+                    return Ok(session.port);
+                } else {
+                    let _ = session.child.kill();
+                    daemons.remove(remote_root);
+                }
+            }
+        }
+
+        // 2. Spawn a new server process for this remote_root
+        let port = portpicker::pick_unused_port().ok_or("No available port")?;
+        let rclone = rclone_binary(app);
+
+        let _ = app.emit(
+            "rclone:status",
+            serde_json::json!({ "state": "starting", "message": "Connecting to remote…" }),
+        );
+
+        let child = Command::new(&rclone)
+            .args([
+                "serve",
+                "http",
+                "--config",
+                config_path,
+                "--addr",
+                &format!("127.0.0.1:{}", port),
+                "--read-only",
+                "--no-checksum",
+                "--allow-origin",
+                "*",
+                remote_root,
+            ])
+            .spawn()
+            .map_err(|e| format!("Failed to start rclone serve: {}", e))?;
+
+        wait_for_port(port).await?;
+
+        let _ = app.emit(
+            "rclone:status",
+            serde_json::json!({ "state": "ready", "message": "Stream ready" }),
+        );
+
+        {
+            let mut daemons = self.serve_daemons.lock().unwrap();
+            daemons.insert(remote_root.to_string(), DaemonSession { port, child });
+        }
+
+        Ok(port)
+    }
 }
 
 impl Drop for VlcManager {
@@ -57,9 +124,9 @@ impl Drop for VlcManager {
         if let Ok(tx) = self.cmd_tx.lock() {
             let _ = tx.send(VlcCmd::Shutdown);
         }
-        if let Ok(mut guard) = self.serve_child.lock() {
-            if let Some(mut c) = guard.take() {
-                let _ = c.kill();
+        if let Ok(mut map) = self.serve_daemons.lock() {
+            for (_, mut session) in map.drain() {
+                let _ = session.child.kill();
             }
         }
         if let Ok(mut map) = self.book_sessions.lock() {
@@ -106,7 +173,6 @@ fn vlc_thread(rx: mpsc::Receiver<VlcCmd>, app: AppHandle) {
     let mut last_emitted_playing = false;
     let mut last_emitted_buffering = false;
     // Emit time updates at ~1 Hz to minimise WebKitGTK repaints (which cause flicker).
-    // The poll loop itself stays at 100 ms so commands feel responsive.
     let mut time_tick: u8 = 0;
 
     loop {
@@ -161,6 +227,8 @@ fn vlc_thread(rx: mpsc::Receiver<VlcCmd>, app: AppHandle) {
             }
 
             #[cfg(target_os = "linux")]
+            Ok(VlcCmd::SetAudioTrack(_id)) => {}
+            Ok(VlcCmd::SetSubtitleTrack(_id)) => {}
             Ok(VlcCmd::SetWindow(xid)) => {
                 player.set_xwindow(xid);
             }
@@ -191,7 +259,6 @@ fn vlc_thread(rx: mpsc::Receiver<VlcCmd>, app: AppHandle) {
             );
         }
 
-        // Only emit state when it actually changes — avoids redundant repaints
         if is_ended {
             let _ = app.emit(
                 "vlc:state",
@@ -213,7 +280,6 @@ fn vlc_thread(rx: mpsc::Receiver<VlcCmd>, app: AppHandle) {
         }
 
         // Emit time once per second (every 10th poll at 100 ms cadence).
-        // Keeping this at 1 Hz prevents constant WebKitGTK repaints that cause video flicker.
         if is_playing {
             time_tick = time_tick.wrapping_add(1);
             if time_tick >= 10 {
@@ -257,7 +323,6 @@ pub fn parse_remote_root(remote_root: &str) -> (&str, &str) {
 }
 
 /// Percent-encode a relative file path, encoding each segment but preserving '/'.
-/// Properly handles Unicode characters using UTF-8 encoding.
 pub fn percent_encode_path(path: &str) -> String {
     const UNRESERVED: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~";
     
@@ -268,7 +333,6 @@ pub fn percent_encode_path(path: &str) -> String {
                 if ch.is_ascii() && UNRESERVED.contains(&(ch as u8)) {
                     out.push(ch);
                 } else {
-                    // Encode UTF-8 bytes
                     for byte in ch.encode_utf8(&mut [0; 4]).as_bytes() {
                         out.push_str(&format!("%{:02X}", byte));
                     }
@@ -281,7 +345,6 @@ pub fn percent_encode_path(path: &str) -> String {
 }
 
 /// Check /proc/mounts for an active rclone FUSE mount matching the remote name.
-/// If found and the file exists locally, returns the local path.
 #[cfg(target_os = "linux")]
 fn find_fuse_local_path(remote_name: &str, relative_path: &str) -> Option<PathBuf> {
     let mounts = std::fs::read_to_string("/proc/mounts").ok()?;
@@ -291,12 +354,10 @@ fn find_fuse_local_path(remote_name: &str, relative_path: &str) -> Option<PathBu
         let mount_point = parts.next()?;
         let fs_type = parts.next()?;
 
-        // rclone FUSE mounts appear as fuse.rclone (or just fuse on older kernels)
         if !fs_type.contains("fuse") {
             continue;
         }
 
-        // Device field is typically "remote_name:" for rclone mounts
         let device_name = device.trim_end_matches(':');
         if !device_name.eq_ignore_ascii_case(remote_name) {
             continue;
@@ -356,19 +417,11 @@ pub async fn open_media(
     file_path: String,   // relative path within remote_root
     start_ms: i64,       // resume position in milliseconds
 ) -> Result<(), String> {
-    // Kill any existing rclone serve process first
-    {
-        let mut guard = vlc.serve_child.lock().unwrap();
-        if let Some(mut c) = guard.take() {
-            let _ = c.kill();
-        }
-    }
-
-    // Get window XID before any async work (borrows are short-lived)
+    // Get window XID before any async work
     #[cfg(target_os = "linux")]
     let xid = get_window_xid(&app);
 
-    // Build the full relative path from remote root + file path
+    // Build full relative path from remote root + file path
     let (remote_name, root_sub_path) = parse_remote_root(&remote_root);
     let full_relative = format!(
         "{}/{}",
@@ -381,52 +434,13 @@ pub async fn open_media(
     let url = if let Some(local_path) = find_fuse_local_path(remote_name, &full_relative) {
         local_path.to_string_lossy().into_owned()
     } else {
-        // 2. Fall back to rclone serve http
-        let port = portpicker::pick_unused_port().ok_or("No available port")?;
-        let rclone = rclone_binary(&app);
-
-        let _ = app.emit(
-            "rclone:status",
-            serde_json::json!({ "state": "starting", "message": "Connecting to remote…" }),
-        );
-
-        let child = Command::new(&rclone)
-            .args([
-                "serve",
-                "http",
-                "--config",
-                &config_path,
-                "--addr",
-                &format!("127.0.0.1:{}", port),
-                "--read-only",
-                "--no-checksum",
-                "--allow-origin",
-                "*",
-                &remote_root,
-            ])
-            .spawn()
-            .map_err(|e| format!("Failed to start rclone serve: {}", e))?;
-
-        // Wait until rclone's HTTP server is accepting connections
-        wait_for_port(port).await?;
-
-        let _ = app.emit(
-            "rclone:status",
-            serde_json::json!({ "state": "ready", "message": "Stream ready" }),
-        );
-
-        {
-            let mut guard = vlc.serve_child.lock().unwrap();
-            *guard = Some(child);
-        }
-
-        // rclone serve http uses remote_root as its root, so the URL path
-        // is just file_path (relative to remote_root), not full_relative.
+        // 2. Use shared daemon pool for rclone serve http
+        let port = vlc.get_or_start_serve(&app, &config_path, &remote_root).await?;
         let encoded = percent_encode_path(file_path.trim_start_matches('/'));
         format!("http://127.0.0.1:{}/{}", port, encoded)
     };
 
-    // Tell VLC which X11 window to render into (must be sent before Open)
+    // Tell VLC which X11 window to render into
     #[cfg(target_os = "linux")]
     if let Some(xid) = xid {
         let _ = vlc.send(VlcCmd::SetWindow(xid));
@@ -459,7 +473,6 @@ pub async fn player_seek(vlc: State<'_, VlcManager>, ms: i64) -> Result<(), Stri
     Ok(())
 }
 
-/// vol is 0-100 (maps to VLC's 0-100 normal range)
 #[tauri::command]
 pub async fn player_set_volume(vlc: State<'_, VlcManager>, vol: i32) -> Result<(), String> {
     let _ = vlc.send(VlcCmd::SetVolume(vol.clamp(0, 100)));
@@ -469,15 +482,22 @@ pub async fn player_set_volume(vlc: State<'_, VlcManager>, vol: i32) -> Result<(
 #[tauri::command]
 pub async fn player_stop(vlc: State<'_, VlcManager>) -> Result<(), String> {
     let _ = vlc.send(VlcCmd::Stop);
-    let mut guard = vlc.serve_child.lock().unwrap();
-    if let Some(mut c) = guard.take() {
-        let _ = c.kill();
-    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn player_set_audio_track(vlc: State<'_, VlcManager>, track_id: i32) -> Result<(), String> {
+    let _ = vlc.send(VlcCmd::SetAudioTrack(track_id));
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn player_set_subtitle_track(vlc: State<'_, VlcManager>, track_id: i32) -> Result<(), String> {
+    let _ = vlc.send(VlcCmd::SetSubtitleTrack(track_id));
     Ok(())
 }
 
 /// Start an rclone HTTP server for an epub/pdf file and return its URL.
-/// Falls back to a file:// URL when a FUSE mount is detected.
 #[tauri::command]
 pub async fn start_stream_session(
     app: AppHandle,
@@ -485,16 +505,8 @@ pub async fn start_stream_session(
     config_path: String,
     remote_root: String,
     file_path: String,
-    session_id: String,
+    _session_id: String,
 ) -> Result<serde_json::Value, String> {
-    // Kill any previous session with the same id
-    {
-        let mut map = vlc.book_sessions.lock().unwrap();
-        if let Some(mut old) = map.remove(&session_id) {
-            let _ = old.kill();
-        }
-    }
-
     let (remote_name, root_sub_path) = parse_remote_root(&remote_root);
     let full_relative = format!(
         "{}/{}",
@@ -503,48 +515,14 @@ pub async fn start_stream_session(
     );
     let full_relative = full_relative.trim_start_matches('/').to_string();
 
-    // Prefer FUSE mount (zero-overhead, works offline)
+    // Prefer FUSE mount
     if let Some(local_path) = find_fuse_local_path(remote_name, &full_relative) {
         let url = format!("file://{}", local_path.to_string_lossy());
         return Ok(serde_json::json!({ "file_url": url }));
     }
 
-    // Fall back: spin up rclone serve http for the remote root
-    let port = portpicker::pick_unused_port().ok_or("No available port")?;
-    let rclone = rclone_binary(&app);
-
-    let _ = app.emit(
-        "rclone:status",
-        serde_json::json!({ "state": "starting", "message": "Connecting to remote…" }),
-    );
-
-    let child = Command::new(&rclone)
-        .args([
-            "serve", "http",
-            "--config", &config_path,
-            "--addr", &format!("127.0.0.1:{}", port),
-            "--read-only",
-            "--no-checksum",
-            "--allow-origin", "*",
-            &remote_root,
-        ])
-        .spawn()
-        .map_err(|e| format!("Failed to start rclone serve: {}", e))?;
-
-    wait_for_port(port).await?;
-
-    let _ = app.emit(
-        "rclone:status",
-        serde_json::json!({ "state": "ready", "message": "Stream ready" }),
-    );
-
-    {
-        let mut map = vlc.book_sessions.lock().unwrap();
-        map.insert(session_id, child);
-    }
-
-    // rclone serve http uses remote_root as its root, so the URL path
-    // is just file_path (relative to remote_root), not full_relative.
+    // Reuse or start rclone serve http daemon from shared pool
+    let port = vlc.get_or_start_serve(&app, &config_path, &remote_root).await?;
     let encoded = percent_encode_path(file_path.trim_start_matches('/'));
     let file_url = format!("http://127.0.0.1:{}/{}", port, encoded);
     Ok(serde_json::json!({ "file_url": file_url }))
@@ -567,14 +545,12 @@ pub async fn stop_stream_session(
 
 #[tauri::command]
 pub async fn stop_all_sessions(vlc: State<'_, VlcManager>) -> Result<(), String> {
-    // Kill VLC + its rclone serve child
     let _ = vlc.send(VlcCmd::Stop);
-    if let Ok(mut guard) = vlc.serve_child.lock() {
-        if let Some(mut c) = guard.take() {
-            let _ = c.kill();
+    if let Ok(mut daemons) = vlc.serve_daemons.lock() {
+        for (_, mut session) in daemons.drain() {
+            let _ = session.child.kill();
         }
     }
-    // Kill all book (epub/pdf) rclone serve sessions
     if let Ok(mut map) = vlc.book_sessions.lock() {
         for (_, mut c) in map.drain() {
             let _ = c.kill();
@@ -585,22 +561,13 @@ pub async fn stop_all_sessions(vlc: State<'_, VlcManager>) -> Result<(), String>
 
 // ── Book download (epub / pdf) ────────────────────────────────────────────────
 
-/// Download an epub or pdf to a per-session temp directory and return a
-/// local file path. Always downloads to temp (even with FUSE mount) because
-/// the asset protocol only allows access to $TEMP/** paths.
-///
-/// Prefer this over `start_stream_session` for books: rclone copyto is a
-/// single download that exits cleanly, whereas rclone serve http keeps an
-/// entire HTTP process alive just to serve one file.
 #[tauri::command]
 pub async fn download_book_to_temp(
     app: AppHandle,
     config_path: String,
-    remote_path: String,   // full path, e.g. "gdrive:/Books/Author/book.epub"
+    remote_path: String,
     session_id: String,
 ) -> Result<String, String> {
-    // Always download to temp - asset protocol only allows $TEMP/** scope
-    // FUSE paths outside /tmp won't work with convertFileSrc
     let filename = remote_path
         .rsplit('/')
         .find(|s| !s.is_empty() && !s.ends_with(':'))
@@ -615,8 +582,6 @@ pub async fn download_book_to_temp(
     let local_path = temp_dir.join(filename);
     let rclone = rclone_binary(&app);
 
-    eprintln!("Downloading book: {} -> {:?}", remote_path, local_path);
-    
     let output = TokioCommand::new(&rclone)
         .args([
             "copyto",
@@ -631,15 +596,12 @@ pub async fn download_book_to_temp(
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        eprintln!("rclone copyto error: {}", stderr);
         return Err(format!("rclone copyto error: {}", stderr));
     }
 
-    eprintln!("Book download complete: {:?}", local_path);
     Ok(local_path.to_string_lossy().into_owned())
 }
 
-/// Delete the temp directory created by `download_book_to_temp` for this session.
 #[tauri::command]
 pub fn cleanup_book_temp(session_id: String) {
     let temp_dir = std::env::temp_dir()

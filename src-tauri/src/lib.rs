@@ -45,6 +45,8 @@ pub fn run() {
             commands::player::player_seek,
             commands::player::player_set_volume,
             commands::player::player_stop,
+            commands::player::player_set_audio_track,
+            commands::player::player_set_subtitle_track,
             commands::player::stop_stream_session,
             commands::player::stop_all_sessions,
             commands::player::get_media_info,

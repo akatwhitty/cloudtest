@@ -35,8 +35,8 @@ export function GoogleSignInStep({ onNext, onSkip, isFirstStep }: Props) {
         if (isFirstStep) {
           setState("restoring");
           try {
-            const backup = await restoreFromDrive();
-            if (backup) setRestoredConfig(true);
+            await restoreFromDrive();
+            setRestoredConfig(true);
           } catch {}
         }
 

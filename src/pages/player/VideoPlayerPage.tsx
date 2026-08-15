@@ -3,7 +3,7 @@ import { useLocation, useNavigate } from "react-router-dom";
 import { motion, AnimatePresence } from "framer-motion";
 import {
   Play, Pause, Volume2, VolumeX, Maximize, Minimize,
-  SkipBack, SkipForward, ChevronLeft, Loader2,
+  SkipBack, SkipForward, ChevronLeft, Loader2, Headphones, Languages, X,
 } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -11,9 +11,9 @@ import { useAppStore, type MediaItem } from "../../store/appStore";
 
 type PlayerState = {
   playing: boolean;
-  currentTime: number;  // seconds
-  duration: number;     // seconds
-  volume: number;       // 0-1
+  currentTime: number; // seconds
+  duration: number; // seconds
+  volume: number; // 0-1
   muted: boolean;
   fullscreen: boolean;
   buffering: boolean;
@@ -21,33 +21,63 @@ type PlayerState = {
   error: string | null;
 };
 
+type StreamTrack = {
+  index: number;
+  codec_type: "audio" | "subtitle";
+  codec_name: string;
+  language?: string;
+  title?: string;
+  channels?: number;
+};
+
 export function VideoPlayerPage() {
   const location = useLocation();
   const navigate = useNavigate();
-  const { item, resumeAt } = (location.state ?? {}) as { item: MediaItem; resumeAt?: number };
+  const { item, resumeAt } = (location.state ?? {}) as {
+    item: MediaItem;
+    resumeAt?: number;
+  };
 
   const containerRef = useRef<HTMLDivElement>(null);
+  const videoRef = useRef<HTMLVideoElement>(null);
   const controlsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const progressTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const seekRafRef = useRef<number | null>(null);
-  // Track current time via ref so progress interval doesn't need stale closure
+
   const currentTimeRef = useRef(0);
   const durationRef = useRef(0);
 
-  const { rcloneConfigPath, libraries, updateWatchProgress, watchProgress } = useAppStore();
+  const { rcloneConfigPath, libraries, updateWatchProgress, watchProgress } =
+    useAppStore();
 
   const [loading, setLoading] = useState(true);
-  const [rcloneStatus, setRcloneStatus] = useState<{ state: string; message: string }>({
-    state: "idle",
-    message: "",
-  });
+  const [streamUrl, setStreamUrl] = useState<string | null>(null);
+  const [useHtml5Video, setUseHtml5Video] = useState(true);
+
+  const [rcloneStatus, setRcloneStatus] = useState<{
+    state: string;
+    message: string;
+  }>({ state: "idle", message: "" });
+
   const [ps, setPs] = useState<PlayerState>({
-    playing: false, currentTime: 0, duration: 0,
-    volume: 1, muted: false, fullscreen: false,
-    buffering: true, showControls: true, error: null,
+    playing: false,
+    currentTime: 0,
+    duration: 0,
+    volume: 1,
+    muted: false,
+    fullscreen: false,
+    buffering: true,
+    showControls: true,
+    error: null,
   });
 
-  // ── Start playback ──────────────────────────────────────────────────────────
+  // Track selection state
+  const [audioTracks, setAudioTracks] = useState<StreamTrack[]>([]);
+  const [subtitleTracks, setSubtitleTracks] = useState<StreamTrack[]>([]);
+  const [activeAudioIndex, setActiveAudioIndex] = useState<number | null>(null);
+  const [activeSubtitleIndex, setActiveSubtitleIndex] = useState<number | null>(null);
+  const [showTrackMenu, setShowTrackMenu] = useState(false);
+
+  // ── Start playback & resolve stream URL ────────────────────────────────────
 
   useEffect(() => {
     if (!item) return;
@@ -59,10 +89,11 @@ export function VideoPlayerPage() {
       return;
     }
 
-    // Find which library folder contains this item (supports multi-folder libraries)
-    const matchingRoot = library.remotePaths.find((p) =>
-      item.remotePath.startsWith(p.replace(/\/$/, "") + "/")
-    ) ?? library.remotePaths[0];
+    const matchingRoot =
+      library.remotePaths.find((p) =>
+        item.remotePath.startsWith(p.replace(/\/$/, "") + "/")
+      ) ?? library.remotePaths[0];
+
     const libRoot = matchingRoot.replace(/\/$/, "");
     const relPath = item.remotePath.startsWith(libRoot + "/")
       ? item.remotePath.slice(libRoot.length + 1)
@@ -71,16 +102,68 @@ export function VideoPlayerPage() {
     const existing = watchProgress[item.id];
     const startMs = Math.round((resumeAt ?? existing?.position ?? 0) * 1000);
 
-    invoke("open_media", {
+    // Get HTTP stream session URL for flicker-free HTML5 video playback
+    invoke<{ file_url: string }>("start_stream_session", {
       configPath: rcloneConfigPath,
       remoteRoot: matchingRoot,
       filePath: relPath,
-      startMs,
+      sessionId: `player-${item.id}`,
     })
-      .then(() => setLoading(false))
-      .catch((e) => {
-        setPs((s) => ({ ...s, error: String(e), buffering: false }));
+      .then((res) => {
+        setStreamUrl(res.file_url);
         setLoading(false);
+
+        // Fetch stream tracks via ffprobe
+        invoke<{ streams: any[] }>("get_media_info", { fileUrl: res.file_url })
+          .then((info) => {
+            if (info?.streams) {
+              const audios: StreamTrack[] = [];
+              const subs: StreamTrack[] = [];
+
+              info.streams.forEach((st: any) => {
+                if (st.codec_type === "audio") {
+                  audios.push({
+                    index: st.index,
+                    codec_type: "audio",
+                    codec_name: st.codec_name,
+                    language: st.tags?.language ?? st.tags?.LANG,
+                    title: st.tags?.title ?? st.tags?.handler_name,
+                    channels: st.channels,
+                  });
+                } else if (st.codec_type === "subtitle") {
+                  subs.push({
+                    index: st.index,
+                    codec_type: "subtitle",
+                    codec_name: st.codec_name,
+                    language: st.tags?.language ?? st.tags?.LANG,
+                    title: st.tags?.title ?? st.tags?.handler_name,
+                  });
+                }
+              });
+
+              setAudioTracks(audios);
+              setSubtitleTracks(subs);
+              if (audios.length > 0) setActiveAudioIndex(audios[0].index);
+            }
+          })
+          .catch(() => {});
+      })
+      .catch((e) => {
+        // Fallback to native VLC player if HTTP stream failed
+        invoke("open_media", {
+          configPath: rcloneConfigPath,
+          remoteRoot: matchingRoot,
+          filePath: relPath,
+          startMs,
+        })
+          .then(() => {
+            setUseHtml5Video(false);
+            setLoading(false);
+          })
+          .catch((err) => {
+            setPs((s) => ({ ...s, error: String(err), buffering: false }));
+            setLoading(false);
+          });
       });
 
     return () => {
@@ -88,59 +171,47 @@ export function VideoPlayerPage() {
     };
   }, [item?.id]);
 
-  // ── VLC event listeners ─────────────────────────────────────────────────────
+  // ── HTML5 Video Handlers ───────────────────────────────────────────────────
 
-  useEffect(() => {
-    if (!item) return;
-    const unlisteners: Array<() => void> = [];
+  const handleVideoLoadedMetadata = () => {
+    const video = videoRef.current;
+    if (!video) return;
+    durationRef.current = video.duration;
 
-    listen<{ time_ms: number; duration_ms: number }>("vlc:time", (ev) => {
-      const secs = ev.payload.time_ms / 1000;
-      const dur = ev.payload.duration_ms / 1000;
-      currentTimeRef.current = secs;
-      durationRef.current = dur;
-      // Batch the seek bar update into the next animation frame so it doesn't
-      // force a synchronous React re-render on the VLC event thread.
-      if (seekRafRef.current !== null) cancelAnimationFrame(seekRafRef.current);
-      seekRafRef.current = requestAnimationFrame(() => {
-        seekRafRef.current = null;
-        setPs((s) => ({ ...s, currentTime: secs, duration: dur }));
-      });
-    }).then((fn) => unlisteners.push(fn));
+    const existing = watchProgress[item.id];
+    const initialTime = resumeAt ?? existing?.position ?? 0;
+    if (initialTime > 5) video.currentTime = initialTime;
 
-    listen<{ playing: boolean; buffering: boolean; ended: boolean }>(
-      "vlc:state",
-      (ev) => {
-        setPs((s) => ({
-          ...s,
-          playing: ev.payload.playing,
-          buffering: ev.payload.buffering,
-        }));
-        if (ev.payload.ended && item) {
-          updateWatchProgress({
-            itemId: item.id,
-            position: durationRef.current,
-            duration: durationRef.current,
-            completed: true,
-            lastWatchedAt: Date.now(),
-          });
-        }
-      },
-    ).then((fn) => unlisteners.push(fn));
+    setPs((s) => ({
+      ...s,
+      duration: video.duration,
+      buffering: false,
+    }));
+    video.play().then(() => setPs((s) => ({ ...s, playing: true }))).catch(() => {});
+  };
 
-    listen<{ message: string }>("vlc:error", (ev) => {
-      setPs((s) => ({ ...s, error: ev.payload.message, buffering: false }));
-    }).then((fn) => unlisteners.push(fn));
+  const handleVideoTimeUpdate = () => {
+    const video = videoRef.current;
+    if (!video) return;
+    currentTimeRef.current = video.currentTime;
+    setPs((s) => ({ ...s, currentTime: video.currentTime }));
+  };
 
-    listen<{ state: string; message: string }>("rclone:status", (ev) => {
-      setRcloneStatus({ state: ev.payload.state, message: ev.payload.message });
-    }).then((fn) => unlisteners.push(fn));
+  // ── Track Selector ─────────────────────────────────────────────────────────
 
-    return () => {
-      unlisteners.forEach((fn) => fn());
-      if (seekRafRef.current !== null) cancelAnimationFrame(seekRafRef.current);
-    };
-  }, [item?.id]);
+  const handleSelectAudioTrack = (index: number) => {
+    setActiveAudioIndex(index);
+    invoke("player_set_audio_track", { trackId: index }).catch(() => {});
+  };
+
+  const handleSelectSubtitleTrack = (index: number | null) => {
+    setActiveSubtitleIndex(index);
+    if (index === null) {
+      invoke("player_set_subtitle_track", { trackId: -1 }).catch(() => {});
+    } else {
+      invoke("player_set_subtitle_track", { trackId: index }).catch(() => {});
+    }
+  };
 
   // ── Progress saving every 10 s ──────────────────────────────────────────────
 
@@ -174,26 +245,45 @@ export function VideoPlayerPage() {
   }, []);
 
   const togglePlay = useCallback(() => {
-    setPs((s) => {
-      if (s.playing) {
-        invoke("player_pause").catch(() => {});
-        return { ...s, playing: false };
+    if (useHtml5Video && videoRef.current) {
+      if (videoRef.current.paused) {
+        videoRef.current.play();
+        setPs((s) => ({ ...s, playing: true }));
       } else {
-        invoke("player_play").catch(() => {});
-        return { ...s, playing: true };
+        videoRef.current.pause();
+        setPs((s) => ({ ...s, playing: false }));
       }
-    });
+    } else {
+      setPs((s) => {
+        if (s.playing) {
+          invoke("player_pause").catch(() => {});
+          return { ...s, playing: false };
+        } else {
+          invoke("player_play").catch(() => {});
+          return { ...s, playing: true };
+        }
+      });
+    }
     showControlsTemp();
-  }, [showControlsTemp]);
+  }, [useHtml5Video, showControlsTemp]);
 
-  const skipBy = useCallback((secs: number) => {
-    setPs((s) => {
-      const next = Math.max(0, Math.min(s.duration, s.currentTime + secs));
-      invoke("player_seek", { ms: Math.round(next * 1000) }).catch(() => {});
-      return { ...s, currentTime: next };
-    });
-    showControlsTemp();
-  }, [showControlsTemp]);
+  const skipBy = useCallback(
+    (secs: number) => {
+      if (useHtml5Video && videoRef.current) {
+        const next = Math.max(0, Math.min(durationRef.current, videoRef.current.currentTime + secs));
+        videoRef.current.currentTime = next;
+        setPs((s) => ({ ...s, currentTime: next }));
+      } else {
+        setPs((s) => {
+          const next = Math.max(0, Math.min(s.duration, s.currentTime + secs));
+          invoke("player_seek", { ms: Math.round(next * 1000) }).catch(() => {});
+          return { ...s, currentTime: next };
+        });
+      }
+      showControlsTemp();
+    },
+    [useHtml5Video, showControlsTemp]
+  );
 
   const handleBack = useCallback(() => {
     if (item) {
@@ -210,11 +300,19 @@ export function VideoPlayerPage() {
     navigate(-1);
   }, [item]);
 
-  const setVolume = useCallback((vol: number, muted: boolean) => {
-    const effective = muted ? 0 : vol;
-    invoke("player_set_volume", { vol: Math.round(effective * 100) }).catch(() => {});
-    setPs((s) => ({ ...s, volume: vol, muted }));
-  }, []);
+  const setVolume = useCallback(
+    (vol: number, muted: boolean) => {
+      const effective = muted ? 0 : vol;
+      if (useHtml5Video && videoRef.current) {
+        videoRef.current.volume = effective;
+        videoRef.current.muted = muted;
+      } else {
+        invoke("player_set_volume", { vol: Math.round(effective * 100) }).catch(() => {});
+      }
+      setPs((s) => ({ ...s, volume: vol, muted }));
+    },
+    [useHtml5Video]
+  );
 
   const toggleFullscreen = useCallback(() => {
     const el = containerRef.current;
@@ -228,65 +326,18 @@ export function VideoPlayerPage() {
     }
   }, []);
 
-  // ── Keyboard shortcuts ──────────────────────────────────────────────────────
-
-  useEffect(() => {
-    const h = (e: KeyboardEvent) => {
-      switch (e.code) {
-        case "Space":
-          e.preventDefault();
-          togglePlay();
-          break;
-        case "ArrowRight":
-          skipBy(10);
-          break;
-        case "ArrowLeft":
-          skipBy(-10);
-          break;
-        case "ArrowUp":
-          setPs((s) => {
-            const v = Math.min(1, s.volume + 0.1);
-            invoke("player_set_volume", { vol: Math.round(v * 100) }).catch(() => {});
-            return { ...s, volume: v, muted: false };
-          });
-          break;
-        case "ArrowDown":
-          setPs((s) => {
-            const v = Math.max(0, s.volume - 0.1);
-            invoke("player_set_volume", { vol: Math.round(v * 100) }).catch(() => {});
-            return { ...s, volume: v };
-          });
-          break;
-        case "KeyF":
-          toggleFullscreen();
-          break;
-        case "KeyM":
-          setPs((s) => {
-            const muted = !s.muted;
-            invoke("player_set_volume", {
-              vol: muted ? 0 : Math.round(s.volume * 100),
-            }).catch(() => {});
-            return { ...s, muted };
-          });
-          break;
-        case "Escape":
-          if (!document.fullscreenElement) handleBack();
-          break;
+  const handleSeek = useCallback(
+    (seconds: number) => {
+      currentTimeRef.current = seconds;
+      if (useHtml5Video && videoRef.current) {
+        videoRef.current.currentTime = seconds;
+      } else {
+        invoke("player_seek", { ms: Math.round(seconds * 1000) }).catch(() => {});
       }
-    };
-    window.addEventListener("keydown", h);
-    return () => window.removeEventListener("keydown", h);
-  }, [togglePlay, skipBy, toggleFullscreen, handleBack]);
-
-  // ── Seek bar ────────────────────────────────────────────────────────────────
-
-  const handleSeek = useCallback((seconds: number) => {
-    currentTimeRef.current = seconds;
-    setPs((s) => ({ ...s, currentTime: seconds }));
-    invoke("player_seek", { ms: Math.round(seconds * 1000) }).catch(() => {});
-  }, []);
-
-  // ── Misc ────────────────────────────────────────────────────────────────────
+      setPs((s) => ({ ...s, currentTime: seconds }));
+    },
+    [useHtml5Video]
+  );
 
   const formatTime = (s: number) => {
     if (!s || isNaN(s)) return "0:00";
@@ -311,25 +362,30 @@ export function VideoPlayerPage() {
   return (
     <div
       ref={containerRef}
-      className="fixed inset-0 bg-black flex items-center justify-center select-none"
+      className="fixed inset-0 bg-black flex items-center justify-center select-none overflow-hidden"
       onMouseMove={showControlsTemp}
       style={{ cursor: ps.showControls ? "default" : "none" }}
     >
+      {/* HTML5 Video Element (Primary Engine - Flicker Free) */}
+      {useHtml5Video && streamUrl && (
+        <video
+          ref={videoRef}
+          src={streamUrl}
+          className="w-full h-full object-contain"
+          onLoadedMetadata={handleVideoLoadedMetadata}
+          onTimeUpdate={handleVideoTimeUpdate}
+          onWaiting={() => setPs((s) => ({ ...s, buffering: true }))}
+          onPlaying={() => setPs((s) => ({ ...s, buffering: false, playing: true }))}
+          onPause={() => setPs((s) => ({ ...s, playing: false }))}
+          onError={() => setUseHtml5Video(false)}
+        />
+      )}
 
       {/* Loading */}
       {loading && (
         <div className="absolute inset-0 bg-black flex flex-col items-center justify-center gap-4 z-10">
           <Loader2 size={40} className="text-accent animate-spin" />
-          <p className="text-white/70 font-body text-sm">
-            {rcloneStatus.state === "starting"
-              ? "Connecting to remote…"
-              : rcloneStatus.state === "ready"
-              ? "Initialising player…"
-              : "Starting stream…"}
-          </p>
-          {rcloneStatus.state === "ready" && (
-            <p className="text-white/30 font-body text-xs">rclone serve ready</p>
-          )}
+          <p className="text-white/70 font-body text-sm">Loading media stream…</p>
         </div>
       )}
 
@@ -337,9 +393,6 @@ export function VideoPlayerPage() {
       {ps.error && (
         <div className="absolute inset-0 bg-black flex flex-col items-center justify-center gap-4 z-10 px-8">
           <p className="text-danger font-body text-center">{ps.error}</p>
-          <p className="text-white/50 font-body text-sm text-center">
-            Make sure rclone can access this remote and the file exists.
-          </p>
           <button onClick={handleBack} className="btn-secondary mt-2">
             Go Back
           </button>
@@ -358,7 +411,7 @@ export function VideoPlayerPage() {
         <div className="absolute inset-0 z-20" onClick={togglePlay} />
       )}
 
-      {/* Controls */}
+      {/* Controls Overlay */}
       <AnimatePresence>
         {ps.showControls && !ps.error && (
           <motion.div
@@ -366,19 +419,19 @@ export function VideoPlayerPage() {
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
             transition={{ duration: 0.15 }}
-            className="absolute inset-0 pointer-events-none z-30"
+            className="absolute inset-0 pointer-events-none z-30 flex flex-col justify-between"
           >
-            {/* Top bar */}
-            <div className="absolute top-0 left-0 right-0 h-20 bg-gradient-to-b from-black/80 to-transparent pointer-events-auto">
-              <div className="flex items-center gap-3 px-5 py-4">
+            {/* Top Bar */}
+            <div className="h-24 bg-gradient-to-b from-black/90 via-black/50 to-transparent pointer-events-auto flex items-center justify-between px-6">
+              <div className="flex items-center gap-4">
                 <button
                   onClick={handleBack}
-                  className="text-white/80 hover:text-white transition-colors p-1"
+                  className="p-2 rounded-full hover:bg-white/10 text-white/80 hover:text-white transition-colors"
                 >
-                  <ChevronLeft size={24} />
+                  <ChevronLeft size={26} />
                 </button>
                 <div>
-                  <p className="text-white font-body font-semibold text-sm">
+                  <p className="text-white font-body font-semibold text-base">
                     {item.showTitle ?? item.title}
                   </p>
                   {item.season && item.episode && (
@@ -390,11 +443,96 @@ export function VideoPlayerPage() {
                   )}
                 </div>
               </div>
+
+              {/* Audio & Subtitle Selector Button */}
+              {(audioTracks.length > 0 || subtitleTracks.length > 0) && (
+                <div className="relative">
+                  <button
+                    onClick={() => setShowTrackMenu(!showTrackMenu)}
+                    className={`flex items-center gap-2 px-3 py-1.5 rounded-lg border transition-colors ${
+                      showTrackMenu
+                        ? "bg-accent border-accent text-black font-medium"
+                        : "bg-white/10 hover:bg-white/20 border-white/15 text-white"
+                    }`}
+                  >
+                    <Headphones size={16} />
+                    <span className="text-xs font-body">Audio & Subtitles</span>
+                  </button>
+
+                  {/* Tracks Popover Menu */}
+                  {showTrackMenu && (
+                    <div className="absolute right-0 top-12 w-64 bg-card border border-white/15 rounded-xl shadow-2xl p-3 z-50 flex flex-col gap-3">
+                      <div className="flex items-center justify-between border-b border-white/10 pb-2">
+                        <span className="text-xs font-heading font-semibold text-white">Audio & Subtitles</span>
+                        <button onClick={() => setShowTrackMenu(false)} className="text-white/50 hover:text-white">
+                          <X size={14} />
+                        </button>
+                      </div>
+
+                      {/* Audio Tracks */}
+                      {audioTracks.length > 0 && (
+                        <div>
+                          <p className="text-[10px] font-mono uppercase tracking-wider text-white/40 mb-1.5">Audio Tracks</p>
+                          <div className="flex flex-col gap-1 max-h-32 overflow-y-auto">
+                            {audioTracks.map((tr) => (
+                              <button
+                                key={tr.index}
+                                onClick={() => handleSelectAudioTrack(tr.index)}
+                                className={`text-left text-xs px-2.5 py-1.5 rounded-md flex items-center justify-between transition-colors ${
+                                  activeAudioIndex === tr.index
+                                    ? "bg-accent/20 text-accent font-medium"
+                                    : "hover:bg-white/5 text-white/80"
+                                }`}
+                              >
+                                <span>{tr.language?.toUpperCase() || tr.title || `Track ${tr.index}`}</span>
+                                <span className="text-[10px] text-white/40">{tr.codec_name}</span>
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Subtitle Tracks */}
+                      {subtitleTracks.length > 0 && (
+                        <div>
+                          <p className="text-[10px] font-mono uppercase tracking-wider text-white/40 mb-1.5">Subtitles</p>
+                          <div className="flex flex-col gap-1 max-h-32 overflow-y-auto">
+                            <button
+                              onClick={() => handleSelectSubtitleTrack(null)}
+                              className={`text-left text-xs px-2.5 py-1.5 rounded-md transition-colors ${
+                                activeSubtitleIndex === null
+                                  ? "bg-accent/20 text-accent font-medium"
+                                  : "hover:bg-white/5 text-white/80"
+                              }`}
+                            >
+                              Off
+                            </button>
+                            {subtitleTracks.map((tr) => (
+                              <button
+                                key={tr.index}
+                                onClick={() => handleSelectSubtitleTrack(tr.index)}
+                                className={`text-left text-xs px-2.5 py-1.5 rounded-md flex items-center justify-between transition-colors ${
+                                  activeSubtitleIndex === tr.index
+                                    ? "bg-accent/20 text-accent font-medium"
+                                    : "hover:bg-white/5 text-white/80"
+                                }`}
+                              >
+                                <span>{tr.language?.toUpperCase() || tr.title || `Subtitle ${tr.index}`}</span>
+                                <span className="text-[10px] text-white/40">{tr.codec_name}</span>
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
-            {/* Bottom controls */}
-            <div className="absolute bottom-0 left-0 right-0 bg-gradient-to-t from-black/90 to-transparent pt-16 px-5 pb-5 pointer-events-auto">
-              {/* Seek bar */}
+            {/* Bottom Controls Bar */}
+            <div className="bg-gradient-to-t from-black/95 via-black/70 to-transparent pt-16 px-6 pb-6 pointer-events-auto">
+              {/* Seek Bar */}
               <div className="relative mb-3 group/seek">
                 <input
                   type="range"
@@ -402,39 +540,41 @@ export function VideoPlayerPage() {
                   max={ps.duration || 100}
                   value={ps.currentTime}
                   onChange={(e) => handleSeek(parseFloat(e.target.value))}
-                  className="w-full h-1 appearance-none rounded-full cursor-pointer
-                    [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:w-3
-                    [&::-webkit-slider-thumb]:h-3 [&::-webkit-slider-thumb]:rounded-full
+                  className="w-full h-1.5 appearance-none rounded-full cursor-pointer
+                    [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:w-3.5
+                    [&::-webkit-slider-thumb]:h-3.5 [&::-webkit-slider-thumb]:rounded-full
                     [&::-webkit-slider-thumb]:bg-accent [&::-webkit-slider-thumb]:opacity-0
-                    group-hover/seek:[&::-webkit-slider-thumb]:opacity-100"
+                    group-hover/seek:[&::-webkit-slider-thumb]:opacity-100 transition-all"
                   style={{
-                    background: `linear-gradient(to right, #E8A020 ${progressPct}%, rgba(255,255,255,0.25) ${progressPct}%)`,
+                    background: `linear-gradient(to right, #E8A020 ${progressPct}%, rgba(255,255,255,0.2) ${progressPct}%)`,
                   }}
                 />
               </div>
 
-              <div className="flex items-center gap-3">
+              <div className="flex items-center gap-4">
                 <button
                   onClick={() => skipBy(-10)}
                   className="text-white/70 hover:text-white transition-colors"
                 >
-                  <SkipBack size={19} />
+                  <SkipBack size={20} />
                 </button>
                 <button
                   onClick={togglePlay}
-                  className="w-9 h-9 rounded-full bg-white/15 hover:bg-white/25 flex items-center justify-center transition-colors"
+                  className="w-10 h-10 rounded-full bg-accent hover:bg-accent-hover text-black flex items-center justify-center transition-transform hover:scale-105"
                 >
-                  {ps.playing
-                    ? <Pause size={18} className="text-white" />
-                    : <Play size={18} className="text-white ml-0.5" fill="white" />}
+                  {ps.playing ? (
+                    <Pause size={20} className="fill-black" />
+                  ) : (
+                    <Play size={20} className="fill-black ml-0.5" />
+                  )}
                 </button>
                 <button
                   onClick={() => skipBy(10)}
                   className="text-white/70 hover:text-white transition-colors"
                 >
-                  <SkipForward size={19} />
+                  <SkipForward size={20} />
                 </button>
-                <span className="text-white/60 font-mono text-xs ml-1">
+                <span className="text-white/70 font-mono text-xs ml-2">
                   {formatTime(ps.currentTime)} / {formatTime(ps.duration)}
                 </span>
 
@@ -445,9 +585,11 @@ export function VideoPlayerPage() {
                     onClick={() => setVolume(ps.volume, !ps.muted)}
                     className="text-white/70 hover:text-white transition-colors"
                   >
-                    {ps.muted || ps.volume === 0
-                      ? <VolumeX size={17} />
-                      : <Volume2 size={17} />}
+                    {ps.muted || ps.volume === 0 ? (
+                      <VolumeX size={20} />
+                    ) : (
+                      <Volume2 size={20} />
+                    )}
                   </button>
                   <input
                     type="range"
@@ -465,9 +607,9 @@ export function VideoPlayerPage() {
 
                 <button
                   onClick={toggleFullscreen}
-                  className="text-white/70 hover:text-white transition-colors ml-1"
+                  className="text-white/70 hover:text-white transition-colors ml-2"
                 >
-                  {ps.fullscreen ? <Minimize size={17} /> : <Maximize size={17} />}
+                  {ps.fullscreen ? <Minimize size={20} /> : <Maximize size={20} />}
                 </button>
               </div>
             </div>

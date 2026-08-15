@@ -135,6 +135,7 @@ export type SyncState = {
 export type AppConfig = {
   tmdbApiKey: string;
   thePornDbApiKey: string;
+  googleClientId: string;
   rcloneConfigPath: string;
   rcloneConfigContent: string;  // actual file content for Drive sync
   remotes: RcloneRemote[];
@@ -153,9 +154,11 @@ type AppStore = AppConfig & {
   // Config
   setTmdbApiKey: (key: string) => void;
   setThePornDbApiKey: (key: string) => void;
+  setGoogleClientId: (id: string) => void;
   setRcloneConfigPath: (path: string) => void;
   setRcloneConfigContent: (content: string) => void;
   setRemotes: (remotes: RcloneRemote[]) => void;
+  setLibraries: (libraries: Library[]) => void;
   addLibrary: (lib: Library) => void;
   removeLibrary: (id: string) => void;
   updateLibrary: (id: string, updates: Partial<Library>) => void;
@@ -198,7 +201,7 @@ const defaultAdultSettings: AdultSettings = {
 const defaultScanState: ScanState = { status: "idle", newItemsFound: 0 };
 
 const defaultConfig: AppConfig = {
-  tmdbApiKey: "", thePornDbApiKey: "", rcloneConfigPath: "",
+  tmdbApiKey: "", thePornDbApiKey: "", googleClientId: "", rcloneConfigPath: "",
   rcloneConfigContent: "", remotes: [], libraries: [],
   setupComplete: false, googleAccount: null,
 };
@@ -215,9 +218,11 @@ export const useAppStore = create<AppStore>()(
 
       setTmdbApiKey: (key) => set({ tmdbApiKey: key }),
       setThePornDbApiKey: (key) => set({ thePornDbApiKey: key }),
+      setGoogleClientId: (id) => set({ googleClientId: id }),
       setRcloneConfigPath: (path) => set({ rcloneConfigPath: path }),
       setRcloneConfigContent: (content) => set({ rcloneConfigContent: content }),
       setRemotes: (remotes) => set({ remotes }),
+      setLibraries: (libraries) => set({ libraries }),
       addLibrary: (lib) => set((s) => ({ libraries: [...s.libraries, lib] })),
       removeLibrary: (id) => set((s) => ({ libraries: s.libraries.filter((l) => l.id !== id) })),
       updateLibrary: (id, updates) =>
@@ -364,6 +369,53 @@ export function selectMusicArtists(items: Record<string, MediaItem>, libraryId: 
     artist.trackCount++;
   }
   return Object.values(artistMap).sort((a, b) => a.name.localeCompare(b.name));
+}
+
+// ─── Audiobook hierarchy ──────────────────────────────────────────────────────
+
+export type AudiobookGroup = {
+  id: string;
+  title: string;
+  author?: string;
+  year?: number;
+  posterUrl?: string;
+  overview?: string;
+  libraryId: string;
+  tracks: MediaItem[];
+};
+
+export function selectAudiobooks(items: Record<string, MediaItem>, libraryId: string): AudiobookGroup[] {
+  const books = Object.values(items).filter(
+    (i) => i.libraryId === libraryId && (i.libraryType === "audiobooks" || i.libraryType === "books")
+  );
+
+  const groupMap: Record<string, AudiobookGroup> = {};
+
+  for (const item of books) {
+    const key = item.album || item.showTitle || item.title;
+    if (!groupMap[key]) {
+      groupMap[key] = {
+        id: item.id,
+        title: key,
+        author: item.author || item.artist,
+        year: item.year,
+        posterUrl: item.posterUrl,
+        overview: item.overview,
+        libraryId,
+        tracks: [],
+      };
+    }
+    const group = groupMap[key];
+    if (!group.posterUrl && item.posterUrl) group.posterUrl = item.posterUrl;
+    if (!group.author && (item.author || item.artist)) group.author = item.author || item.artist;
+    group.tracks.push(item);
+  }
+
+  for (const group of Object.values(groupMap)) {
+    group.tracks.sort((a, b) => a.filename.localeCompare(b.filename, undefined, { numeric: true }));
+  }
+
+  return Object.values(groupMap).sort((a, b) => a.title.localeCompare(b.title));
 }
 
 // Group TV episodes into Show -> Season -> Episode hierarchy

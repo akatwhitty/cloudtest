@@ -1,8 +1,14 @@
 import { useState, useMemo } from "react";
 import { useNavigate } from "react-router-dom";
-import { motion } from "framer-motion";
-import { Search, SortAsc } from "lucide-react";
-import { useAppStore, selectItemsByLibrary, selectInProgress, type LibraryType, type MediaItem } from "../store/appStore";
+import { Search, SortAsc, BookOpen } from "lucide-react";
+import {
+  useAppStore,
+  selectItemsByLibrary,
+  selectInProgress,
+  selectAudiobooks,
+  type LibraryType,
+  type MediaItem,
+} from "../store/appStore";
 import { AdultPinLock } from "../components/adult/AdultPinLock";
 import { MediaCard } from "../components/library/MediaCard";
 import { MediaShelf } from "../components/library/MediaShelf";
@@ -18,41 +24,73 @@ type Props = {
 export function LibraryPage({ libraryType }: Props) {
   const navigate = useNavigate();
   const {
-    libraries, mediaItems, watchProgress, adultSettings,
-    tmdbApiKey, thePornDbApiKey,
+    libraries,
+    mediaItems,
+    watchProgress,
+    adultSettings,
+    tmdbApiKey,
+    thePornDbApiKey,
   } = useAppStore();
 
   const [search, setSearch] = useState("");
   const [sort, setSort] = useState<SortKey>("addedAt");
 
-  // Find the library matching this page's type
   const library = libraries.find((l) => l.type === libraryType);
 
   const isAdult = libraryType === "adult";
   const pinLocked = isAdult && adultSettings.pinEnabled && !adultSettings.unlocked;
 
+  const isBookLibrary = libraryType === "audiobooks" || libraryType === "books";
+
   const allItems = useMemo(() => {
     if (!library) return [];
+
+    if (isBookLibrary) {
+      const groups = selectAudiobooks(mediaItems, library.id);
+      return groups.map((g) => {
+        const first = g.tracks[0];
+        return {
+          ...first,
+          id: g.id,
+          title: g.title,
+          author: g.author,
+          posterUrl: g.posterUrl || first.posterUrl,
+          overview: g.overview || first.overview,
+          year: g.year || first.year,
+        };
+      });
+    }
+
     return selectItemsByLibrary(mediaItems, library.id);
-  }, [mediaItems, library]);
+  }, [mediaItems, library, isBookLibrary]);
 
   const inProgress = useMemo(() => {
     if (!library) return [];
-    return selectInProgress(mediaItems, watchProgress).filter((i) => i.libraryId === library.id);
+    return selectInProgress(mediaItems, watchProgress).filter(
+      (i) => i.libraryId === library.id
+    );
   }, [mediaItems, watchProgress, library]);
 
   const filtered = useMemo(() => {
     let items = [...allItems];
     if (search.trim()) {
       const q = search.toLowerCase();
-      items = items.filter((i) => i.title.toLowerCase().includes(q));
+      items = items.filter(
+        (i) =>
+          i.title.toLowerCase().includes(q) ||
+          i.author?.toLowerCase().includes(q)
+      );
     }
     items.sort((a, b) => {
       switch (sort) {
-        case "title": return a.title.localeCompare(b.title);
-        case "year": return (b.year ?? 0) - (a.year ?? 0);
-        case "rating": return (b.rating ?? 0) - (a.rating ?? 0);
-        default: return b.addedAt - a.addedAt;
+        case "title":
+          return a.title.localeCompare(b.title);
+        case "year":
+          return (b.year ?? 0) - (a.year ?? 0);
+        case "rating":
+          return (b.rating ?? 0) - (a.rating ?? 0);
+        default:
+          return b.addedAt - a.addedAt;
       }
     });
     return items;
@@ -66,7 +104,9 @@ export function LibraryPage({ libraryType }: Props) {
     return <AdultPinLock />;
   }
 
-  const displayName = library?.name ?? libraryType.charAt(0).toUpperCase() + libraryType.slice(1);
+  const displayName =
+    library?.name ??
+    libraryType.charAt(0).toUpperCase() + libraryType.slice(1);
 
   return (
     <div className="flex flex-col h-full">
@@ -75,19 +115,29 @@ export function LibraryPage({ libraryType }: Props) {
         {/* Header */}
         <div className="px-8 pt-8 pb-4 flex items-end justify-between">
           <div>
-            <h1 className="font-display text-5xl text-bright tracking-wide">{displayName.toUpperCase()}</h1>
+            <h1 className="font-display text-5xl text-bright tracking-wide">
+              {displayName.toUpperCase()}
+            </h1>
             <p className="text-subtle font-body text-sm mt-1">
-              {allItems.length} {allItems.length === 1 ? "item" : "items"}
+              {filtered.length} {filtered.length === 1 ? "book / item" : "books / items"}
               {library && (
                 <span className="ml-2 font-mono text-xs">
-                  · {library.remotePaths.length === 1 ? library.remotePaths[0] : `${library.remotePaths.length} folders`}
+                  ·{" "}
+                  {library.remotePaths.length === 1
+                    ? library.remotePaths[0]
+                    : `${library.remotePaths.length} folders`}
                 </span>
               )}
             </p>
           </div>
           {library && (
             <button
-              onClick={() => scanLibrary(library, { tmdb: tmdbApiKey, theporndb: thePornDbApiKey })}
+              onClick={() =>
+                scanLibrary(library, {
+                  tmdb: tmdbApiKey,
+                  theporndb: thePornDbApiKey,
+                })
+              }
               className="btn-secondary text-xs py-2 px-3 flex items-center gap-1.5"
             >
               Scan Library
@@ -101,7 +151,10 @@ export function LibraryPage({ libraryType }: Props) {
             <p className="text-subtle font-body text-sm mb-3">
               No {libraryType} library configured yet.
             </p>
-            <button onClick={() => navigate("/settings")} className="btn-secondary text-sm">
+            <button
+              onClick={() => navigate("/settings")}
+              className="btn-secondary text-sm"
+            >
               Add in Settings →
             </button>
           </div>
@@ -109,11 +162,11 @@ export function LibraryPage({ libraryType }: Props) {
 
         {library && (
           <>
-            {/* Continue Watching */}
+            {/* Continue Watching / Listening */}
             {inProgress.length > 0 && (
               <div className="mb-4">
                 <MediaShelf
-                  title="Continue Watching"
+                  title="Continue Listening / Reading"
                   items={inProgress}
                   progressMap={watchProgress}
                   showProgress
@@ -125,16 +178,26 @@ export function LibraryPage({ libraryType }: Props) {
             {/* Search + Sort */}
             <div className="px-8 mb-5 flex items-center gap-3">
               <div className="relative flex-1 max-w-xs">
-                <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-subtle" />
+                <Search
+                  size={14}
+                  className="absolute left-3 top-1/2 -translate-y-1/2 text-subtle"
+                />
                 <input
-                  type="text" value={search} onChange={(e) => setSearch(e.target.value)}
-                  placeholder="Search..." className="input-field pl-9 py-2 text-sm"
+                  type="text"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder="Search books or authors..."
+                  className="input-field pl-9 py-2 text-sm"
                 />
               </div>
               <div className="relative">
-                <SortAsc size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-subtle pointer-events-none" />
+                <SortAsc
+                  size={14}
+                  className="absolute left-3 top-1/2 -translate-y-1/2 text-subtle pointer-events-none"
+                />
                 <select
-                  value={sort} onChange={(e) => setSort(e.target.value as SortKey)}
+                  value={sort}
+                  onChange={(e) => setSort(e.target.value as SortKey)}
                   className="input-field pl-9 py-2 text-sm appearance-none pr-8"
                 >
                   <option value="addedAt">Recently Added</option>
@@ -149,23 +212,17 @@ export function LibraryPage({ libraryType }: Props) {
             {filtered.length === 0 ? (
               <div className="px-8 py-12 text-center">
                 <p className="text-subtle font-body text-sm">
-                  {search
-                    ? `No results for "${search}"`
-                    : "No items yet. Run a scan to populate this library."}
+                  {search ? "No matches found." : "This library is empty."}
                 </p>
               </div>
             ) : (
-              <div
-                className="px-8 grid gap-5 pb-12"
-                style={{ gridTemplateColumns: "repeat(auto-fill, minmax(140px, 1fr))" }}
-              >
-                {filtered.map((item, i) => (
+              <div className="px-8 pb-12 grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 xl:grid-cols-8 gap-4">
+                {filtered.map((item, idx) => (
                   <MediaCard
                     key={item.id}
                     item={item}
                     progress={watchProgress[item.id]}
-                    index={i}
-                    onPlay={() => handleItemClick(item)}
+                    index={idx}
                   />
                 ))}
               </div>

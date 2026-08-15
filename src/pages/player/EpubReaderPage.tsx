@@ -1,16 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { AnimatePresence, motion } from "framer-motion";
-import { ChevronLeft, ChevronRight, ArrowLeft, Type, BookOpen } from "lucide-react";
+import { ChevronLeft, ChevronRight, ArrowLeft, Type, BookOpen, Loader2 } from "lucide-react";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import type { MediaItem } from "../../store/appStore";
 import { useAppStore } from "../../store/appStore";
-
-// epubjs is loaded dynamically to avoid bundling issues
-// Use the global ePub from the script tag
 import ePub from "epubjs";
 
-// Type definitions for epubjs
 interface EpubRendition {
   display(cfi?: string): Promise<void>;
   next(): Promise<void>;
@@ -23,6 +19,7 @@ interface EpubRendition {
   };
   destroy(): void;
 }
+
 interface EpubBook {
   renderTo(el: Element, options?: Record<string, unknown>): EpubRendition;
   destroy(): void;
@@ -52,233 +49,169 @@ export function EpubReaderPage() {
   const [loading, setLoading] = useState(true);
   const [downloading, setDownloading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [streamUrl, setStreamUrl] = useState<string | null>(null);
 
   const sessionId = useRef(`epub-${Date.now()}`);
 
-  // Download the epub to a temp file and get a file:// URL.
-  // Much simpler than rclone serve http: one download, no persistent process.
+  // Download EPUB file and initialize ePub with ArrayBuffer in memory
   useEffect(() => {
     if (!item) return;
+
+    let mounted = true;
 
     invoke<string>("download_book_to_temp", {
       configPath: rcloneConfigPath,
       remotePath: item.remotePath,
       sessionId: sessionId.current,
     })
-      .then((localPath) => { 
-        console.log("EPUB downloaded to:", localPath);
+      .then(async (localPath) => {
+        if (!mounted) return;
+        setDownloading(false);
+
         const assetUrl = convertFileSrc(localPath);
-        console.log("Asset URL:", assetUrl);
-        setStreamUrl(assetUrl); 
-        setDownloading(false); 
+        const resp = await fetch(assetUrl);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status} reading local EPUB`);
+        const buffer = await resp.arrayBuffer();
+
+        if (!mounted || !containerRef.current) return;
+
+        const book = ePub(buffer) as EpubBook;
+        const rendition = book.renderTo(containerRef.current, {
+          width: "100%",
+          height: "100%",
+          spread: "none",
+        });
+
+        renditionRef.current = rendition;
+
+        // Register themes
+        rendition.themes.register("dark", {
+          "body": { background: "#080A0F", color: "#C8D0DC" },
+          "p": { "line-height": "1.8" },
+        });
+        rendition.themes.register("sepia", {
+          "body": { background: "#F4ECD8", color: "#3B2D1A" },
+        });
+        rendition.themes.register("light", {
+          "body": { background: "#FFFFFF", color: "#1A1A2E" },
+        });
+        rendition.themes.select(settings.theme);
+        rendition.themes.fontSize(`${settings.fontSize}px`);
+
+        const existing = watchProgress[item.id];
+        await rendition.display(existing?.cfi);
+        setLoading(false);
+
+        rendition.on("relocated", (loc: EpubLocation) => {
+          if (loc?.start?.cfi && item) {
+            updateWatchProgress({
+              itemId: item.id,
+              position: 0,
+              duration: 0,
+              cfi: loc.start.cfi,
+              completed: false,
+              lastWatchedAt: Date.now(),
+            });
+          }
+        });
       })
-      .catch((e) => { 
-        console.error("Failed to download EPUB:", e);
-        setError(String(e)); 
-        setDownloading(false); 
+      .catch((e) => {
+        if (!mounted) return;
+        console.error("EPUB load error:", e);
+        setError(`Failed to load EPUB: ${e instanceof Error ? e.message : String(e)}`);
+        setDownloading(false);
+        setLoading(false);
       });
 
     return () => {
+      mounted = false;
+      if (renditionRef.current) {
+        try { renditionRef.current.destroy(); } catch {}
+      }
       invoke("cleanup_book_temp", { sessionId: sessionId.current }).catch(() => {});
     };
   }, [item?.id]);
 
-  // Init epub.js once URL is ready
-  useEffect(() => {
-    if (!streamUrl || !containerRef.current) return;
-
-    console.log("Initializing EPUB with URL:", streamUrl);
-    
-    let book: EpubBook;
-    let rendition: EpubRendition;
-    
-    try {
-      book = ePub(streamUrl) as EpubBook;
-      
-      // Add error handler to book
-      book.on('error', (err: any) => {
-        console.error('EPUB book error:', err);
-        setError(`EPUB error: ${err}`);
-        setLoading(false);
-      });
-      
-      rendition = book.renderTo(containerRef.current!, {
-        width: "100%",
-        height: "100%",
-        spread: "none",
-      });
-    } catch (e) {
-      console.error("EPUB initialization error:", e);
-      setError(`Failed to initialize EPUB: ${e}`);
-      setLoading(false);
-      return;
-    }
-
-    renditionRef.current = rendition;
-
-    // Register themes
-    rendition.themes.register("dark", {
-      "body": { background: "#080A0F", color: "#C8D0DC" },
-      "p": { "line-height": "1.8" },
-    });
-    rendition.themes.register("sepia", {
-      "body": { background: "#F4ECD8", color: "#3B2D1A" },
-    });
-    rendition.themes.register("light", {
-      "body": { background: "#FFFFFF", color: "#1A1A2E" },
-    });
-    rendition.themes.select(settings.theme);
-    rendition.themes.fontSize(`${settings.fontSize}px`);
-
-    // Restore position with timeout
-    const existing = watchProgress[item.id];
-    console.log("Displaying EPUB at CFI:", existing?.cfi);
-    
-    const timeoutId = setTimeout(() => {
-      console.error("EPUB display timeout");
-      setError("EPUB loading timed out - check console for errors");
-      setLoading(false);
-    }, 10000);
-    
-    rendition.display(existing?.cfi ?? undefined)
-      .then(() => {
-        clearTimeout(timeoutId);
-        console.log("EPUB displayed successfully");
-        setLoading(false);
-      })
-      .catch((e: any) => {
-        clearTimeout(timeoutId);
-        console.error("EPUB display error:", e);
-        setError(`Failed to display EPUB: ${e}`);
-        setLoading(false);
-      });
-
-    // Save position on page turn
-    rendition.on("relocated", (loc: EpubLocation) => {
-      updateWatchProgress({
-        itemId: item.id,
-        position: 0,
-        cfi: loc.start.cfi,
-        duration: 0,
-        completed: false,
-        lastWatchedAt: Date.now(),
-      });
-    });
-
-    return () => {
-      renditionRef.current = null;
-      try {
-        rendition.destroy();
-      } catch {
-        // Some versions of epubjs don't have destroy
-      }
-      try {
-        book.destroy();
-      } catch {
-        // Some versions of epubjs don't have destroy
-      }
-    };
-  }, [streamUrl]);
-
-  // Apply theme/font changes
-  useEffect(() => {
-    const r = renditionRef.current;
-    if (!r) return;
-    r.themes.select(settings.theme);
-    r.themes.fontSize(`${settings.fontSize}px`);
-  }, [settings]);
-
-  const themeColors = {
-    dark: { bg: "#080A0F", text: "#C8D0DC" },
-    sepia: { bg: "#F4ECD8", text: "#3B2D1A" },
-    light: { bg: "#FFFFFF", text: "#1A1A2E" },
+  const changeFontSize = (delta: number) => {
+    const next = Math.max(12, Math.min(28, settings.fontSize + delta));
+    setSettings((s) => ({ ...s, fontSize: next }));
+    renditionRef.current?.themes.fontSize(`${next}px`);
   };
 
-  const colors = themeColors[settings.theme];
+  const changeTheme = (theme: ReaderSettings["theme"]) => {
+    setSettings((s) => ({ ...s, theme }));
+    renditionRef.current?.themes.select(theme);
+  };
 
-  if (!item) return null;
+  const bgStyle =
+    settings.theme === "dark"
+      ? "bg-bg text-text"
+      : settings.theme === "sepia"
+      ? "bg-[#F4ECD8] text-[#3B2D1A]"
+      : "bg-white text-black";
+
+  if (!item) {
+    return (
+      <div className="fixed inset-0 bg-black flex items-center justify-center">
+        <p className="text-white font-body">No book selected.</p>
+      </div>
+    );
+  }
 
   return (
-    <div
-      className="fixed inset-0 flex flex-col"
-      style={{ background: colors.bg, color: colors.text }}
-    >
-      {/* Top bar */}
-      <div
-        className="flex items-center justify-between px-6 py-3 border-b"
-        style={{ borderColor: "rgba(128,128,128,0.2)", background: colors.bg }}
-      >
-        <button
-          onClick={() => navigate(-1)}
-          className="flex items-center gap-2 opacity-60 hover:opacity-100 transition-opacity"
-        >
-          <ArrowLeft size={18} />
-          <span className="font-body text-sm">Back</span>
-        </button>
-        <div className="flex items-center gap-2">
-          <BookOpen size={16} className="opacity-50" />
-          <span className="font-body text-sm font-medium truncate max-w-xs">{item.title}</span>
+    <div className={`fixed inset-0 flex flex-col select-none transition-colors duration-300 ${bgStyle}`}>
+      {/* Top Navigation */}
+      <div className="h-16 border-b border-white/10 flex items-center justify-between px-6 z-20">
+        <div className="flex items-center gap-3">
+          <button
+            onClick={() => navigate(-1)}
+            className="p-2 rounded-full hover:bg-white/10 text-white/80 hover:text-white transition-colors"
+          >
+            <ArrowLeft size={20} />
+          </button>
+          <div>
+            <h1 className="font-heading font-semibold text-sm truncate max-w-md">{item.title}</h1>
+            {item.author && <p className="text-xs text-subtle font-body">{item.author}</p>}
+          </div>
         </div>
+
         <button
-          onClick={() => setShowSettings((s) => !s)}
-          className="opacity-60 hover:opacity-100 transition-opacity"
+          onClick={() => setShowSettings(!showSettings)}
+          className="p-2 rounded-lg bg-white/5 hover:bg-white/10 text-white/80 transition-colors"
         >
           <Type size={18} />
         </button>
       </div>
 
-      {/* Settings panel */}
+      {/* Settings Modal */}
       <AnimatePresence>
         {showSettings && (
           <motion.div
-            initial={{ opacity: 0, y: -8 }}
+            initial={{ opacity: 0, y: -10 }}
             animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -8 }}
-            className="absolute top-12 right-4 z-20 bg-panel border border-border rounded-xl p-4 shadow-card-hover min-w-[220px]"
+            exit={{ opacity: 0, y: -10 }}
+            className="absolute right-6 top-20 w-64 bg-card border border-white/15 rounded-xl shadow-2xl p-4 z-30 flex flex-col gap-4"
           >
-            <p className="text-text font-body text-xs font-semibold uppercase tracking-wider mb-3">
-              Reading Settings
-            </p>
-
-            {/* Font size */}
-            <div className="mb-4">
-              <p className="text-subtle font-body text-xs mb-2">Font Size: {settings.fontSize}px</p>
-              <div className="flex items-center gap-2">
-                <button
-                  onClick={() => setSettings((s) => ({ ...s, fontSize: Math.max(12, s.fontSize - 2) }))}
-                  className="w-7 h-7 rounded bg-muted hover:bg-border text-text text-sm flex items-center justify-center"
-                >A-</button>
-                <div className="flex-1 h-1 bg-muted rounded-full">
-                  <div
-                    className="h-full bg-accent rounded-full transition-all"
-                    style={{ width: `${((settings.fontSize - 12) / 16) * 100}%` }}
-                  />
-                </div>
-                <button
-                  onClick={() => setSettings((s) => ({ ...s, fontSize: Math.min(28, s.fontSize + 2) }))}
-                  className="w-7 h-7 rounded bg-muted hover:bg-border text-text text-sm flex items-center justify-center"
-                >A+</button>
+            <div>
+              <p className="text-xs font-mono uppercase tracking-wider text-white/40 mb-2">Font Size</p>
+              <div className="flex items-center justify-between bg-white/5 rounded-lg p-2">
+                <button onClick={() => changeFontSize(-2)} className="px-3 py-1 bg-white/10 rounded font-semibold">-</button>
+                <span className="text-sm font-mono">{settings.fontSize}px</span>
+                <button onClick={() => changeFontSize(2)} className="px-3 py-1 bg-white/10 rounded font-semibold">+</button>
               </div>
             </div>
 
-            {/* Theme */}
             <div>
-              <p className="text-subtle font-body text-xs mb-2">Theme</p>
-              <div className="flex gap-2">
+              <p className="text-xs font-mono uppercase tracking-wider text-white/40 mb-2">Theme</p>
+              <div className="grid grid-cols-3 gap-2">
                 {(["dark", "sepia", "light"] as const).map((t) => (
                   <button
                     key={t}
-                    onClick={() => setSettings((s) => ({ ...s, theme: t }))}
-                    className={`flex-1 py-2 rounded-lg text-xs font-body border transition-all ${
-                      settings.theme === t ? "border-accent text-accent" : "border-border text-subtle"
+                    onClick={() => changeTheme(t)}
+                    className={`py-2 text-xs font-medium rounded-lg capitalize border transition-all ${
+                      settings.theme === t ? "border-accent text-accent font-bold" : "border-white/10 text-white/70"
                     }`}
-                    style={{
-                      background: themeColors[t].bg,
-                      color: themeColors[t].text,
-                    }}
                   >
-                    {t.charAt(0).toUpperCase() + t.slice(1)}
+                    {t}
                   </button>
                 ))}
               </div>
@@ -287,40 +220,42 @@ export function EpubReaderPage() {
         )}
       </AnimatePresence>
 
-      {/* Reader area */}
-      <div className="flex-1 flex overflow-hidden">
-        {/* Prev page */}
-        <button
-          onClick={() => renditionRef.current?.prev()}
-          className="w-14 flex items-center justify-center opacity-20 hover:opacity-60 transition-opacity flex-shrink-0"
-        >
-          <ChevronLeft size={24} />
-        </button>
+      {/* Main EPUB Reader View */}
+      <div className="flex-1 relative flex items-center justify-center overflow-hidden">
+        {downloading && (
+          <div className="flex flex-col items-center gap-3">
+            <Loader2 size={32} className="text-accent animate-spin" />
+            <p className="text-xs font-body text-subtle">Downloading EPUB from remote…</p>
+          </div>
+        )}
 
-        {/* Content */}
-        <div className="flex-1 relative">
-          {(downloading || loading) && (
-            <div className="absolute inset-0 flex items-center justify-center">
-              <p className="font-body text-sm opacity-50">
-                {downloading ? "Downloading book…" : "Loading book…"}
-              </p>
-            </div>
-          )}
-          {error && (
-            <div className="absolute inset-0 flex items-center justify-center">
-              <p className="font-body text-sm text-danger">{error}</p>
-            </div>
-          )}
-          <div ref={containerRef} className="w-full h-full" />
-        </div>
+        {error && (
+          <div className="flex flex-col items-center gap-3 px-8 text-center">
+            <p className="text-danger font-body text-sm">{error}</p>
+            <button onClick={() => navigate(-1)} className="btn-secondary text-xs mt-2">Go Back</button>
+          </div>
+        )}
 
-        {/* Next page */}
-        <button
-          onClick={() => renditionRef.current?.next()}
-          className="w-14 flex items-center justify-center opacity-20 hover:opacity-60 transition-opacity flex-shrink-0"
-        >
-          <ChevronRight size={24} />
-        </button>
+        {/* EPUB DOM Container */}
+        <div ref={containerRef} className="w-full h-full p-8 max-w-4xl mx-auto" />
+
+        {/* Page Nav Arrows */}
+        {!loading && !downloading && !error && (
+          <>
+            <button
+              onClick={() => renditionRef.current?.prev()}
+              className="absolute left-4 top-1/2 -translate-y-1/2 p-3 rounded-full bg-black/40 hover:bg-black/70 text-white transition-colors"
+            >
+              <ChevronLeft size={24} />
+            </button>
+            <button
+              onClick={() => renditionRef.current?.next()}
+              className="absolute right-4 top-1/2 -translate-y-1/2 p-3 rounded-full bg-black/40 hover:bg-black/70 text-white transition-colors"
+            >
+              <ChevronRight size={24} />
+            </button>
+          </>
+        )}
       </div>
     </div>
   );

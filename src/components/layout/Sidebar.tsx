@@ -102,10 +102,16 @@ export function Sidebar() {
               navigate("/setup");
             }
           }}
-          className="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg font-body text-xs text-subtle/50 hover:text-danger hover:bg-danger/10 transition-all"
+          className="w-full flex items-center gap-3 px-3 py-2 text-subtle/50 hover:text-danger hover:bg-danger/10 transition-all font-body text-xs rounded-lg"
         >
           Reset Setup
         </button>
+
+        <div className="pt-2 px-3 text-center border-t border-white/5">
+          <span className="font-mono text-[11px] font-bold text-accent/80 bg-accent/10 px-2 py-0.5 rounded-full border border-accent/20">
+            v0.2.1
+          </span>
+        </div>
       </div>
     </aside>
   );

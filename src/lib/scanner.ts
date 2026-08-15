@@ -27,91 +27,171 @@ type ParsedTitle = {
   is_episode: boolean;
 };
 
-// ─── Rate-limited fetch ───────────────────────────────────────────────────────
-// TMDB allows 50 requests/second but we throttle to 10/s to be safe
+// ─── Throttled & Timed Fetch (Guaranteed Non-Blocking) ───────────────────────
 
 let lastRequestTime = 0;
 const MIN_REQUEST_GAP = 120; // ms between requests
+const REQUEST_TIMEOUT_MS = 3000; // 3.0s strict timeout per API call
+let isQuotaExceeded = false; // Global flag if quota/rate limit is hit during scan
 
-async function rateLimitedFetch(url: string, options?: RequestInit): Promise<Response> {
+async function rateLimitedFetchWithTimeout(
+  url: string,
+  options: RequestInit = {}
+): Promise<Response | null> {
+  if (isQuotaExceeded) return null;
+
   const now = Date.now();
   const wait = Math.max(0, MIN_REQUEST_GAP - (now - lastRequestTime));
   if (wait > 0) await new Promise((r) => setTimeout(r, wait));
   lastRequestTime = Date.now();
-  return fetch(url, options);
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+
+  try {
+    const resp = await fetch(url, {
+      ...options,
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+
+    if (resp.status === 429 || resp.status === 403) {
+      isQuotaExceeded = true;
+      return null;
+    }
+    return resp;
+  } catch {
+    clearTimeout(timer);
+    return null;
+  }
 }
 
-async function fetchWithRetry(url: string, options?: RequestInit, retries = 3): Promise<Response> {
+async function safeFetchApi(
+  url: string,
+  options?: RequestInit,
+  retries = 2
+): Promise<Response | null> {
+  if (isQuotaExceeded) return null;
+
   for (let i = 0; i < retries; i++) {
-    const resp = await rateLimitedFetch(url, options);
-    if (resp.status === 429) {
-      // Rate limited — back off exponentially
-      const backoff = Math.pow(2, i) * 2000;
-      await new Promise((r) => setTimeout(r, backoff));
-      continue;
+    const resp = await rateLimitedFetchWithTimeout(url, options);
+    if (resp && resp.status === 429) {
+      isQuotaExceeded = true;
+      return null;
     }
     return resp;
   }
-  throw new Error("Max retries exceeded");
+  return null;
 }
 
-// ─── Metadata fetchers ────────────────────────────────────────────────────────
+// ─── Book & Audiobook Directory Helper ──────────────────────────────────────
 
-async function fetchTmdbMovie(title: string, year: number | undefined, apiKey: string): Promise<Partial<MediaItem>> {
+function extractBookInfo(
+  remotePath: string,
+  filename: string
+): { title: string; album: string; author?: string } {
+  const parts = remotePath.split("/").filter(Boolean);
+  const fileNameNoExt = filename.replace(/\.[^/.]+$/, "");
+
+  const cleanTitle = fileNameNoExt
+    .replace(/^(\d+[\s._-]+|chapter[\s._-]+\d+[\s._-]*)/i, "")
+    .replace(/\[.*?\]|\(.*?\)/g, "")
+    .trim();
+
+  let album = cleanTitle || fileNameNoExt;
+  let author: string | undefined = undefined;
+
+  if (parts.length >= 3) {
+    album = parts[parts.length - 2];
+    author = parts[parts.length - 3];
+  } else if (parts.length === 2) {
+    album = parts[parts.length - 2];
+  }
+
+  return {
+    title: cleanTitle || fileNameNoExt,
+    album,
+    author,
+  };
+}
+
+// ─── Metadata fetchers (Guaranteed Safe) ────────────────────────────────────
+
+async function fetchTmdbMovie(
+  title: string,
+  year: number | undefined,
+  apiKey: string
+): Promise<Partial<MediaItem>> {
   try {
     const q = encodeURIComponent(title);
     const yearParam = year ? `&year=${year}` : "";
-    const resp = await fetchWithRetry(
+    const resp = await safeFetchApi(
       `https://api.themoviedb.org/3/search/movie?query=${q}${yearParam}&language=en-US&page=1`,
       { headers: { Authorization: `Bearer ${apiKey}` } }
     );
-    if (!resp.ok) return {};
+    if (!resp || !resp.ok) return {};
     const data = await resp.json();
     const r = data.results?.[0];
     if (!r) return {};
     return {
       title: r.title ?? title,
       year: r.release_date ? parseInt(r.release_date.split("-")[0]) : year,
-      posterUrl: r.poster_path ? `https://image.tmdb.org/t/p/w342${r.poster_path}` : undefined,
-      backdropUrl: r.backdrop_path ? `https://image.tmdb.org/t/p/w780${r.backdrop_path}` : undefined,
+      posterUrl: r.poster_path
+        ? `https://image.tmdb.org/t/p/w342${r.poster_path}`
+        : undefined,
+      backdropUrl: r.backdrop_path
+        ? `https://image.tmdb.org/t/p/w780${r.backdrop_path}`
+        : undefined,
       overview: r.overview,
       rating: r.vote_average,
       metadataId: String(r.id),
       metadataSource: "tmdb" as const,
       metadataConfidence: "high" as const,
     };
-  } catch { return {}; }
+  } catch {
+    return {};
+  }
 }
 
-async function fetchTmdbTv(showTitle: string, season: number | undefined, episode: number | undefined, apiKey: string): Promise<Partial<MediaItem>> {
+async function fetchTmdbTv(
+  showTitle: string,
+  season: number | undefined,
+  episode: number | undefined,
+  apiKey: string
+): Promise<Partial<MediaItem>> {
   try {
     const q = encodeURIComponent(showTitle);
-    const searchResp = await fetchWithRetry(
+    const searchResp = await safeFetchApi(
       `https://api.themoviedb.org/3/search/tv?query=${q}&language=en-US&page=1`,
       { headers: { Authorization: `Bearer ${apiKey}` } }
     );
-    if (!searchResp.ok) return {};
+    if (!searchResp || !searchResp.ok) return {};
     const searchData = await searchResp.json();
     const show = searchData.results?.[0];
     if (!show) return {};
 
-    const showPosterUrl = show.poster_path ? `https://image.tmdb.org/t/p/w342${show.poster_path}` : undefined;
-    const showBackdropUrl = show.backdrop_path ? `https://image.tmdb.org/t/p/w780${show.backdrop_path}` : undefined;
+    const showPosterUrl = show.poster_path
+      ? `https://image.tmdb.org/t/p/w342${show.poster_path}`
+      : undefined;
+    const showBackdropUrl = show.backdrop_path
+      ? `https://image.tmdb.org/t/p/w780${show.backdrop_path}`
+      : undefined;
 
-    // Fetch episode-specific info if we have season/episode
     let episodeTitle: string | undefined;
     let thumbUrl: string | undefined;
 
     if (season && episode) {
       try {
-        const epResp = await fetchWithRetry(
+        const epResp = await safeFetchApi(
           `https://api.themoviedb.org/3/tv/${show.id}/season/${season}/episode/${episode}?language=en-US`,
           { headers: { Authorization: `Bearer ${apiKey}` } }
         );
-        if (epResp.ok) {
+        if (epResp && epResp.ok) {
           const epData = await epResp.json();
           episodeTitle = epData.name;
-          thumbUrl = epData.still_path ? `https://image.tmdb.org/t/p/w300${epData.still_path}` : undefined;
+          thumbUrl = epData.still_path
+            ? `https://image.tmdb.org/t/p/w300${epData.still_path}`
+            : undefined;
         }
       } catch {}
     }
@@ -126,41 +206,49 @@ async function fetchTmdbTv(showTitle: string, season: number | undefined, episod
       backdropUrl: showBackdropUrl,
       thumbUrl,
       episodeTitle,
-      year: show.first_air_date ? parseInt(show.first_air_date.split("-")[0]) : undefined,
+      year: show.first_air_date
+        ? parseInt(show.first_air_date.split("-")[0])
+        : undefined,
       rating: show.vote_average,
       metadataId: String(show.id),
       metadataSource: "tmdb" as const,
       metadataConfidence: "high" as const,
     };
-  } catch { return {}; }
+  } catch {
+    return {};
+  }
 }
 
 async function fetchMusicBrainz(title: string): Promise<Partial<MediaItem>> {
   try {
-    // MusicBrainz requires 1 second between requests
-    await new Promise((r) => setTimeout(r, 1000));
-    const resp = await fetch(
+    const resp = await safeFetchApi(
       `https://musicbrainz.org/ws/2/recording?query=${encodeURIComponent(title)}&limit=1&fmt=json`,
-      { headers: { "User-Agent": "RcloneFlix/0.1 (https://github.com/Ashim3000/rcloneflix)" } }
+      {
+        headers: {
+          "User-Agent": "RcloneFlix/0.1 (https://github.com/Ashim3000/rcloneflix)",
+        },
+      }
     );
-    if (!resp.ok) return {};
+    if (!resp || !resp.ok) return {};
     const data = await resp.json();
     const r = data.recordings?.[0];
     if (!r) return {};
 
     const release = r.releases?.[0];
-    // Cover Art Archive: fetch the JSON API to get a direct (non-redirect) thumbnail URL
     let posterUrl: string | undefined;
     if (release?.id) {
       try {
-        const caaResp = await fetch(`https://coverartarchive.org/release/${release.id}`);
-        if (caaResp.ok) {
+        const caaResp = await safeFetchApi(
+          `https://coverartarchive.org/release/${release.id}`
+        );
+        if (caaResp && caaResp.ok) {
           const caaData = await caaResp.json();
-          posterUrl = caaData.images?.[0]?.thumbnails?.["250"]
-            ?? caaData.images?.[0]?.thumbnails?.small
-            ?? caaData.images?.[0]?.image;
+          posterUrl =
+            caaData.images?.[0]?.thumbnails?.["250"] ??
+            caaData.images?.[0]?.thumbnails?.small ??
+            caaData.images?.[0]?.image;
         }
-      } catch { /* no cover art */ }
+      } catch {}
     }
 
     return {
@@ -173,160 +261,251 @@ async function fetchMusicBrainz(title: string): Promise<Partial<MediaItem>> {
       metadataSource: "musicbrainz" as const,
       metadataConfidence: "high" as const,
     };
-  } catch { return {}; }
+  } catch {
+    return {};
+  }
 }
 
-async function fetchOpenLibrary(title: string): Promise<Partial<MediaItem>> {
+async function fetchOpenLibrary(
+  bookTitle: string,
+  author?: string
+): Promise<Partial<MediaItem>> {
   try {
-    // OpenLibrary has no strict rate limit but we should be polite
-    await new Promise((r) => setTimeout(r, 200));
-    const resp = await fetch(
-      `https://openlibrary.org/search.json?q=${encodeURIComponent(title)}&limit=1`
+    const authorParam = author ? `&author=${encodeURIComponent(author)}` : "";
+    const resp = await safeFetchApi(
+      `https://openlibrary.org/search.json?q=${encodeURIComponent(bookTitle)}${authorParam}&limit=1`
     );
-    if (!resp.ok) return {};
+    if (!resp || !resp.ok) return {};
     const data = await resp.json();
     const r = data.docs?.[0];
     if (!r) return {};
     const coverId = r.cover_i;
     return {
-      title: r.title ?? title,
-      author: r.author_name?.[0],
+      title: bookTitle,
+      author: author ?? r.author_name?.[0],
+      artist: author ?? r.author_name?.[0],
       year: r.first_publish_year,
-      posterUrl: coverId ? `https://covers.openlibrary.org/b/id/${coverId}-M.jpg` : undefined,
+      posterUrl: coverId
+        ? `https://covers.openlibrary.org/b/id/${coverId}-L.jpg`
+        : undefined,
+      overview: r.first_sentence
+        ? Array.isArray(r.first_sentence)
+          ? r.first_sentence[0]
+          : r.first_sentence
+        : undefined,
       metadataId: r.key,
       metadataSource: "openlibrary" as const,
       metadataConfidence: "high" as const,
     };
-  } catch { return {}; }
+  } catch {
+    return {};
+  }
 }
 
-// ─── Main scan ────────────────────────────────────────────────────────────────
+// ─── Single File Processor (Fail-Safe) ───────────────────────────────────────
 
-export async function scanLibrary(library: Library, apiKeys: { tmdb: string; theporndb: string }) {
+async function processSingleFile(
+  file: DiscoveredFile,
+  library: Library,
+  apiKeys: { tmdb: string; theporndb: string }
+): Promise<MediaItem> {
+  let parsed: ParsedTitle = { title: file.filename, is_episode: false };
+  let id = file.remote_path;
+
+  try {
+    parsed = await invoke("parse_media_filename", { filename: file.filename });
+  } catch {}
+
+  try {
+    id = await invoke("hash_remote_path", { remotePath: file.remote_path });
+  } catch {}
+
+  const baseItem: MediaItem = {
+    id,
+    libraryId: library.id,
+    libraryType: library.type,
+    remotePath: file.remote_path,
+    filename: file.filename,
+    title: parsed.title || file.filename,
+    year: parsed.year,
+    season: parsed.season,
+    episode: parsed.episode,
+    addedAt: Date.now(),
+    lastScannedAt: Date.now(),
+    metadataConfidence: "low",
+  };
+
+  let meta: Partial<MediaItem> = {};
+
+  if (library.type === "books" || library.type === "audiobooks") {
+    const bookInfo = extractBookInfo(file.remote_path, file.filename);
+    baseItem.title = bookInfo.title;
+    baseItem.album = bookInfo.album;
+    baseItem.author = bookInfo.author;
+    baseItem.artist = bookInfo.author;
+
+    if (!isQuotaExceeded) {
+      meta = await fetchOpenLibrary(
+        bookInfo.album || bookInfo.title,
+        bookInfo.author
+      );
+    }
+  } else if (!isQuotaExceeded) {
+    try {
+      if (library.type === "movies" && apiKeys.tmdb) {
+        meta = await fetchTmdbMovie(parsed.title, parsed.year, apiKeys.tmdb);
+      } else if (library.type === "tv" && apiKeys.tmdb) {
+        meta = await fetchTmdbTv(
+          parsed.title,
+          parsed.season,
+          parsed.episode,
+          apiKeys.tmdb
+        );
+      } else if (library.type === "music") {
+        meta = await fetchMusicBrainz(parsed.title);
+      } else if (library.type === "adult" && apiKeys.theporndb) {
+        const resp = await safeFetchApi(
+          `https://theporndb.net/api/scenes?q=${encodeURIComponent(parsed.title)}`,
+          { headers: { Authorization: `Bearer ${apiKeys.theporndb}` } }
+        );
+        if (resp && resp.ok) {
+          const data = await resp.json();
+          const scene = data.data?.[0];
+          if (scene) {
+            meta = {
+              title: scene.title ?? parsed.title,
+              posterUrl: scene.posters?.[0]?.url,
+              overview: scene.description,
+              metadataId: String(scene.id),
+              metadataSource: "theporndb",
+              metadataConfidence: "high",
+            };
+          }
+        }
+      }
+    } catch {}
+  }
+
+  return { ...baseItem, ...meta };
+}
+
+// ─── Main scan (Guaranteed Completion & Local Persistence) ─────────────────
+
+export async function scanLibrary(
+  library: Library,
+  apiKeys: { tmdb: string; theporndb: string }
+) {
   const currentStatus = useAppStore.getState().scanState.status;
   if (currentStatus === "scanning") return;
 
+  isQuotaExceeded = false;
+
   const store = useAppStore.getState();
-  const { rcloneConfigPath, mediaItems, setScanState, bulkUpsertMediaItems, removeMediaItem } = store;
+  const {
+    rcloneConfigPath,
+    mediaItems,
+    setScanState,
+    bulkUpsertMediaItems,
+    removeMediaItem,
+  } = store;
 
   const knownPaths = Object.values(mediaItems)
     .filter((i) => i.libraryId === library.id)
     .map((i) => i.remotePath);
 
-  setScanState({ status: "scanning", currentLibrary: library.name, progress: 0, newItemsFound: 0 });
+  setScanState({
+    status: "scanning",
+    currentLibrary: library.name,
+    progress: 0,
+    newItemsFound: 0,
+  });
 
   try {
-    // Scan each folder in the library and merge results
     const allNewFiles: LibraryScanResult["new_files"] = [];
     const allRemovedPaths: string[] = [];
 
     for (const remotePath of library.remotePaths) {
-      const result: LibraryScanResult = await invoke("scan_library_files", {
-        configPath: rcloneConfigPath,
-        remotePath,
-        libraryId: library.id,
-        knownPaths,
-      });
-      allNewFiles.push(...result.new_files);
-      allRemovedPaths.push(...result.removed_paths);
+      try {
+        const prefix = remotePath.replace(/\/$/, "") + "/";
+        const pathKnownPaths = Object.values(mediaItems)
+          .filter((i) => i.libraryId === library.id && (i.remotePath.startsWith(prefix) || i.remotePath === remotePath))
+          .map((i) => i.remotePath);
+
+        const result: LibraryScanResult = await invoke("scan_library_files", {
+          configPath: rcloneConfigPath,
+          remotePath,
+          libraryId: library.id,
+          knownPaths: pathKnownPaths,
+        });
+        allNewFiles.push(...result.new_files);
+        allRemovedPaths.push(...result.removed_paths);
+      } catch (err) {
+        console.warn(`Failed listing remote path ${remotePath}:`, err);
+      }
     }
 
-    // Remove deleted files
+    // Remove deleted files locally
     for (const removedPath of allRemovedPaths) {
-      const item = Object.values(mediaItems).find((i) => i.remotePath === removedPath);
+      const item = Object.values(mediaItems).find(
+        (i) => i.remotePath === removedPath
+      );
       if (item) removeMediaItem(item.id);
     }
 
     const total = allNewFiles.length;
     const newItems: MediaItem[] = [];
 
-    for (let idx = 0; idx < allNewFiles.length; idx++) {
-      const file = allNewFiles[idx];
+    // Parallel batch processing with fail-safe isolation
+    const BATCH_SIZE = 5;
+    for (let i = 0; i < allNewFiles.length; i += BATCH_SIZE) {
+      const batch = allNewFiles.slice(i, i + BATCH_SIZE);
+      const processedBatch = await Promise.all(
+        batch.map((file) => processSingleFile(file, library, apiKeys))
+      );
 
-      setScanState({ progress: Math.round((idx / Math.max(total, 1)) * 100), newItemsFound: idx });
+      newItems.push(...processedBatch);
 
-      const parsed: ParsedTitle = await invoke("parse_media_filename", { filename: file.filename });
-      const id: string = await invoke("hash_remote_path", { remotePath: file.remote_path });
+      setScanState({
+        progress: Math.round(((i + batch.length) / Math.max(total, 1)) * 100),
+        newItemsFound: newItems.length,
+      });
 
-      const baseItem: MediaItem = {
-        id,
-        libraryId: library.id,
-        libraryType: library.type,
-        remotePath: file.remote_path,
-        filename: file.filename,
-        title: parsed.title,
-        year: parsed.year,
-        season: parsed.season,
-        episode: parsed.episode,
-        addedAt: Date.now(),
-        lastScannedAt: Date.now(),
-        metadataConfidence: "low",
-      };
-
-      let meta: Partial<MediaItem> = {};
-
-      if (library.type === "movies" && apiKeys.tmdb) {
-        meta = await fetchTmdbMovie(parsed.title, parsed.year, apiKeys.tmdb);
-      } else if (library.type === "tv" && apiKeys.tmdb) {
-        meta = await fetchTmdbTv(parsed.title, parsed.season, parsed.episode, apiKeys.tmdb);
-      } else if (library.type === "music") {
-        meta = await fetchMusicBrainz(parsed.title);
-      } else if (library.type === "books" || library.type === "audiobooks") {
-        meta = await fetchOpenLibrary(parsed.title);
-      } else if (library.type === "adult" && apiKeys.theporndb) {
-        try {
-          const resp = await fetchWithRetry(
-            `https://theporndb.net/api/scenes?q=${encodeURIComponent(parsed.title)}`,
-            { headers: { Authorization: `Bearer ${apiKeys.theporndb}` } }
-          );
-          if (resp.ok) {
-            const data = await resp.json();
-            const scene = data.data?.[0];
-            if (scene) {
-              meta = {
-                title: scene.title ?? parsed.title,
-                posterUrl: scene.posters?.[0]?.url,
-                overview: scene.description,
-                metadataId: String(scene.id),
-                metadataSource: "theporndb",
-                metadataConfidence: "high",
-              };
-            }
-          }
-        } catch {}
-      }
-
-      newItems.push({ ...baseItem, ...meta });
-
-      // Batch save every 20 items to avoid store thrashing
-      if (newItems.length % 20 === 0) {
-        bulkUpsertMediaItems([...newItems]);
-      }
+      // Immediately persist batch to local storage
+      bulkUpsertMediaItems([...newItems]);
     }
 
-    if (newItems.length > 0) bulkUpsertMediaItems(newItems);
-
     setScanState({
-      status: "idle", progress: 100, lastScanAt: Date.now(),
-      newItemsFound: newItems.length, currentLibrary: undefined,
+      status: "idle",
+      progress: 100,
+      lastScanAt: Date.now(),
+      newItemsFound: newItems.length,
+      currentLibrary: undefined,
     });
 
-    useToastStore.getState().addToast(
-      `Scan complete — ${newItems.length} new item${newItems.length !== 1 ? "s" : ""} found`,
-      "success"
-    );
+    const msg = isQuotaExceeded
+      ? `Scan complete — ${newItems.length} items saved (API rate-limit hit, used local titles)`
+      : `Scan complete — ${newItems.length} new item${newItems.length !== 1 ? "s" : ""} saved locally`;
 
-    return { newItems: newItems.length, removed: allRemovedPaths.length };
+    useToastStore.getState().addToast(msg, isQuotaExceeded ? "info" : "success");
+
+    return { newItems: newItems.length, estimatedQuotaExceeded: isQuotaExceeded };
   } catch (e) {
     const errorMessage = e instanceof Error ? e.message : String(e);
-    setScanState({ status: "error", lastError: errorMessage, currentLibrary: undefined });
-    useToastStore.getState().addToast(`Scan failed: ${errorMessage}`, "error", 6000);
-    throw e;
+    setScanState({
+      status: "error",
+      lastError: errorMessage,
+      currentLibrary: undefined,
+    });
+    useToastStore
+      .getState()
+      .addToast(`Scan error: ${errorMessage}`, "error", 6000);
+    return { newItems: 0, removed: 0 };
   }
 }
 
 export async function scanAllLibraries() {
-  const { libraries, tmdbApiKey, thePornDbApiKey, scanState } = useAppStore.getState();
+  const { libraries, tmdbApiKey, thePornDbApiKey, scanState } =
+    useAppStore.getState();
   if (scanState.status === "scanning") return;
   const apiKeys = { tmdb: tmdbApiKey, theporndb: thePornDbApiKey };
   for (const library of libraries) {

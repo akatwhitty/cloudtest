@@ -15,66 +15,61 @@ pub struct GoogleTokens {
     pub display_name: String,
 }
 
-/// Open the Google OAuth URL in the system browser and start a local
+fn url_decode(s: &str) -> String {
+    let mut result = String::new();
+    let mut bytes = s.bytes();
+    while let Some(b) = bytes.next() {
+        if b == b'%' {
+            let h1 = bytes.next().and_then(|b| (b as char).to_digit(16));
+            let h2 = bytes.next().and_then(|b| (b as char).to_digit(16));
+            if let (Some(h1), Some(h2)) = (h1, h2) {
+                result.push(((h1 << 4) | h2) as u8 as char);
+            } else {
+                result.push('%');
+            }
+        } else if b == b'+' {
+            result.push(' ');
+        } else {
+            result.push(b as char);
+        }
+    }
+    result
+}
+
+/// Open the Google OAuth URL in the system browser after binding the local
 /// HTTP server on the given port to capture the redirect callback.
-/// Emits "oauth-callback" event with the code when it arrives.
-/// Server times out after 5 minutes to prevent indefinite resource usage.
 #[tauri::command]
 pub async fn start_google_oauth(
     app: AppHandle,
     auth_url: String,
     port: u16,
 ) -> Result<(), String> {
-    // Open browser
-    #[cfg(target_os = "linux")]
-    Command::new("xdg-open").arg(&auth_url).spawn()
-        .map_err(|e| format!("Failed to open browser: {}", e))?;
-    #[cfg(target_os = "macos")]
-    Command::new("open").arg(&auth_url).spawn()
-        .map_err(|e| format!("Failed to open browser: {}", e))?;
-    #[cfg(target_os = "windows")]
-    Command::new("cmd").args(["/C", "start", &auth_url]).spawn()
-        .map_err(|e| format!("Failed to open browser: {}", e))?;
+    let addr = format!("127.0.0.1:{}", port);
+    let listener = tokio::net::TcpListener::bind(&addr)
+        .await
+        .map_err(|e| format!("Failed to bind callback server on {}: {}", addr, e))?;
 
-    // Spawn local HTTP server to capture callback
+    // Spawn local HTTP server to capture callback BEFORE opening browser
     let app_clone = app.clone();
     tokio::spawn(async move {
-        let addr = format!("127.0.0.1:{}", port);
-        let listener = match tokio::net::TcpListener::bind(&addr).await {
-            Ok(l) => l,
-            Err(e) => {
-                eprintln!("Failed to bind OAuth callback server: {}", e);
-                let _ = app_clone.emit("oauth-error", serde_json::json!({ 
-                    "error": format!("Failed to bind callback server: {}", e) 
-                }));
-                return;
-            }
-        };
-
-        // Accept one connection with timeout (5 minutes)
         let accept_future = listener.accept();
         let timeout = Duration::from_secs(300);
-        
+
         match tokio::time::timeout(timeout, accept_future).await {
             Ok(Ok((mut stream, _))) => {
                 use tokio::io::{AsyncReadExt, AsyncWriteExt};
                 let mut buf = vec![0u8; 4096];
                 if let Ok(n) = stream.read(&mut buf).await {
                     let request = String::from_utf8_lossy(&buf[..n]);
-                    // Parse ?code=xxx from GET /oauth/callback?code=xxx
                     if let Some(code) = extract_code(&request) {
-                        // Send success response to browser
                         let response = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\
                             <html><body style='font-family:sans-serif;text-align:center;padding:60px'>\
                             <h2>✓ Signed in successfully</h2>\
                             <p>You can close this tab and return to RcloneFlix.</p>\
                             </body></html>";
                         let _ = stream.write_all(response.as_bytes()).await;
-
-                        // Emit event to frontend
                         let _ = app_clone.emit("oauth-callback", serde_json::json!({ "code": code }));
                     } else if request.contains("error=") {
-                        // Handle OAuth errors
                         let error = extract_error(&request).unwrap_or_else(|| "Unknown OAuth error".to_string());
                         let response = format!("HTTP/1.1 400 Bad Request\r\n\r\nOAuth error: {}", error);
                         let _ = stream.write_all(response.as_bytes()).await;
@@ -95,7 +90,6 @@ pub async fn start_google_oauth(
                 }));
             }
             Err(_) => {
-                // Timeout
                 let _ = app_clone.emit("oauth-error", serde_json::json!({ 
                     "error": "OAuth timeout - please try again" 
                 }));
@@ -103,24 +97,33 @@ pub async fn start_google_oauth(
         }
     });
 
+    // Now open browser safely
+    #[cfg(target_os = "linux")]
+    Command::new("xdg-open").arg(&auth_url).spawn()
+        .map_err(|e| format!("Failed to open browser: {}", e))?;
+    #[cfg(target_os = "macos")]
+    Command::new("open").arg(&auth_url).spawn()
+        .map_err(|e| format!("Failed to open browser: {}", e))?;
+    #[cfg(target_os = "windows")]
+    Command::new("cmd").args(["/C", "start", &auth_url]).spawn()
+        .map_err(|e| format!("Failed to open browser: {}", e))?;
+
     Ok(())
 }
 
 fn extract_code(request: &str) -> Option<String> {
-    // GET /oauth/callback?code=xxxx&... HTTP/1.1
     let line = request.lines().next()?;
     let path = line.split_whitespace().nth(1)?;
     let query = path.split('?').nth(1)?;
     for param in query.split('&') {
         let mut parts = param.splitn(2, '=');
         if parts.next() == Some("code") {
-            return parts.next().map(|s| s.to_string());
+            return parts.next().map(|s| url_decode(s));
         }
     }
     None
 }
 
-/// Extract OAuth error from request query string
 fn extract_error(request: &str) -> Option<String> {
     let line = request.lines().next()?;
     let path = line.split_whitespace().nth(1)?;
@@ -128,7 +131,7 @@ fn extract_error(request: &str) -> Option<String> {
     for param in query.split('&') {
         let mut parts = param.splitn(2, '=');
         if parts.next() == Some("error") {
-            return parts.next().map(|s| s.replace('+', " "));
+            return parts.next().map(|s| url_decode(s));
         }
     }
     None
