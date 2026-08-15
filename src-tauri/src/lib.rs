@@ -1,6 +1,9 @@
 mod commands;
+pub mod logging;
 
 use commands::player::VlcManager;
+use logging::Logger;
+use commands::library_db::LibraryDb;
 use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -12,6 +15,20 @@ pub fn run() {
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_http::init())
         .setup(|app| {
+            // Logging first: everything after this point can report failures.
+            let log_dir = app
+                .path()
+                .app_log_dir()
+                .or_else(|_| app.path().app_data_dir())
+                .unwrap_or_else(|_| std::path::PathBuf::from("."));
+            let logger = Logger::new(log_dir);
+            logger.log(
+                "info",
+                "startup",
+                &format!("RcloneFlix {} starting", env!("CARGO_PKG_VERSION")),
+            );
+            app.manage(logger);
+
             // Point VLC at bundled plugins when running from an AppImage/deb package.
             // On a plain install the system path is fine; this only overrides when the
             // bundled directory actually exists (i.e. we shipped it).
@@ -22,6 +39,19 @@ pub fn run() {
                     // SAFETY: called in setup before worker threads start
                     unsafe { std::env::set_var("VLC_PLUGIN_PATH", bundled_plugins) };
                 }
+            }
+
+            match LibraryDb::new(app.handle()) {
+                Ok(db) => {
+                    app.manage(db);
+                    logging::log(app.handle(), "info", "startup", "library.db ready");
+                }
+                Err(e) => logging::log(
+                    app.handle(),
+                    "error",
+                    "startup",
+                    format!("library.db unavailable: {}", e),
+                ),
             }
 
             let vlc = VlcManager::new(app.handle().clone());
@@ -41,6 +71,18 @@ pub fn run() {
             commands::rclone::parse_rclone_config,
             commands::rclone::list_remote_path,
             commands::rclone::get_rclone_version,
+            logging::log_message,
+            logging::get_log_path,
+            logging::read_log_tail,
+            commands::library_db::library_load_all,
+            commands::library_db::library_upsert_items,
+            commands::library_db::library_remove_items,
+            commands::library_db::library_clear_library,
+            commands::library_db::library_set_progress,
+            commands::library_db::library_remove_progress,
+            commands::library_db::library_migration_done,
+            commands::library_db::library_mark_migrated,
+            commands::library_db::library_count,
             commands::store::save_api_keys,
             commands::store::load_api_keys,
             commands::store::save_rclone_config_content,

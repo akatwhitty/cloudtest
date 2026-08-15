@@ -1,0 +1,229 @@
+/**
+ * SQLite-backed media library.
+ *
+ * `mediaItems` and `watchProgress` are no longer persisted through zustand into
+ * localStorage — at ~500 bytes an item that hit WebKit's quota somewhere north
+ * of 6k files, after which writes throw, memory looks fine, and the library
+ * empties on the next launch. They live in library.db instead and are mirrored
+ * into the store at startup for the UI to read synchronously.
+ *
+ * Writes are fire-and-forget batches: the store stays the source of truth for
+ * rendering, SQLite for durability.
+ */
+
+import { invoke } from "@tauri-apps/api/core";
+import { useAppStore, type MediaItem, type WatchProgress } from "../store/appStore";
+import { log } from "./log";
+import { legacyState, legacyBlobSize } from "./legacyStore";
+
+type StoredItem = { id: string; libraryId: string; data: string };
+
+function toStored(item: MediaItem): StoredItem {
+  return { id: item.id, libraryId: item.libraryId, data: JSON.stringify(item) };
+}
+
+export async function persistItems(items: MediaItem[]): Promise<void> {
+  if (items.length === 0) return;
+  try {
+    await invoke("library_upsert_items", { items: items.map(toStored) });
+  } catch (e) {
+    log.error("library-db", `upsert of ${items.length} items failed: ${e}`);
+    throw e;
+  }
+}
+
+export async function deleteItems(ids: string[]): Promise<void> {
+  if (ids.length === 0) return;
+  try {
+    await invoke("library_remove_items", { ids });
+  } catch (e) {
+    log.error("library-db", `delete failed: ${e}`);
+  }
+}
+
+export async function clearLibrary(libraryId: string): Promise<void> {
+  try {
+    await invoke("library_clear_library", { libraryId });
+  } catch (e) {
+    log.error("library-db", `clear library failed: ${e}`);
+  }
+}
+
+export async function persistProgress(progress: WatchProgress): Promise<void> {
+  try {
+    await invoke("library_set_progress", {
+      itemId: progress.itemId,
+      data: JSON.stringify(progress),
+    });
+  } catch (e) {
+    log.error("library-db", `progress write failed: ${e}`);
+  }
+}
+
+export async function deleteProgress(itemId: string): Promise<void> {
+  try {
+    await invoke("library_remove_progress", { itemId });
+  } catch (e) {
+    log.error("library-db", `progress delete failed: ${e}`);
+  }
+}
+
+/**
+ * One-time import of the pre-0.4 localStorage library. Runs before the first
+ * load so an upgrading user never sees an empty app.
+ */
+async function migrateFromLocalStorage(): Promise<void> {
+  const alreadyDone = await invoke<boolean>("library_migration_done").catch(() => false);
+  if (alreadyDone) return;
+
+  const state = legacyState();
+  const items: MediaItem[] = Object.values(state?.mediaItems ?? {});
+  const progress: WatchProgress[] = Object.values(state?.watchProgress ?? {});
+
+  log.info(
+    "library-db",
+    `legacy blob ${legacyBlobSize()} bytes; found ${items.length} items, ${progress.length} progress rows`
+  );
+
+  if (items.length === 0 && progress.length === 0) {
+    // Nothing to import. Do NOT mark the migration done — an empty read here
+    // could mean the blob was captured too late rather than genuinely absent,
+    // and marking it would permanently skip a real library on the next launch.
+    log.info("library-db", "no legacy library found; leaving migration unmarked");
+    return;
+  }
+
+  try {
+    for (let i = 0; i < items.length; i += 500) {
+      await persistItems(items.slice(i, i + 500));
+    }
+    for (const p of progress) await persistProgress(p);
+  } catch (e) {
+    log.error("library-db", `migration aborted, localStorage left untouched: ${e}`);
+    return;
+  }
+
+  // Only claim success once SQLite really holds at least what we imported.
+  const stored = await invoke<number>("library_count").catch(() => 0);
+  if (stored < items.length) {
+    log.error(
+      "library-db",
+      `migration incomplete (${stored}/${items.length} rows) — not marking done`
+    );
+    return;
+  }
+
+  await invoke("library_mark_migrated").catch(() => {});
+  log.info("library-db", `migrated ${items.length} items and ${progress.length} progress rows`);
+}
+
+/** Load the library from SQLite into the store. Call once at startup. */
+export async function loadLibrary(): Promise<void> {
+  await migrateFromLocalStorage();
+
+  try {
+    const snapshot = await invoke<{ items: string[]; progress: string[] }>("library_load_all");
+
+    const mediaItems: Record<string, MediaItem> = {};
+    for (const json of snapshot.items) {
+      try {
+        const item = JSON.parse(json) as MediaItem;
+        mediaItems[item.id] = item;
+      } catch {
+        // Skip a corrupt row rather than losing the whole library.
+      }
+    }
+
+    const watchProgress: Record<string, WatchProgress> = {};
+    for (const json of snapshot.progress) {
+      try {
+        const p = JSON.parse(json) as WatchProgress;
+        watchProgress[p.itemId] = p;
+      } catch {
+        /* ignore */
+      }
+    }
+
+    useAppStore.setState({ mediaItems, watchProgress });
+    log.info(
+      "library-db",
+      `loaded ${Object.keys(mediaItems).length} items, ${Object.keys(watchProgress).length} progress rows`
+    );
+  } catch (e) {
+    log.error("library-db", `load failed: ${e}`);
+    throw e;
+  }
+}
+
+/** Drop the now-redundant library blob from localStorage to reclaim quota. */
+export async function pruneLegacyLocalStorage(): Promise<void> {
+  try {
+    const raw = localStorage.getItem("rcloneflix-config");
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    const legacyCount = Object.keys(parsed?.state?.mediaItems ?? {}).length;
+    if (legacyCount === 0) return;
+
+    // Never drop the old copy until SQLite demonstrably holds at least as much.
+    const stored = await invoke<number>("library_count").catch(() => 0);
+    if (stored < legacyCount) {
+      log.warn(
+        "library-db",
+        `not pruning localStorage: SQLite has ${stored} rows vs ${legacyCount} legacy items`
+      );
+      return;
+    }
+
+    delete parsed.state.mediaItems;
+    delete parsed.state.watchProgress;
+    localStorage.setItem("rcloneflix-config", JSON.stringify(parsed));
+    log.info("library-db", `pruned ${legacyCount} legacy items from localStorage`);
+  } catch (e) {
+    log.warn("library-db", `could not prune localStorage: ${e}`);
+  }
+}
+
+/**
+ * Mirror media/progress mutations into SQLite.
+ *
+ * Subscribing centrally means no call site can forget to persist — the same
+ * approach used for secrets. Diffing by reference is cheap because every store
+ * action replaces the containing object.
+ */
+export function startLibrarySync(): () => void {
+  let prevItems = useAppStore.getState().mediaItems;
+  let prevProgress = useAppStore.getState().watchProgress;
+
+  return useAppStore.subscribe((s) => {
+    if (s.mediaItems !== prevItems) {
+      const before = prevItems;
+      const after = s.mediaItems;
+      prevItems = after;
+
+      const changed: MediaItem[] = [];
+      for (const id in after) {
+        if (before[id] !== after[id]) changed.push(after[id]);
+      }
+      const removed: string[] = [];
+      for (const id in before) {
+        if (!(id in after)) removed.push(id);
+      }
+
+      if (changed.length) void persistItems(changed).catch(() => {});
+      if (removed.length) void deleteItems(removed);
+    }
+
+    if (s.watchProgress !== prevProgress) {
+      const before = prevProgress;
+      const after = s.watchProgress;
+      prevProgress = after;
+
+      for (const id in after) {
+        if (before[id] !== after[id]) void persistProgress(after[id]);
+      }
+      for (const id in before) {
+        if (!(id in after)) void deleteProgress(id);
+      }
+    }
+  });
+}

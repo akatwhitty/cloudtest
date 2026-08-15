@@ -28,6 +28,36 @@ type VlcTrack = {
   name: string;
 };
 
+/** Maps a preference like "eng"/"en"/"english" onto substrings libVLC may use. */
+const LANGUAGE_ALIASES: Record<string, string[]> = {
+  eng: ["english", "eng", "[en]"],
+  en: ["english", "eng", "[en]"],
+  english: ["english", "eng", "[en]"],
+  jpn: ["japanese", "jpn", "[ja]"],
+  ja: ["japanese", "jpn", "[ja]"],
+  japanese: ["japanese", "jpn", "[ja]"],
+  spa: ["spanish", "spa", "espa", "[es]"],
+  es: ["spanish", "spa", "espa", "[es]"],
+  fra: ["french", "fre", "fra", "[fr]"],
+  fr: ["french", "fre", "fra", "[fr]"],
+  deu: ["german", "ger", "deu", "[de]"],
+  de: ["german", "ger", "deu", "[de]"],
+};
+
+/** Count audio streams via ffprobe. Returns 1 on failure so we never block playback. */
+async function countAudioStreams(fileUrl: string): Promise<number> {
+  try {
+    const info = await invoke<{ streams?: Array<{ codec_type?: string }> }>(
+      "get_media_info",
+      { fileUrl }
+    );
+    const n = (info?.streams ?? []).filter((s) => s.codec_type === "audio").length;
+    return n === 0 ? 1 : n;
+  } catch {
+    return 1;
+  }
+}
+
 type VlcTrackList = {
   audio: VlcTrack[];
   subtitle: VlcTrack[];
@@ -51,10 +81,11 @@ export function VideoPlayerPage() {
   const currentTimeRef = useRef(0);
   const durationRef = useRef(0);
 
-  const { rcloneConfigPath, libraries, updateWatchProgress, watchProgress } =
+  const { rcloneConfigPath, libraries, updateWatchProgress, watchProgress, playback } =
     useAppStore();
 
   const [loading, setLoading] = useState(true);
+  const [probing, setProbing] = useState(false);
   const [streamUrl, setStreamUrl] = useState<string | null>(null);
   const [useHtml5Video, setUseHtml5Video] = useState(true);
 
@@ -94,6 +125,58 @@ export function VideoPlayerPage() {
   const sourceRef = useRef<{ remoteRoot: string; relPath: string; startMs: number } | null>(null);
   const vlcStartedRef = useRef(false);
 
+  /**
+   * Pick the track whose name matches the user's preferred language.
+   * libVLC names look like "Track 1 - [English]" or "English"; ffprobe-style
+   * codes ("eng") are matched through a small alias table.
+   */
+  const findPreferredTrack = useCallback(
+    (tracks: VlcTrack[], preference: string): VlcTrack | undefined => {
+      const pref = preference.trim().toLowerCase();
+      if (!pref || tracks.length === 0) return undefined;
+      const aliases = LANGUAGE_ALIASES[pref] ?? [pref];
+      return tracks.find((t) => {
+        const name = t.name.toLowerCase();
+        return t.id !== -1 && aliases.some((a) => name.includes(a));
+      });
+    },
+    []
+  );
+
+  const loadVlcTracks = useCallback(async () => {
+    try {
+      const tracks = await invoke<VlcTrackList>("player_get_tracks");
+      setAudioTracks(tracks.audio);
+      setSubtitleTracks(tracks.subtitle);
+
+      // Honour the preferred audio language so dual-audio releases don't
+      // default to whatever track the muxer happened to put first.
+      const preferred = findPreferredTrack(tracks.audio, playback.preferredAudioLanguage);
+      if (preferred && preferred.id !== tracks.current_audio) {
+        await invoke("player_set_audio_track", { trackId: preferred.id }).catch(() => {});
+        setActiveAudioIndex(preferred.id);
+      } else {
+        setActiveAudioIndex(tracks.current_audio);
+      }
+
+      const preferredSub = findPreferredTrack(
+        tracks.subtitle,
+        playback.preferredSubtitleLanguage
+      );
+      if (preferredSub) {
+        await invoke("player_set_subtitle_track", { trackId: preferredSub.id }).catch(() => {});
+        setActiveSubtitleIndex(preferredSub.id);
+      } else {
+        setActiveSubtitleIndex(
+          tracks.current_subtitle === -1 ? null : tracks.current_subtitle
+        );
+      }
+      return tracks;
+    } catch {
+      return null;
+    }
+  }, [findPreferredTrack, playback.preferredAudioLanguage, playback.preferredSubtitleLanguage]);
+
   const startVlcPlayback = useCallback(async () => {
     const src = sourceRef.current;
     if (!src || vlcStartedRef.current) return;
@@ -106,28 +189,23 @@ export function VideoPlayerPage() {
         startMs: src.startMs,
       });
       setUseHtml5Video(false);
+      setStreamUrl(null);
       setLoading(false);
       setPs((s) => ({ ...s, error: null }));
 
-      // libVLC only knows the track list once the media is open.
-      setTimeout(() => {
-        invoke<VlcTrackList>("player_get_tracks")
-          .then((tracks) => {
-            setAudioTracks(tracks.audio);
-            setSubtitleTracks(tracks.subtitle);
-            setActiveAudioIndex(tracks.current_audio);
-            setActiveSubtitleIndex(
-              tracks.current_subtitle === -1 ? null : tracks.current_subtitle
-            );
-          })
-          .catch(() => {});
-      }, 1500);
+      // libVLC only knows the track list once the media is actually open, and
+      // there is no "media parsed" event exposed here — poll briefly instead.
+      for (const delay of [900, 1800, 3200]) {
+        await new Promise((r) => setTimeout(r, delay));
+        const tracks = await loadVlcTracks();
+        if (tracks && tracks.audio.length > 0) break;
+      }
     } catch (err) {
       vlcStartedRef.current = false;
       setPs((s) => ({ ...s, error: String(err), buffering: false }));
       setLoading(false);
     }
-  }, [rcloneConfigPath]);
+  }, [rcloneConfigPath, loadVlcTracks]);
 
   useEffect(() => {
     if (!item) return;
@@ -155,6 +233,13 @@ export function VideoPlayerPage() {
     sourceRef.current = { remoteRoot: matchingRoot, relPath, startMs };
     vlcStartedRef.current = false;
 
+    if (playback.videoEngine === "vlc") {
+      void startVlcPlayback();
+      return () => {
+        invoke("player_stop").catch(() => {});
+      };
+    }
+
     // Get HTTP stream session URL for flicker-free HTML5 video playback
     invoke<{ file_url: string }>("start_stream_session", {
       configPath: rcloneConfigPath,
@@ -162,7 +247,18 @@ export function VideoPlayerPage() {
       filePath: relPath,
       sessionId: `player-${item.id}`,
     })
-      .then((res) => {
+      .then(async (res) => {
+        // WebKitGTK's <video> cannot switch audio tracks, so anything with more
+        // than one has to go through VLC or the track menu would be a lie.
+        if (playback.videoEngine === "auto") {
+          setProbing(true);
+          const audioCount = await countAudioStreams(res.file_url);
+          setProbing(false);
+          if (audioCount > 1) {
+            await startVlcPlayback();
+            return;
+          }
+        }
         setStreamUrl(res.file_url);
         setLoading(false);
       })
@@ -174,7 +270,7 @@ export function VideoPlayerPage() {
     return () => {
       invoke("player_stop").catch(() => {});
     };
-  }, [item?.id]);
+  }, [item?.id, playback.videoEngine]);
 
   // ── Native VLC playback events (only active on the VLC path) ───────────────
 
@@ -479,7 +575,9 @@ export function VideoPlayerPage() {
       {loading && (
         <div className="absolute inset-0 bg-black flex flex-col items-center justify-center gap-4 z-10">
           <Loader2 size={40} className="text-accent animate-spin" />
-          <p className="text-white/70 font-body text-sm">Loading media stream…</p>
+          <p className="text-white/70 font-body text-sm">
+            {probing ? "Checking audio tracks…" : "Loading media stream…"}
+          </p>
         </div>
       )}
 

@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useAppStore, type MediaItem, type Library } from "../store/appStore";
 import { useToastStore } from "../store/toastStore";
+import { log } from "./log";
 
 type DiscoveredFile = {
   remote_path: string;
@@ -330,7 +331,8 @@ async function fetchOpenLibrary(
 async function processSingleFile(
   file: DiscoveredFile,
   library: Library,
-  apiKeys: { tmdb: string; theporndb: string }
+  apiKeys: { tmdb: string; theporndb: string },
+  skipMetadata = false
 ): Promise<MediaItem> {
   let parsed: ParsedTitle = { title: file.filename, is_episode: false };
   let id = file.remote_path;
@@ -359,6 +361,19 @@ async function processSingleFile(
   };
 
   let meta: Partial<MediaItem> = {};
+
+  if (skipMetadata) {
+    // Discovery pass: local parsing only, no network. Metadata is filled in
+    // afterwards so a huge library cannot starve the ones behind it.
+    if (library.type === "books" || library.type === "audiobooks") {
+      const bookInfo = extractBookInfo(file.remote_path, file.filename);
+      baseItem.title = bookInfo.title;
+      baseItem.album = bookInfo.album;
+      baseItem.author = bookInfo.author;
+      baseItem.artist = bookInfo.author;
+    }
+    return baseItem;
+  }
 
   if (library.type === "books" || library.type === "audiobooks") {
     const bookInfo = extractBookInfo(file.remote_path, file.filename);
@@ -416,7 +431,8 @@ async function processSingleFile(
 
 export async function scanLibrary(
   library: Library,
-  apiKeys: { tmdb: string; theporndb: string }
+  apiKeys: { tmdb: string; theporndb: string },
+  options: { skipMetadata?: boolean } = {}
 ) {
   const currentStatus = useAppStore.getState().scanState.status;
   if (currentStatus === "scanning") return;
@@ -433,16 +449,20 @@ export async function scanLibrary(
     removeMediaItem,
   } = store;
 
+  log.info("scan", `starting "${library.name}" (${library.remotePaths.join(", ")})`);
+
   setScanState({
     status: "scanning",
     currentLibrary: library.name,
     progress: 0,
     newItemsFound: 0,
+    lastError: undefined,
   });
 
   try {
     const allNewFiles: LibraryScanResult["new_files"] = [];
     const allRemovedPaths: string[] = [];
+    const pathErrors: string[] = [];
 
     for (const remotePath of library.remotePaths) {
       try {
@@ -460,7 +480,11 @@ export async function scanLibrary(
         allNewFiles.push(...result.new_files);
         allRemovedPaths.push(...result.removed_paths);
       } catch (err) {
-        console.warn(`Failed listing remote path ${remotePath}:`, err);
+        // Previously a console.warn nobody saw — a broken remote looked like an
+        // empty library. Record it and tell the user which path failed.
+        const msg = err instanceof Error ? err.message : String(err);
+        log.error("scan", `listing failed for ${remotePath}: ${msg}`);
+        pathErrors.push(`${remotePath}: ${msg}`);
       }
     }
 
@@ -479,12 +503,15 @@ export async function scanLibrary(
     const total = allNewFiles.length;
     let newItemCount = 0;
 
-    // Parallel batch processing with fail-safe isolation
-    const BATCH_SIZE = 5;
+    // Metadata lookups are rate limited, so keep those batches small; the
+    // discovery pass does no network I/O and is dominated by store/SQLite
+    // round trips, so it batches far larger (15k music files was ~2,000
+    // separate store updates and re-renders at a batch size of 5).
+    const BATCH_SIZE = options.skipMetadata ? 250 : 5;
     for (let i = 0; i < allNewFiles.length; i += BATCH_SIZE) {
       const batch = allNewFiles.slice(i, i + BATCH_SIZE);
       const processedBatch = await Promise.all(
-        batch.map((file) => processSingleFile(file, library, apiKeys))
+        batch.map((file) => processSingleFile(file, library, apiKeys, options.skipMetadata))
       );
 
       newItemCount += processedBatch.length;
@@ -507,15 +534,26 @@ export async function scanLibrary(
       currentLibrary: undefined,
     });
 
+    if (pathErrors.length > 0) {
+      setScanState({ status: "error", lastError: pathErrors.join("; ") });
+      log.error("scan", `"${library.name}" finished with errors: ${pathErrors.join("; ")}`);
+      useToastStore
+        .getState()
+        .addToast(`${library.name}: ${pathErrors[0]}`, "error", 9000);
+      return { newItems: newItemCount, estimatedQuotaExceeded: isQuotaExceeded, failed: true };
+    }
+
     const msg = isQuotaExceeded
       ? `Scan complete — ${newItemCount} items saved (API rate-limit hit, used local titles)`
-      : `Scan complete — ${newItemCount} new item${newItemCount !== 1 ? "s" : ""} saved locally`;
+      : `${library.name}: ${newItemCount} new item${newItemCount !== 1 ? "s" : ""}`;
 
+    log.info("scan", `"${library.name}" complete — ${newItemCount} new items`);
     useToastStore.getState().addToast(msg, isQuotaExceeded ? "info" : "success");
 
-    return { newItems: newItemCount, estimatedQuotaExceeded: isQuotaExceeded };
+    return { newItems: newItemCount, estimatedQuotaExceeded: isQuotaExceeded, failed: false };
   } catch (e) {
     const errorMessage = e instanceof Error ? e.message : String(e);
+    log.error("scan", `"${library.name}" threw: ${errorMessage}`);
     setScanState({
       status: "error",
       lastError: errorMessage,
@@ -524,17 +562,127 @@ export async function scanLibrary(
     useToastStore
       .getState()
       .addToast(`Scan error: ${errorMessage}`, "error", 6000);
-    return { newItems: 0, removed: 0 };
+    return { newItems: 0, estimatedQuotaExceeded: isQuotaExceeded, failed: true };
   }
 }
 
-export async function scanAllLibraries() {
-  const { libraries, tmdbApiKey, thePornDbApiKey, scanState } =
-    useAppStore.getState();
-  if (scanState.status === "scanning") return;
+/**
+ * Fetch metadata for items that still have none.
+ *
+ * Runs after every library has been discovered, so artwork filling in slowly
+ * for a huge music library never delays another library appearing at all.
+ */
+async function enrichLibrary(
+  library: Library,
+  apiKeys: { tmdb: string; theporndb: string }
+): Promise<void> {
+  const { mediaItems, setScanState, bulkUpsertMediaItems } = useAppStore.getState();
+
+  const pending = Object.values(mediaItems).filter(
+    (i) => i.libraryId === library.id && i.metadataConfidence !== "high" && i.metadataConfidence !== "manual"
+  );
+  if (pending.length === 0) return;
+
+  log.info("scan", `enriching ${pending.length} items in "${library.name}"`);
+  setScanState({ status: "scanning", currentLibrary: `${library.name} (metadata)`, progress: 0 });
+
+  const BATCH = 5;
+  for (let i = 0; i < pending.length; i += BATCH) {
+    const batch = pending.slice(i, i + BATCH);
+    const enriched = await Promise.all(
+      batch.map((item) =>
+        processSingleFile(
+          {
+            remote_path: item.remotePath,
+            filename: item.filename,
+            size: 0,
+            is_dir: false,
+            mime_type: null,
+          },
+          library,
+          apiKeys
+        ).then((fresh) => ({
+          // Keep the original id/addedAt; only metadata should change.
+          ...item,
+          ...fresh,
+          id: item.id,
+          addedAt: item.addedAt,
+        }))
+      )
+    );
+    bulkUpsertMediaItems(enriched);
+    setScanState({ progress: Math.round(((i + batch.length) / pending.length) * 100) });
+  }
+
+  setScanState({ status: "idle", currentLibrary: undefined, lastScanAt: Date.now() });
+  log.info("scan", `enrichment of "${library.name}" complete`);
+}
+
+/**
+ * In-flight guard for full scans.
+ *
+ * Without this, a second scanAllLibraries (startup auto-scan racing the sidebar
+ * button) sees status === "scanning" on every library and short-circuits each
+ * one, so the run silently completes having scanned almost nothing — the
+ * symptom being later libraries like TV Shows staying permanently empty.
+ */
+let fullScanInFlight: Promise<void> | null = null;
+
+export function scanAllLibraries(): Promise<void> {
+  if (fullScanInFlight) {
+    log.info("scan", "full scan already running — ignoring duplicate request");
+    return fullScanInFlight;
+  }
+  fullScanInFlight = runFullScan().finally(() => {
+    fullScanInFlight = null;
+  });
+  return fullScanInFlight;
+}
+
+async function runFullScan() {
+  const { libraries, tmdbApiKey, thePornDbApiKey } = useAppStore.getState();
+
   const apiKeys = { tmdb: tmdbApiKey, theporndb: thePornDbApiKey };
+  const failed: string[] = [];
+  log.info("scan", `full scan of ${libraries.length} libraries`);
+
+  // Phase 1: discover files everywhere before fetching any metadata.
+  //
+  // Metadata lookups are rate limited to ~120ms each, so a 15k-track music
+  // library used to hold the run for the best part of an hour and libraries
+  // behind it in the list (TV Shows) never appeared at all. Listing is fast —
+  // seconds per library — so do all of it first and every library populates
+  // straight away, even if artwork arrives later.
   for (const library of libraries) {
-    await scanLibrary(library, apiKeys);
+    try {
+      await scanLibrary(library, apiKeys, { skipMetadata: true });
+    } catch (e) {
+      log.error("scan", `discovery failed for "${library.name}": ${e}`);
+    }
+    if (useAppStore.getState().scanState.status === "scanning") {
+      useAppStore.getState().setScanState({ status: "idle", currentLibrary: undefined });
+    }
+  }
+  log.info("scan", "discovery pass complete; starting metadata pass");
+
+  // Phase 2: fill in metadata for anything still unmatched.
+  for (const library of libraries) {
+    try {
+      await enrichLibrary(library, apiKeys);
+    } catch (e) {
+      log.error("scan", `enrichment failed for "${library.name}": ${e}`);
+      failed.push(library.name);
+    }
+  }
+
+  if (failed.length > 0) {
+    useToastStore
+      .getState()
+      .addToast(
+        `Scan finished, but these libraries failed: ${failed.join(", ")}`,
+        "error",
+        8000
+      );
   }
 }
 

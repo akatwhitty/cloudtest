@@ -1,14 +1,16 @@
 import { useState, useMemo } from "react";
 import { useNavigate } from "react-router-dom";
 import { motion, AnimatePresence } from "framer-motion";
-import { Search } from "lucide-react";
+import { Search, RefreshCw } from "lucide-react";
 import { useAppStore, selectTvShows, type TvShow } from "../../store/appStore";
 import { ScanBar } from "../../components/common/ScanBar";
 import { MediaShelf } from "../../components/library/MediaShelf";
+import { scanLibrary } from "../../lib/scanner";
 import { selectInProgress } from "../../store/appStore";
 
 export function TvLibraryPage() {
-  const { libraries, mediaItems, watchProgress } = useAppStore();
+  const { libraries, mediaItems, watchProgress, scanState, tmdbApiKey, thePornDbApiKey } =
+    useAppStore();
   const [search, setSearch] = useState("");
   const navigate = useNavigate();
 
@@ -48,6 +50,23 @@ export function TvLibraryPage() {
               {shows.length} series · {Object.keys(mediaItems).filter(id => mediaItems[id].libraryType === "tv").length} episodes
             </p>
           </div>
+          {tvLibraries.length > 0 && (
+            <button
+              onClick={async () => {
+                for (const lib of tvLibraries) {
+                  await scanLibrary(lib, { tmdb: tmdbApiKey, theporndb: thePornDbApiKey });
+                }
+              }}
+              disabled={scanState.status === "scanning"}
+              className="btn-secondary text-xs py-2 px-3 flex items-center gap-1.5 disabled:opacity-50"
+            >
+              <RefreshCw
+                size={13}
+                className={scanState.status === "scanning" ? "animate-spin" : ""}
+              />
+              {scanState.status === "scanning" ? "Scanning…" : "Scan Library"}
+            </button>
+          )}
         </div>
 
         {/* Continue Watching */}

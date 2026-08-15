@@ -1,6 +1,6 @@
 # RcloneFlix: Known Bugs, Root Cause Analysis & Fix Documentation
 
-Authoritative record of identified bugs, their root causes, and resolution status for **RcloneFlix v0.3.0**.
+Authoritative record of identified bugs, their root causes, and resolution status for **RcloneFlix v0.4.0**.
 
 **Status values mean exactly what they say.** `RESOLVED` requires the fix to be present in
 committed code and verified — by `cargo check` / `tsc`, by grepping for the symbol the fix
@@ -214,8 +214,7 @@ switching, rclone bundling) that were never written, and the claims were believe
 ### 21. localStorage as the Media Database
 * **Symptom:** None yet — this is a ceiling, not a crash.
 * **Detail:** The full `mediaItems` map is persisted to localStorage, which is capped around 5–10 MB. At roughly 700 bytes per item that is a hard limit near 6,000–8,000 files. Past it `setItem` throws, in-memory state survives but nothing persists, and the library silently empties on the next restart.
-* **Required fix:** Move `mediaItems` and `watchProgress` to SQLite via `tauri-plugin-sql`, or to a custom async zustand storage adapter backed by the Rust side.
-* **Status:** `OPEN` — the single largest barrier to a production release.
+* **Status:** `RESOLVED` in v0.4.0 — see item 30.
 
 ---
 
@@ -238,5 +237,65 @@ switching, rclone bundling) that were never written, and the claims were believe
 * **Required fix:** On restore, write the content to the app data directory and point `rcloneConfigPath` at it.
 * **Status:** `OPEN`
 
+
 ---
-*Document updated: 15 August 2026 — v0.3.0*
+
+### 25. API Keys Lost on Upgrade to v0.3.0
+* **Symptom:** After upgrading, the TMDB key was empty and every movie/TV scan produced items with no metadata.
+* **Root Cause:** v0.3.0 moved secrets out of localStorage into the Tauri store (item 10) but shipped no migration. zustand's `partialize` stopped writing those keys, so the first state change rewrote the blob without them and the values were gone before anything could read them.
+* **Fix:** `loadSecrets()` now reads the legacy localStorage blob when the Tauri store is empty and writes the rescued values through, once. Anyone already upgraded past the point of loss must re-enter their key.
+* **Status:** `RESOLVED` (v0.4.0) — cannot recover keys already destroyed by v0.3.0.
+
+---
+
+### 26. Player Controls Unresponsive on the VLC Path
+* **Symptom:** During native VLC playback the back arrow did nothing and keyboard shortcuts were ignored; the only way out was the webview's right-click → Back.
+* **Root Cause:** libVLC takes a keyboard and mouse grab on its video window by default. Because we render into the Tauri window's own X11 drawable, that grab swallowed every event destined for the React overlay.
+* **Fix:** `set_key_input(false)` and `set_mouse_input(false)` on the media player at creation.
+* **Status:** `RESOLVED` (v0.4.0) — **NEEDS RUNTIME TEST**
+
+---
+
+### 27. Later Libraries Silently Skipped in a Full Scan
+* **Symptom:** TV Shows stayed permanently empty; scanning appeared to stop after Movies.
+* **Root Cause:** Two faults. `scanAllLibraries` had no in-flight guard, so the startup auto-scan racing the sidebar button meant the second run saw `status === "scanning"` for every library and short-circuited each one. Separately a failure in one library aborted the remaining ones.
+* **Fix:** A module-level in-flight promise makes a concurrent call join the running scan instead of racing it; each library is now wrapped so one failure cannot stop the rest, and failures are reported by name.
+* **Status:** `RESOLVED` (v0.4.0)
+
+---
+
+### 28. TV Library Had No Scan Button
+* **Symptom:** Every library could be scanned from its own page except TV Shows.
+* **Root Cause:** v0.3.0 removed a duplicated `<ScanBar>` from `TvLibraryPage` — but the one removed was the `compact` variant that *was* the scan button. The remaining bar only offers "Scan now" once a scan has already completed, so a never-scanned TV library had no control at all.
+* **Fix:** Explicit Scan Library button that iterates every TV library.
+* **Status:** `RESOLVED` (v0.4.0)
+
+---
+
+### 29. No Audio Track Switching for Ordinary Video
+* **Symptom:** Dual-audio releases played in whichever language the file listed first, with no way to change it.
+* **Root Cause:** The track menu only exists on the native VLC path, and playback preferred HTML5 `<video>`, which WebKitGTK gives no track-switching API.
+* **Fix:** A `videoEngine` setting (`auto` by default) probes the file with ffprobe and routes anything with more than one audio track to VLC, where switching works. A `preferredAudioLanguage` setting (default English) auto-selects the matching track on open, with a matching subtitle preference. `always VLC` and `always built-in` are available for users who want to force either.
+* **Status:** `RESOLVED` (v0.4.0) — **NEEDS RUNTIME TEST**
+
+---
+
+### 30. localStorage as the Media Database — RESOLVED
+* Supersedes item 21. `mediaItems` and `watchProgress` now live in SQLite (`library.db`) via `commands/library_db.rs`, written through a central store subscription. A one-time import moves the existing localStorage library across and then prunes the blob to reclaim quota. Settings and library definitions, which are small, stay in the Tauri store.
+* **Status:** `RESOLVED` (v0.4.0)
+
+---
+
+### 31. Silent Failures Everywhere
+* **Symptom:** Failures surfaced as an empty shelf or a spinner with no explanation; diagnosis required reading source.
+* **Fix:** A file logger (`logging.rs`) writes both backend and frontend events to one timestamped log under the app log dir, with rotation at 5 MB. `installGlobalLogging()` captures `console.error`/`warn`, uncaught errors and unhandled rejections. The scan path logs listing durations, rclone exit codes and stderr, and per-path failures now raise a toast naming the path instead of a `console.warn`. Settings → Diagnostics shows the log path, a live tail and a copy button.
+* **Status:** `RESOLVED` (v0.4.0)
+
+---
+
+### 32. No Test Coverage
+* **Fix:** 18 Rust unit tests covering filename parsing, the year regression, the scan removal diff (including the multi-folder data-loss case and prefix collisions), path-component sanitisation, percent encoding, remote parsing and OAuth URL decoding. 8 Vitest tests covering audiobook/TV/music grouping and the in-progress selector. Both run in CI via `.github/workflows/test.yml` alongside `tsc --noEmit` and `cargo check`.
+* **Status:** `RESOLVED` (v0.4.0)
+
+---
+*Document updated: 15 August 2026 — v0.4.0*

@@ -4,3 +4,4 @@ pub mod rclone;
 pub mod store;
 pub mod scan;
 pub mod google;
+pub mod library_db;

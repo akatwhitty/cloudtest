@@ -56,6 +56,8 @@ pub async fn scan_library_files(
     known_paths: Vec<String>,
 ) -> Result<LibraryScanResult, String> {
     let rclone = rclone_binary(&app);
+    let started = std::time::Instant::now();
+    crate::log_info!(&app, "scan", "listing {} (rclone: {})", remote_path, rclone.display());
 
     // Emit progress event
     let _ = app.emit("scan-progress", serde_json::json!({
@@ -81,10 +83,18 @@ pub async fn scan_library_files(
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
+        crate::log_error!(
+            &app, "scan", "rclone lsjson failed for {} (exit {:?}): {}",
+            remote_path, output.status.code(), stderr.trim()
+        );
         return Err(format!("rclone error: {}", stderr));
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
+    crate::log_info!(
+        &app, "scan", "listed {} in {:.1}s ({} bytes of json)",
+        remote_path, started.elapsed().as_secs_f32(), stdout.len()
+    );
 
     #[derive(Deserialize)]
     struct RcloneItem {
@@ -100,8 +110,13 @@ pub async fn scan_library_files(
         mime_type: Option<String>,
     }
 
-    let items: Vec<RcloneItem> = serde_json::from_str(&stdout)
-        .map_err(|e| format!("Failed to parse rclone output: {}", e))?;
+    let items: Vec<RcloneItem> = serde_json::from_str(&stdout).map_err(|e| {
+        crate::log_error!(
+            &app, "scan", "cannot parse rclone json for {}: {} (first 200 bytes: {})",
+            remote_path, e, stdout.chars().take(200).collect::<String>()
+        );
+        format!("Failed to parse rclone output: {}", e)
+    })?;
 
     // Build set of known paths for change detection
     let known_set: std::collections::HashSet<String> = known_paths.into_iter().collect();
@@ -153,6 +168,11 @@ pub async fn scan_library_files(
         .collect();
 
     let total_found = found_paths.len();
+
+    crate::log_info!(
+        &app, "scan", "{}: {} files found, {} new, {} removed",
+        remote_path, total_found, new_files.len(), removed_paths.len()
+    );
 
     let _ = app.emit("scan-progress", serde_json::json!({
         "libraryId": library_id,
@@ -311,4 +331,121 @@ pub fn hash_remote_path(remote_path: String) -> String {
         hash = hash.wrapping_mul(33).wrapping_add(byte as u64);
     }
     format!("{:016x}", hash)
+}
+
+// ── Tests ─────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(name: &str) -> ParsedTitle {
+        parse_media_filename(name.to_string())
+    }
+
+    #[test]
+    fn parses_standard_movie() {
+        let p = parse("The.Matrix.1999.1080p.BluRay.x264.mkv");
+        assert_eq!(p.title, "The Matrix");
+        assert_eq!(p.year, Some(1999));
+        assert!(!p.is_episode);
+    }
+
+    #[test]
+    fn year_in_title_does_not_beat_release_year() {
+        // Regression: taking the first year made this 2049.
+        let p = parse("Blade Runner 2049 2017 2160p HDR.mkv");
+        assert_eq!(p.year, Some(2017));
+    }
+
+    #[test]
+    fn parses_season_episode() {
+        let p = parse("Severance.S02E07.1080p.WEB-DL.mkv");
+        assert!(p.is_episode);
+        assert_eq!(p.season, Some(2));
+        assert_eq!(p.episode, Some(7));
+        assert_eq!(p.title, "Severance");
+    }
+
+    #[test]
+    fn parses_alt_episode_format() {
+        let p = parse("The Wire - 3x05 - Straight and True.mkv");
+        assert!(p.is_episode);
+        assert_eq!(p.season, Some(3));
+        assert_eq!(p.episode, Some(5));
+    }
+
+    #[test]
+    fn resolution_is_not_mistaken_for_an_episode() {
+        let p = parse("Nature Documentary 1920x1080.mkv");
+        assert!(!p.is_episode, "1920x1080 must not parse as season 19 episode 20");
+    }
+
+    #[test]
+    fn filename_without_year_or_episode_still_yields_a_title() {
+        let p = parse("Some Home Video.mp4");
+        assert_eq!(p.title, "Some Home Video");
+        assert_eq!(p.year, None);
+    }
+
+    #[test]
+    fn hashes_are_stable_and_distinct() {
+        let a = hash_remote_path("gdrive:/Movies/a.mkv".into());
+        let b = hash_remote_path("gdrive:/Movies/b.mkv".into());
+        assert_eq!(a, hash_remote_path("gdrive:/Movies/a.mkv".into()));
+        assert_ne!(a, b);
+        assert_eq!(a.len(), 16);
+    }
+
+    /// The removal diff must only consider paths under the folder being
+    /// scanned. Getting this wrong deleted every item belonging to a library's
+    /// other folders on each scan.
+    fn removed_for(remote_path: &str, known: &[&str], found: &[&str]) -> Vec<String> {
+        let known_set: std::collections::HashSet<String> =
+            known.iter().map(|s| s.to_string()).collect();
+        let found_paths: std::collections::HashSet<String> =
+            found.iter().map(|s| s.to_string()).collect();
+        let prefix = format!("{}/", remote_path.trim_end_matches('/'));
+        let mut out: Vec<String> = known_set
+            .iter()
+            .filter(|p| {
+                (p.starts_with(&prefix) || p.as_str() == remote_path)
+                    && !found_paths.contains(p.as_str())
+            })
+            .cloned()
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn removal_ignores_other_folders_in_the_same_library() {
+        let removed = removed_for(
+            "gdrive:/Movies",
+            &["gdrive:/Movies/a.mkv", "gdrive:/Movies2/b.mkv"],
+            &["gdrive:/Movies/a.mkv"],
+        );
+        assert!(removed.is_empty(), "files outside the scanned folder must survive: {:?}", removed);
+    }
+
+    #[test]
+    fn removal_reports_genuinely_missing_files() {
+        let removed = removed_for(
+            "gdrive:/Movies",
+            &["gdrive:/Movies/a.mkv", "gdrive:/Movies/gone.mkv"],
+            &["gdrive:/Movies/a.mkv"],
+        );
+        assert_eq!(removed, vec!["gdrive:/Movies/gone.mkv"]);
+    }
+
+    #[test]
+    fn similar_prefixes_do_not_collide() {
+        // "gdrive:/Movies4K/..." must not be treated as inside "gdrive:/Movies".
+        let removed = removed_for(
+            "gdrive:/Movies",
+            &["gdrive:/Movies4K/x.mkv"],
+            &[],
+        );
+        assert!(removed.is_empty());
+    }
 }

@@ -12,21 +12,54 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { useAppStore, type GoogleAccount } from "../store/appStore";
+import { legacyState } from "./legacyStore";
 
 type ApiKeys = { tmdb: string; theporndb: string };
 
 let loaded = false;
 
+/**
+ * Rescue secrets written by v0.2.x, which persisted them into localStorage.
+ * v0.3.0 stopped persisting them there, so without this an upgrade silently
+ * loses the user's API keys and Google session.
+ */
+function readLegacyLocalStorageSecrets(): {
+  tmdb?: string;
+  theporndb?: string;
+  account?: GoogleAccount;
+  config?: string;
+} {
+  try {
+    const state = legacyState() ?? {};
+    return {
+      tmdb: state.tmdbApiKey || undefined,
+      theporndb: state.thePornDbApiKey || undefined,
+      account: state.googleAccount || undefined,
+      config: state.rcloneConfigContent || undefined,
+    };
+  } catch {
+    return {};
+  }
+}
+
 /** Read secrets from the Tauri store into the app store. Call once at startup. */
 export async function loadSecrets(): Promise<void> {
   const store = useAppStore.getState();
+  const legacy = readLegacyLocalStorageSecrets();
 
   try {
     const keys = await invoke<ApiKeys>("load_api_keys");
-    if (keys.tmdb) store.setTmdbApiKey(keys.tmdb);
-    if (keys.theporndb) store.setThePornDbApiKey(keys.theporndb);
+    const tmdb = keys.tmdb || legacy.tmdb;
+    const theporndb = keys.theporndb || legacy.theporndb;
+    if (tmdb) store.setTmdbApiKey(tmdb);
+    if (theporndb) store.setThePornDbApiKey(theporndb);
+    // Write the rescued values straight back so the migration happens once.
+    if ((!keys.tmdb && tmdb) || (!keys.theporndb && theporndb)) {
+      await persistApiKeys({ tmdb: tmdb ?? "", theporndb: theporndb ?? "" }).catch(() => {});
+    }
   } catch {
-    // No keys stored yet.
+    if (legacy.tmdb) store.setTmdbApiKey(legacy.tmdb);
+    if (legacy.theporndb) store.setThePornDbApiKey(legacy.theporndb);
   }
 
   try {
@@ -45,16 +78,19 @@ export async function loadSecrets(): Promise<void> {
         email: tokens.email,
         displayName: tokens.display_name,
       });
+    } else if (legacy.account?.refreshToken) {
+      store.setGoogleAccount(legacy.account);
+      await persistGoogleAccount(legacy.account).catch(() => {});
     }
   } catch {
-    // Not signed in.
+    if (legacy.account?.refreshToken) store.setGoogleAccount(legacy.account);
   }
 
   try {
-    const content = await invoke<string>("load_rclone_config_content");
+    const content = (await invoke<string>("load_rclone_config_content")) || legacy.config;
     if (content) store.setRcloneConfigContent(content);
   } catch {
-    // No config captured yet.
+    if (legacy.config) store.setRcloneConfigContent(legacy.config);
   }
 
   loaded = true;

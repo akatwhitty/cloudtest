@@ -190,3 +190,43 @@ pub async fn clear_google_tokens(app: AppHandle) -> Result<(), String> {
     store.save().map_err(|e| format!("Save error: {}", e))?;
     Ok(())
 }
+
+// ── Tests ─────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_google_authorization_codes() {
+        // Real codes contain %2F; not decoding it caused invalid_grant.
+        assert_eq!(url_decode("4%2F0AY0e-g5abc"), "4/0AY0e-g5abc");
+        assert_eq!(url_decode("plain"), "plain");
+        assert_eq!(url_decode("a+b"), "a b");
+    }
+
+    #[test]
+    fn decodes_multibyte_utf8() {
+        // A byte-per-char decode turned this into mojibake.
+        assert_eq!(url_decode("caf%C3%A9"), "café");
+    }
+
+    #[test]
+    fn leaves_malformed_escapes_alone() {
+        assert_eq!(url_decode("100%"), "100%");
+        assert_eq!(url_decode("%zz"), "%zz");
+    }
+
+    #[test]
+    fn extracts_code_from_request_line() {
+        let req = "GET /oauth/callback?code=4%2Fabc&scope=email HTTP/1.1\r\nHost: x\r\n\r\n";
+        assert_eq!(extract_code(req), Some("4/abc".to_string()));
+    }
+
+    #[test]
+    fn extracts_error_and_ignores_missing_code() {
+        let req = "GET /oauth/callback?error=access_denied HTTP/1.1\r\n\r\n";
+        assert_eq!(extract_code(req), None);
+        assert_eq!(extract_error(req), Some("access_denied".to_string()));
+    }
+}

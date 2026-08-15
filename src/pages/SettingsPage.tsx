@@ -1,7 +1,7 @@
 import { useState, useEffect } from "react";
 import {
-  Folder, Lock, RefreshCw, Key, Shield, AlertCircle, CheckCircle2,
-  Trash2, Plus, Edit2, X, Cloud, LogOut, Chrome, Eye, EyeOff, Save, Check,
+  Folder, Lock, RefreshCw, Key, Shield, AlertCircle, Play,
+  Trash2, Plus, Edit2, X, Cloud, Chrome, EyeOff, Save, Check,
 } from "lucide-react";
 import { getVersion } from "@tauri-apps/api/app";
 import {
@@ -12,6 +12,7 @@ import {
 } from "../store/appStore";
 import { useToastStore } from "../store/toastStore";
 import { hashPin } from "../lib/pin";
+import { getLogPath, readLogTail } from "../lib/log";
 import {
   startGoogleSignIn,
   exchangeOAuthCode,
@@ -21,7 +22,7 @@ import {
 } from "../lib/sync";
 import { RemoteBrowser } from "../components/common/RemoteBrowser";
 
-type SettingsSection = "libraries" | "apikeys" | "adult" | "sync";
+type SettingsSection = "libraries" | "apikeys" | "playback" | "adult" | "sync" | "diagnostics";
 
 const LIBRARY_TYPES: { value: LibraryType; label: string }[] = [
   { value: "movies", label: "Movies" },
@@ -43,6 +44,8 @@ export function SettingsPage() {
     googleAccount,
     syncState,
     adultSettings,
+    playback,
+    setPlaybackSettings,
     setTmdbApiKey,
     setThePornDbApiKey,
     setGoogleClientId,
@@ -74,6 +77,24 @@ export function SettingsPage() {
   // Adult PIN form state
   const [pinInput, setPinInput] = useState("");
   const [pinConfirm, setPinConfirm] = useState("");
+
+  // Diagnostics
+  const [logPath, setLogPath] = useState("");
+  const [logTail, setLogTail] = useState("");
+
+  const refreshLog = async () => {
+    try {
+      setLogTail(await readLogTail(500));
+    } catch (e) {
+      setLogTail(`Could not read log: ${e}`);
+    }
+  };
+
+  useEffect(() => {
+    if (section !== "diagnostics") return;
+    getLogPath().then(setLogPath).catch(() => {});
+    void refreshLog();
+  }, [section]);
 
   // Sync state
   const [syncMsg, setSyncMsg] = useState("");
@@ -254,12 +275,28 @@ export function SettingsPage() {
             <Key size={16} /> API Keys & Client ID
           </button>
           <button
+            onClick={() => setSection("playback")}
+            className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg font-body text-sm transition-colors ${
+              section === "playback" ? "bg-panel text-accent font-semibold" : "text-subtle hover:text-text"
+            }`}
+          >
+            <Play size={16} /> Playback
+          </button>
+          <button
             onClick={() => setSection("adult")}
             className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg font-body text-sm transition-colors ${
               section === "adult" ? "bg-panel text-accent font-semibold" : "text-subtle hover:text-text"
             }`}
           >
             <Shield size={16} /> Adult & Privacy
+          </button>
+          <button
+            onClick={() => setSection("diagnostics")}
+            className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg font-body text-sm transition-colors ${
+              section === "diagnostics" ? "bg-panel text-accent font-semibold" : "text-subtle hover:text-text"
+            }`}
+          >
+            <AlertCircle size={16} /> Diagnostics
           </button>
           <button
             onClick={() => setSection("sync")}
@@ -560,6 +597,82 @@ export function SettingsPage() {
           </div>
         )}
 
+        {/* Playback */}
+        {section === "playback" && (
+          <div className="max-w-xl space-y-6">
+            <div>
+              <h2 className="font-display text-3xl text-bright tracking-wide">PLAYBACK</h2>
+              <p className="text-subtle font-body text-sm mt-1">
+                Choose the video engine and which audio track to prefer.
+              </p>
+            </div>
+
+            <div className="space-y-4">
+              <div>
+                <label className="text-sm font-heading font-medium text-white mb-1.5 block">
+                  Preferred audio language
+                </label>
+                <select
+                  value={playback.preferredAudioLanguage}
+                  onChange={(e) => setPlaybackSettings({ preferredAudioLanguage: e.target.value })}
+                  className="input-field text-sm"
+                >
+                  <option value="eng">English</option>
+                  <option value="jpn">Japanese</option>
+                  <option value="spa">Spanish</option>
+                  <option value="fra">French</option>
+                  <option value="deu">German</option>
+                  <option value="">No preference (use file default)</option>
+                </select>
+                <p className="text-xs text-subtle mt-1">
+                  Dual-audio files automatically select this track instead of whichever the
+                  file lists first.
+                </p>
+              </div>
+
+              <div>
+                <label className="text-sm font-heading font-medium text-white mb-1.5 block">
+                  Preferred subtitle language
+                </label>
+                <select
+                  value={playback.preferredSubtitleLanguage}
+                  onChange={(e) => setPlaybackSettings({ preferredSubtitleLanguage: e.target.value })}
+                  className="input-field text-sm"
+                >
+                  <option value="">Off</option>
+                  <option value="eng">English</option>
+                  <option value="jpn">Japanese</option>
+                  <option value="spa">Spanish</option>
+                  <option value="fra">French</option>
+                  <option value="deu">German</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="text-sm font-heading font-medium text-white mb-1.5 block">
+                  Video engine
+                </label>
+                <select
+                  value={playback.videoEngine}
+                  onChange={(e) =>
+                    setPlaybackSettings({ videoEngine: e.target.value as typeof playback.videoEngine })
+                  }
+                  className="input-field text-sm"
+                >
+                  <option value="auto">Automatic (recommended)</option>
+                  <option value="vlc">Always use VLC</option>
+                  <option value="html5">Always use the built-in player</option>
+                </select>
+                <p className="text-xs text-subtle mt-1">
+                  The built-in player is smoother but cannot switch audio tracks. Automatic
+                  uses it for single-audio files and hands anything with multiple audio tracks
+                  to VLC, so the track menu is always available when it is needed.
+                </p>
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* Adult & Privacy */}
         {section === "adult" && (
           <div className="max-w-xl space-y-6">
@@ -660,6 +773,44 @@ export function SettingsPage() {
                 protect sensitive material.
               </span>
             </div>
+          </div>
+        )}
+
+        {/* Diagnostics */}
+        {section === "diagnostics" && (
+          <div className="max-w-3xl space-y-5">
+            <div>
+              <h2 className="font-display text-3xl text-bright tracking-wide">DIAGNOSTICS</h2>
+              <p className="text-subtle font-body text-sm mt-1">
+                Everything the app does is written here — attach this when reporting a problem.
+              </p>
+            </div>
+
+            <div className="bg-panel border border-border rounded-xl p-4">
+              <p className="text-subtle font-body text-[10px] uppercase tracking-wider mb-1">Log file</p>
+              <p className="text-text font-mono text-xs break-all">{logPath || "…"}</p>
+            </div>
+
+            <div className="flex gap-2">
+              <button onClick={refreshLog} className="btn-secondary text-xs py-2 px-4 flex items-center gap-1.5">
+                <RefreshCw size={14} /> Refresh
+              </button>
+              <button
+                onClick={() => {
+                  navigator.clipboard.writeText(logTail).then(
+                    () => useToastStore.getState().addToast("Log copied to clipboard", "success"),
+                    () => useToastStore.getState().addToast("Could not copy log", "error")
+                  );
+                }}
+                className="btn-secondary text-xs py-2 px-4"
+              >
+                Copy log
+              </button>
+            </div>
+
+            <pre className="bg-void border border-border rounded-xl p-4 text-[11px] font-mono text-subtle overflow-auto max-h-[26rem] whitespace-pre-wrap break-all">
+              {logTail || "No log entries yet."}
+            </pre>
           </div>
         )}
 

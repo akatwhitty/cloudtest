@@ -132,6 +132,14 @@ export type SyncState = {
 
 // ─── App Config ───────────────────────────────────────────────────────────────
 
+/** ISO 639-2/B code (e.g. "eng") or plain name used to auto-pick an audio track. */
+export type PlaybackSettings = {
+  preferredAudioLanguage: string;
+  preferredSubtitleLanguage: string;
+  /** "auto" probes for multiple audio tracks and uses VLC only when needed. */
+  videoEngine: "auto" | "vlc" | "html5";
+};
+
 export type AppConfig = {
   tmdbApiKey: string;
   thePornDbApiKey: string;
@@ -142,6 +150,7 @@ export type AppConfig = {
   libraries: Library[];
   setupComplete: boolean;
   googleAccount: GoogleAccount | null;
+  playback: PlaybackSettings;
 };
 
 type AppStore = AppConfig & {
@@ -164,6 +173,7 @@ type AppStore = AppConfig & {
   updateLibrary: (id: string, updates: Partial<Library>) => void;
   completeSetup: () => void;
   setGoogleAccount: (account: GoogleAccount | null) => void;
+  setPlaybackSettings: (updates: Partial<PlaybackSettings>) => void;
   resetConfig: () => void;
   importConfig: (config: Partial<AppConfig> & { mediaItems?: Record<string, MediaItem>; watchProgress?: Record<string, WatchProgress> }) => void;
 
@@ -200,10 +210,17 @@ const defaultAdultSettings: AdultSettings = {
 
 const defaultScanState: ScanState = { status: "idle", newItemsFound: 0 };
 
+const defaultPlayback: PlaybackSettings = {
+  preferredAudioLanguage: "eng",
+  preferredSubtitleLanguage: "",
+  videoEngine: "auto",
+};
+
 const defaultConfig: AppConfig = {
   tmdbApiKey: "", thePornDbApiKey: "", googleClientId: "", rcloneConfigPath: "",
   rcloneConfigContent: "", remotes: [], libraries: [],
   setupComplete: false, googleAccount: null,
+  playback: defaultPlayback,
 };
 
 export const useAppStore = create<AppStore>()(
@@ -229,6 +246,8 @@ export const useAppStore = create<AppStore>()(
         set((s) => ({ libraries: s.libraries.map((l) => l.id === id ? { ...l, ...updates } : l) })),
       completeSetup: () => set({ setupComplete: true }),
       setGoogleAccount: (account) => set({ googleAccount: account }),
+      setPlaybackSettings: (updates) =>
+        set((s) => ({ playback: { ...s.playback, ...updates } })),
       resetConfig: () => set({ ...defaultConfig, mediaItems: {}, watchProgress: {}, scanState: defaultScanState, adultSettings: defaultAdultSettings, syncState: { syncing: false } }),
       importConfig: (config) => set((s) => ({
         ...s,
@@ -280,7 +299,7 @@ export const useAppStore = create<AppStore>()(
     }),
     {
       name: "rcloneflix-config",
-      version: 2,
+      version: 3,
       migrate: (persistedState: unknown, fromVersion: number) => {
         const state = persistedState as Record<string, unknown>;
         if (fromVersion < 2) {
@@ -291,6 +310,9 @@ export const useAppStore = create<AppStore>()(
             remotePaths: (lib.remotePaths as string[] | undefined) ??
               (lib.remotePath ? [lib.remotePath as string] : []),
           }));
+        }
+        if (fromVersion < 3) {
+          state.playback = { ...defaultPlayback, ...(state.playback as object ?? {}) };
         }
         return state as unknown as AppStore;
       },
@@ -303,6 +325,11 @@ export const useAppStore = create<AppStore>()(
           thePornDbApiKey: _porn,
           googleAccount: _google,
           rcloneConfigContent: _conf,
+          // mediaItems / watchProgress live in SQLite (lib/libraryDb.ts).
+          // Persisting them here is what put the library against WebKit's
+          // localStorage quota in the first place.
+          mediaItems: _items,
+          watchProgress: _progress,
           ...rest
         } = s;
         // Cast: persist() types partialize as returning the full state, but

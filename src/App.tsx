@@ -3,6 +3,7 @@ import { Routes, Route, Navigate } from "react-router-dom";
 import { useAppStore } from "./store/appStore";
 import { scanAllLibraries } from "./lib/scanner";
 import { loadSecrets, startSecretSync } from "./lib/secrets";
+import { loadLibrary, startLibrarySync, pruneLegacyLocalStorage } from "./lib/libraryDb";
 import { SetupPage } from "./pages/SetupPage";
 import { AppShell } from "./components/layout/AppShell";
 import { HomePage } from "./pages/HomePage";
@@ -24,14 +25,17 @@ export default function App() {
   // scan would run with an empty TMDB key and cache metadata-less items.
   const [secretsReady, setSecretsReady] = useState(false);
   useEffect(() => {
-    let stopSync: (() => void) | undefined;
-    loadSecrets()
-      .catch(() => {})
-      .finally(() => {
-        stopSync = startSecretSync();
-        setSecretsReady(true);
-      });
-    return () => stopSync?.();
+    const stops: Array<() => void> = [];
+    (async () => {
+      await loadSecrets().catch(() => {});
+      // The library must be in memory before anything renders or a scan runs,
+      // otherwise an empty store would look like an empty library.
+      await loadLibrary().catch(() => {});
+      await pruneLegacyLocalStorage();
+      stops.push(startSecretSync(), startLibrarySync());
+      setSecretsReady(true);
+    })();
+    return () => stops.forEach((fn) => fn());
   }, []);
 
   // Run a background scan on every launch once setup is complete.

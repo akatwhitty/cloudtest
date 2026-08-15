@@ -240,6 +240,16 @@ fn vlc_thread(rx: mpsc::Receiver<VlcCmd>, app: AppHandle) {
         }
     };
 
+    // libVLC grabs keyboard and mouse on its video window by default. Because we
+    // render into the Tauri window's own X11 drawable, that grab swallows every
+    // click and keypress meant for the React overlay — the back button and
+    // Escape stop working and the only way out is the webview context menu.
+    {
+        use vlc::MediaPlayerVideoEx;
+        player.set_key_input(false);
+        player.set_mouse_input(false);
+    }
+
     let mut pending_seek_ms: Option<i64> = None;
     let mut last_emitted_playing = false;
     let mut last_emitted_buffering = false;
@@ -689,6 +699,19 @@ fn sanitize_path_component(raw: &str) -> Option<String> {
     }
 }
 
+/// Strictly sanitize session_id to alphanumeric characters, hyphens, and underscores.
+fn sanitize_session_id(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+        .collect();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
 #[tauri::command]
 pub async fn download_book_to_temp(
     app: AppHandle,
@@ -701,7 +724,7 @@ pub async fn download_book_to_temp(
         .find(|s| !s.is_empty() && !s.ends_with(':'))
         .unwrap_or("book");
     let filename = sanitize_path_component(raw_filename).unwrap_or_else(|| "book".to_string());
-    let session_dir = sanitize_path_component(&session_id)
+    let session_dir = sanitize_session_id(&session_id)
         .ok_or_else(|| "Invalid session id".to_string())?;
 
     let temp_dir = std::env::temp_dir()
@@ -735,7 +758,7 @@ pub async fn download_book_to_temp(
 
 #[tauri::command]
 pub fn cleanup_book_temp(session_id: String) {
-    let Some(clean_id) = sanitize_path_component(&session_id) else {
+    let Some(clean_id) = sanitize_session_id(&session_id) else {
         return;
     };
     let temp_dir = std::env::temp_dir()
@@ -770,5 +793,43 @@ pub async fn get_media_info(file_url: String) -> Result<serde_json::Value, Strin
                 .map_err(|e| format!("Failed to parse ffprobe output: {}", e))
         }
         _ => Ok(serde_json::json!({ "streams": [] })),
+    }
+}
+
+// ── Tests ─────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_remote_and_path() {
+        assert_eq!(parse_remote_root("gdrive:/Movies"), ("gdrive", "/Movies"));
+        assert_eq!(parse_remote_root("gdrive:"), ("gdrive", "/"));
+        assert_eq!(parse_remote_root("gdrive:Movies/Sub"), ("gdrive", "Movies/Sub"));
+        assert_eq!(parse_remote_root("nocolon"), ("nocolon", "/"));
+    }
+
+    #[test]
+    fn percent_encodes_segments_but_keeps_separators() {
+        assert_eq!(percent_encode_path("a/b.mkv"), "a/b.mkv");
+        assert_eq!(percent_encode_path("The Guardians.m4b"), "The%20Guardians.m4b");
+        assert_eq!(percent_encode_path("Show/S01 E02.mkv"), "Show/S01%20E02.mkv");
+        // Non-ASCII must round-trip as UTF-8 bytes.
+        assert_eq!(percent_encode_path("Amélie.mkv"), "Am%C3%A9lie.mkv");
+        // '#' and '?' would otherwise truncate the URL.
+        assert_eq!(percent_encode_path("a#b?c.mkv"), "a%23b%3Fc.mkv");
+    }
+
+    #[test]
+    fn sanitises_path_components() {
+        assert_eq!(sanitize_path_component("epub-1234"), Some("epub-1234".into()));
+        // Traversal attempts must not survive.
+        assert_eq!(sanitize_path_component("../../etc"), Some("etc".into()));
+        assert_eq!(sanitize_path_component("..").is_none(), true);
+        assert_eq!(sanitize_path_component("/"), None);
+        assert_eq!(sanitize_path_component(""), None);
+        let cleaned = sanitize_path_component("a/../../b").unwrap();
+        assert!(!cleaned.contains('/'), "separators must be stripped: {cleaned}");
     }
 }
