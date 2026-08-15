@@ -2,24 +2,26 @@ import { useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { motion, AnimatePresence } from "framer-motion";
 import { useAppStore } from "../store/appStore";
-import { GoogleSignInStep } from "../components/setup/GoogleSignInStep";
+import { RestoreStep } from "../components/setup/RestoreStep";
 import { WelcomeStep } from "../components/setup/WelcomeStep";
 import { RcloneConfigStep } from "../components/setup/RcloneConfigStep";
 import { ApiKeysStep } from "../components/setup/ApiKeysStep";
 import { LibrariesStep } from "../components/setup/LibrariesStep";
 import { SetupSteps } from "../components/setup/SetupSteps";
 
+// rclone config comes first now: it is the transport for restoring a backup,
+// so there is nothing useful to do before it is loaded.
 const STEPS = [
-  { number: 1, id: "google",    label: "Sign In" },
-  { number: 2, id: "rclone",   label: "Rclone" },
-  { number: 3, id: "apikeys",  label: "API Keys" },
-  { number: 4, id: "libraries",label: "Libraries" },
+  { number: 1, id: "rclone",    label: "Rclone" },
+  { number: 2, id: "restore",   label: "Restore" },
+  { number: 3, id: "apikeys",   label: "API Keys" },
+  { number: 4, id: "libraries", label: "Libraries" },
 ] as const;
 
 type StepId = typeof STEPS[number]["id"];
 
 export function SetupPage() {
-  const [stepId, setStepId] = useState<StepId>("google");
+  const [stepId, setStepId] = useState<StepId>("rclone");
   const { completeSetup } = useAppStore();
   const navigate = useNavigate();
 
@@ -62,11 +64,11 @@ export function SetupPage() {
             exit={{ opacity: 0, x: -20 }}
             transition={{ duration: 0.25 }}
           >
-            {stepId === "google" && (
-              <GoogleSignInStep isFirstStep onNext={next} onSkip={next} />
-            )}
             {stepId === "rclone" && (
               <RcloneConfigStep onNext={next} onBack={prev} />
+            )}
+            {stepId === "restore" && (
+              <RestoreStep onNext={next} onBack={prev} />
             )}
             {stepId === "apikeys" && (
               <ApiKeysStep onNext={next} onBack={prev} />

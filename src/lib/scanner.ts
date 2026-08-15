@@ -139,6 +139,90 @@ function extractBookInfo(
   };
 }
 
+// ─── Music path parsing ─────────────────────────────────────────────────────
+
+/** Folder names that carry no artist information and should be skipped. */
+const GENERIC_MUSIC_FOLDERS = new Set([
+  "album", "albums", "music", "songs", "singles", "compilations",
+  "various artists", "va", "misc", "other",
+]);
+
+/**
+ * Derive artist / album / track from the folder layout.
+ *
+ * Libraries are almost always `Music/Artist/Album/Track.ext`, so the structure
+ * already holds everything we need. Relying on a per-track MusicBrainz lookup
+ * instead left the great majority of a 15k-track library filed under
+ * "Unknown Artist" whenever matching failed or had not run yet.
+ */
+export function extractMusicInfo(
+  remotePath: string,
+  filename: string,
+  remoteRoots: string[]
+): { artist?: string; album?: string; title: string; trackNumber?: number; year?: number } {
+  const root =
+    remoteRoots.find((p) => remotePath.startsWith(p.replace(/\/$/, "") + "/")) ??
+    remoteRoots[0] ??
+    "";
+  const rel = root ? remotePath.slice(root.replace(/\/$/, "").length + 1) : remotePath;
+
+  const parts = rel.split("/").filter(Boolean);
+  parts.pop(); // drop the filename; folders only
+
+  // Skip container folders like "Music/Album/Artist/…".
+  while (parts.length > 0 && GENERIC_MUSIC_FOLDERS.has(parts[0].toLowerCase())) {
+    parts.shift();
+  }
+
+  let artist: string | undefined;
+  let album: string | undefined;
+
+  if (parts.length >= 2) {
+    artist = parts[0];
+    album = parts[parts.length - 1];
+  } else if (parts.length === 1) {
+    // A single folder is often "Artist - Album (Year)".
+    const dash = parts[0].split(" - ");
+    if (dash.length >= 2) {
+      artist = dash[0].trim();
+      album = dash.slice(1).join(" - ").trim();
+    } else {
+      album = parts[0];
+    }
+  }
+
+  // A year in the album folder is worth keeping, but not in the display name.
+  let year: number | undefined;
+  if (album) {
+    const m = album.match(/[[(](19\d\d|20\d\d)[\])]/);
+    if (m) year = parseInt(m[1]);
+    album = album
+      .replace(/\[\d{6,}\]/g, "")        // catalogue ids
+      .replace(/[[(](19\d\d|20\d\d)[\])]/g, "")
+      .replace(/^\[E\]\s*/i, "")
+      .trim();
+  }
+
+  const stem = filename.replace(/\.[^/.]+$/, "");
+
+  // Leading track number, e.g. "05 - Title" or "12 Title".
+  const trackMatch = stem.match(/^(\d{1,3})\s*[-._]?\s+/);
+  const trackNumber = trackMatch ? parseInt(trackMatch[1]) : undefined;
+
+  let title = trackMatch ? stem.slice(trackMatch[0].length) : stem;
+  // Scene files often repeat "Artist - " in the filename.
+  if (artist && title.toLowerCase().startsWith(artist.toLowerCase() + " - ")) {
+    title = title.slice(artist.length + 3);
+  }
+  title = title
+    .replace(/[[(]explicit[\])]/gi, "")
+    .replace(/[_]+/g, " ")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+
+  return { artist, album, title: title || stem, trackNumber, year };
+}
+
 // ─── Metadata fetchers (Guaranteed Safe) ────────────────────────────────────
 
 async function fetchTmdbMovie(
@@ -360,6 +444,17 @@ async function processSingleFile(
     metadataConfidence: "low",
   };
 
+  // Path-derived music tags are free and reliable; apply them always so the
+  // library is organised even before (or without) a MusicBrainz match.
+  if (library.type === "music") {
+    const info = extractMusicInfo(file.remote_path, file.filename, library.remotePaths);
+    baseItem.title = info.title;
+    baseItem.artist = info.artist;
+    baseItem.album = info.album;
+    baseItem.trackNumber = info.trackNumber;
+    baseItem.year = info.year ?? baseItem.year;
+  }
+
   let meta: Partial<MediaItem> = {};
 
   if (skipMetadata) {
@@ -400,7 +495,17 @@ async function processSingleFile(
           apiKeys.tmdb
         );
       } else if (library.type === "music") {
-        meta = await fetchMusicBrainz(parsed.title);
+        // Only ask for artwork/ids; never let a fuzzy match clobber the
+        // artist/album we already derived from the folder structure.
+        const mb = await fetchMusicBrainz(baseItem.title);
+        meta = {
+          posterUrl: mb.posterUrl,
+          metadataId: mb.metadataId,
+          metadataSource: mb.metadataSource,
+          metadataConfidence: mb.posterUrl ? mb.metadataConfidence : undefined,
+          artist: baseItem.artist ?? mb.artist,
+          album: baseItem.album ?? mb.album,
+        };
       } else if (library.type === "adult" && apiKeys.theporndb) {
         const resp = await safeFetchApi(
           `https://theporndb.net/api/scenes?q=${encodeURIComponent(parsed.title)}`,

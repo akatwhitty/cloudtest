@@ -1,4 +1,4 @@
-import { useState, useMemo } from "react";
+import { useState, useMemo, useCallback, useRef } from "react";
 import { useNavigate } from "react-router-dom";
 import { Search, SortAsc, BookOpen } from "lucide-react";
 import {
@@ -10,10 +10,11 @@ import {
   type MediaItem,
 } from "../store/appStore";
 import { AdultPinLock } from "../components/adult/AdultPinLock";
-import { MediaCard } from "../components/library/MediaCard";
+import { VirtualMediaGrid } from "../components/library/VirtualMediaGrid";
 import { MediaShelf } from "../components/library/MediaShelf";
 import { ScanBar } from "../components/common/ScanBar";
 import { scanLibrary } from "../lib/scanner";
+import { AUDIO_EXTENSIONS } from "../lib/mediaTypes";
 
 type SortKey = "addedAt" | "title" | "year" | "rating";
 
@@ -32,6 +33,7 @@ export function LibraryPage({ libraryType }: Props) {
     thePornDbApiKey,
   } = useAppStore();
 
+  const scrollRef = useRef<HTMLDivElement>(null);
   const [search, setSearch] = useState("");
   const [sort, setSort] = useState<SortKey>("addedAt");
 
@@ -45,16 +47,20 @@ export function LibraryPage({ libraryType }: Props) {
 
   const isBookLibrary = libraryType === "audiobooks" || libraryType === "books";
 
-  const allItems = useMemo(() => {
-    if (matchingLibraries.length === 0) return [];
+  // Books and audiobooks show one card per book, but a book is often many
+  // files. Keep the group's tracks alongside the card so playing it can queue
+  // the whole thing instead of just the first chapter.
+  const { allItems, tracksByCardId } = useMemo(() => {
+    const items: MediaItem[] = [];
+    const tracks = new Map<string, MediaItem[]>();
+    if (matchingLibraries.length === 0) return { allItems: items, tracksByCardId: tracks };
 
-    let items: MediaItem[] = [];
     for (const lib of matchingLibraries) {
       if (isBookLibrary) {
-        const groups = selectAudiobooks(mediaItems, lib.id);
-        const bookItems = groups.map((g) => {
+        for (const g of selectAudiobooks(mediaItems, lib.id)) {
           const first = g.tracks[0];
-          return {
+          if (!first) continue;
+          items.push({
             ...first,
             id: g.id,
             title: g.title,
@@ -62,15 +68,41 @@ export function LibraryPage({ libraryType }: Props) {
             posterUrl: g.posterUrl || first.posterUrl,
             overview: g.overview || first.overview,
             year: g.year || first.year,
-          };
-        });
-        items.push(...bookItems);
+          });
+          tracks.set(g.id, g.tracks);
+        }
       } else {
         items.push(...selectItemsByLibrary(mediaItems, lib.id));
       }
     }
-    return items;
+    return { allItems: items, tracksByCardId: tracks };
   }, [mediaItems, matchingLibraries, isBookLibrary]);
+
+  /** Play a card: for a grouped book, queue every chapter in order. */
+  const handleCardPlay = useCallback(
+    (card: MediaItem) => {
+      const group = tracksByCardId.get(card.id);
+      const playlist = group && group.length > 0 ? group : [card];
+      const ext = playlist[0].filename.split(".").pop()?.toLowerCase() ?? "";
+
+      if (ext === "epub") {
+        navigate("/play/epub", { state: { item: playlist[0] } });
+      } else if (ext === "pdf") {
+        navigate("/play/pdf", { state: { item: playlist[0] } });
+      } else if (AUDIO_EXTENSIONS.includes(ext)) {
+        window.dispatchEvent(
+          new CustomEvent("rcloneflix:play-audio", {
+            detail: { playlist, playlistIndex: 0 },
+          })
+        );
+      } else {
+        navigate("/play/video", {
+          state: { item: playlist[0], resumeAt: watchProgress[playlist[0].id]?.position },
+        });
+      }
+    },
+    [tracksByCardId, navigate, watchProgress]
+  );
 
   const inProgress = useMemo(() => {
     if (matchingLibraries.length === 0) return [];
@@ -129,7 +161,7 @@ export function LibraryPage({ libraryType }: Props) {
   return (
     <div className="flex flex-col h-full">
       <ScanBar libraryId={matchingLibraries[0]?.id} />
-      <div className="flex-1 overflow-y-auto">
+      <div ref={scrollRef} className="flex-1 overflow-y-auto">
         {/* Header */}
         <div className="px-8 pt-8 pb-4 flex items-end justify-between">
           <div>
@@ -227,16 +259,12 @@ export function LibraryPage({ libraryType }: Props) {
                 </p>
               </div>
             ) : (
-              <div className="px-8 pb-12 grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 xl:grid-cols-8 gap-4">
-                {filtered.map((item, idx) => (
-                  <MediaCard
-                    key={item.id}
-                    item={item}
-                    progress={watchProgress[item.id]}
-                    index={idx}
-                  />
-                ))}
-              </div>
+              <VirtualMediaGrid
+                items={filtered}
+                progressMap={watchProgress}
+                onPlay={handleCardPlay}
+                scrollRef={scrollRef}
+              />
             )}
           </>
         )}

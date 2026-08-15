@@ -1,7 +1,7 @@
 import { useState, useEffect } from "react";
 import {
   Folder, Lock, RefreshCw, Key, Shield, AlertCircle, Play,
-  Trash2, Plus, Edit2, X, Cloud, Chrome, EyeOff, Save, Check,
+  Trash2, Plus, Edit2, X, Cloud, EyeOff, Save, Check,
 } from "lucide-react";
 import { getVersion } from "@tauri-apps/api/app";
 import {
@@ -13,13 +13,8 @@ import {
 import { useToastStore } from "../store/toastStore";
 import { hashPin } from "../lib/pin";
 import { getLogPath, readLogTail } from "../lib/log";
-import {
-  startGoogleSignIn,
-  exchangeOAuthCode,
-  backupToDrive,
-  restoreFromDrive,
-  listenOAuthCallback,
-} from "../lib/sync";
+import { backupToRemote, restoreFromRemote, BACKUP_FILE } from "../lib/rcloneSync";
+import { artworkCacheStats, clearArtworkCache } from "../lib/artwork";
 import { RemoteBrowser } from "../components/common/RemoteBrowser";
 
 type SettingsSection = "libraries" | "apikeys" | "playback" | "adult" | "sync" | "diagnostics";
@@ -41,7 +36,6 @@ export function SettingsPage() {
     rcloneConfigPath,
     libraries,
     remotes,
-    googleAccount,
     syncState,
     adultSettings,
     playback,
@@ -52,7 +46,6 @@ export function SettingsPage() {
     addLibrary,
     removeLibrary,
     updateLibrary,
-    setGoogleAccount,
     setAdultPin,
     setAdultHidden,
     clearAdultPin,
@@ -98,8 +91,50 @@ export function SettingsPage() {
 
   // Sync state
   const [syncMsg, setSyncMsg] = useState("");
-  const [oauthState, setOauthState] = useState<"idle" | "waiting" | "exchanging" | "error">("idle");
-  const [oauthError, setOauthError] = useState("");
+  const [backupFolder, setBackupFolder] = useState(
+    () => localStorage.getItem("rcloneflix-backup-folder") ?? ""
+  );
+  const [showBackupBrowser, setShowBackupBrowser] = useState<"folder" | "file" | null>(null);
+  const [artStats, setArtStats] = useState<{ files: number; bytes: number } | null>(null);
+
+  useEffect(() => {
+    if (section === "sync") artworkCacheStats().then(setArtStats).catch(() => {});
+  }, [section]);
+
+  useEffect(() => {
+    if (backupFolder) localStorage.setItem("rcloneflix-backup-folder", backupFolder);
+  }, [backupFolder]);
+
+  const handleRemoteBackup = async () => {
+    setSyncMsg("Backing up…");
+    try {
+      const bytes = await backupToRemote(backupFolder.trim());
+      setSyncMsg(`✓ Backed up (${(bytes / 1024).toFixed(0)} KB)`);
+      useToastStore.getState().addToast("Backup written to remote", "success");
+    } catch (e) {
+      setSyncMsg("");
+      useToastStore.getState().addToast(`Backup failed: ${e}`, "error", 8000);
+    }
+    setTimeout(() => setSyncMsg(""), 5000);
+  };
+
+  const handleRemoteRestore = async (remotePath: string) => {
+    setSyncMsg("Restoring…");
+    try {
+      const r = await restoreFromRemote(remotePath);
+      setSyncMsg("");
+      useToastStore
+        .getState()
+        .addToast(
+          `Restored from ${r.deviceName}: +${r.itemsAdded} items, ${r.progressUpdated} progress updates`,
+          "success",
+          8000
+        );
+    } catch (e) {
+      setSyncMsg("");
+      useToastStore.getState().addToast(`Restore failed: ${e}`, "error", 8000);
+    }
+  };
 
   useEffect(() => {
     getVersion().then(setVersion).catch(() => {});
@@ -111,24 +146,6 @@ export function SettingsPage() {
     setGoogleClientIdInput(googleClientId);
   }, [tmdbApiKey, thePornDbApiKey, googleClientId]);
 
-  useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    listenOAuthCallback(async (code) => {
-      setOauthState("exchanging");
-      try {
-        const account = await exchangeOAuthCode(code);
-        setGoogleAccount(account);
-        setOauthState("idle");
-        useToastStore.getState().addToast("Signed in with Google successfully!", "success");
-      } catch (e) {
-        setOauthState("error");
-        setOauthError(String(e));
-        useToastStore.getState().addToast(`Google Sign In failed: ${e}`, "error");
-      }
-    }).then((fn) => { unlisten = fn; });
-
-    return () => { if (unlisten) unlisten(); };
-  }, []);
 
   const handleSaveApiKeys = () => {
     setTmdbApiKey(tmdbInput.trim());
@@ -174,32 +191,6 @@ export function SettingsPage() {
     useToastStore.getState().addToast("Library updated successfully!", "success");
   };
 
-  const handleBackup = async () => {
-    setSyncMsg("Backing up to Google Drive...");
-    try {
-      await backupToDrive();
-      setSyncMsg("✓ Backup complete");
-      useToastStore.getState().addToast("Backup uploaded to Google Drive!", "success");
-    } catch (e) {
-      setSyncMsg(`Error: ${String(e)}`);
-      useToastStore.getState().addToast(`Backup error: ${e}`, "error");
-    }
-    setTimeout(() => setSyncMsg(""), 4000);
-  };
-
-  const handleRestore = async () => {
-    setSyncMsg("Restoring from Google Drive...");
-    try {
-      await restoreFromDrive();
-      setSyncMsg("✓ Restore complete");
-      useToastStore.getState().addToast("Config & Library restored from Google Drive!", "success");
-    } catch (e) {
-      setSyncMsg(`Error: ${String(e)}`);
-      useToastStore.getState().addToast(`Restore error: ${e}`, "error");
-    }
-    setTimeout(() => setSyncMsg(""), 4000);
-  };
-
   const handleSetPin = async () => {
     const pin = pinInput.trim();
     const confirmPin = pinConfirm.trim();
@@ -224,22 +215,6 @@ export function SettingsPage() {
     setPinInput("");
     setPinConfirm("");
     useToastStore.getState().addToast("Adult PIN removed", "info");
-  };
-
-  const handleGoogleSignIn = async () => {
-    setOauthState("waiting");
-    setOauthError("");
-    try {
-      await startGoogleSignIn();
-    } catch (e) {
-      setOauthState("error");
-      setOauthError(String(e));
-    }
-  };
-
-  const handleSignOut = () => {
-    setGoogleAccount(null);
-    useToastStore.getState().addToast("Signed out of Google", "info");
   };
 
   const browserTargetPath = showBrowserFor
@@ -814,58 +789,135 @@ export function SettingsPage() {
           </div>
         )}
 
-        {/* Google Sync */}
+        {/* Sync */}
         {section === "sync" && (
           <div className="max-w-xl space-y-6">
             <div>
-              <h2 className="font-display text-3xl text-bright tracking-wide">GOOGLE DRIVE SYNC</h2>
-              <p className="text-subtle font-body text-sm mt-1">Backup library configs, API keys, and watch progress to Google Drive.</p>
+              <h2 className="font-display text-3xl text-bright tracking-wide">SYNC</h2>
+              <p className="text-subtle font-body text-sm mt-1">
+                Back up your library and watch progress to any rclone remote, and pick it
+                back up on another machine. No sign-in needed — it uses the same rclone
+                config you already loaded.
+              </p>
             </div>
 
-            {googleAccount ? (
-              <div className="space-y-4">
-                <div className="bg-panel border border-teal/30 rounded-xl p-4 flex items-center justify-between">
-                  <div>
-                    <p className="font-heading font-semibold text-white text-sm">{googleAccount.displayName}</p>
-                    <p className="text-subtle font-mono text-xs">{googleAccount.email}</p>
-                  </div>
-                  <button onClick={handleSignOut} className="btn-secondary text-xs py-1.5 px-3 text-danger border-danger/30">
-                    Sign Out
-                  </button>
-                </div>
-
-                {syncMsg && <p className="text-xs font-mono text-accent">{syncMsg}</p>}
-
-                <div className="flex gap-3">
-                  <button onClick={handleBackup} disabled={syncState.syncing} className="btn-primary text-xs py-2.5 px-4 flex items-center gap-2">
-                    <Cloud size={16} /> {syncState.syncing ? "Backing up..." : "Backup to Google Drive"}
-                  </button>
-                  <button onClick={handleRestore} disabled={syncState.syncing} className="btn-secondary text-xs py-2.5 px-4 flex items-center gap-2">
-                    <RefreshCw size={16} /> Restore from Google Drive
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <div className="space-y-4">
-                <p className="text-subtle text-sm">Connect your Google account to sync your configuration across machines.</p>
-                {oauthError && <p className="text-xs text-danger font-mono bg-danger/10 p-3 rounded-lg">{oauthError}</p>}
+            <div>
+              <label className="text-sm font-heading font-medium text-white mb-1.5 block">
+                Backup folder
+              </label>
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={backupFolder}
+                  onChange={(e) => setBackupFolder(e.target.value)}
+                  placeholder="gdrive:RcloneFlix"
+                  className="input-field text-sm font-mono flex-1"
+                />
                 <button
-                  onClick={handleGoogleSignIn}
-                  disabled={oauthState === "waiting" || oauthState === "exchanging"}
-                  className="btn-primary text-xs py-2.5 px-5 flex items-center gap-2 disabled:opacity-50"
+                  onClick={() => setShowBackupBrowser("folder")}
+                  className="btn-secondary text-xs py-2 px-3 flex-shrink-0"
                 >
-                  <Chrome size={16} />
-                  {oauthState === "waiting"
-                    ? "Waiting for Browser Auth..."
-                    : oauthState === "exchanging"
-                    ? "Signing In..."
-                    : "Sign in with Google"}
+                  Browse
                 </button>
               </div>
+              <p className="text-xs text-subtle mt-1">
+                A single <span className="font-mono">{BACKUP_FILE}</span> is written here and
+                overwritten on each backup.
+              </p>
+            </div>
+
+            {syncMsg && <p className="text-xs font-mono text-accent">{syncMsg}</p>}
+            {syncState.error && (
+              <p className="text-xs font-mono text-danger bg-danger/10 p-3 rounded-lg break-all">
+                {syncState.error}
+              </p>
             )}
+
+            <div className="flex flex-wrap gap-3">
+              <button
+                onClick={handleRemoteBackup}
+                disabled={syncState.syncing || !backupFolder.trim()}
+                className="btn-primary text-xs py-2.5 px-4 flex items-center gap-2 disabled:opacity-50"
+              >
+                <Cloud size={16} />
+                {syncState.syncing ? "Working…" : "Back up now"}
+              </button>
+              <button
+                onClick={() => setShowBackupBrowser("file")}
+                disabled={syncState.syncing}
+                className="btn-secondary text-xs py-2.5 px-4 flex items-center gap-2 disabled:opacity-50"
+              >
+                <RefreshCw size={16} /> Restore from a backup…
+              </button>
+            </div>
+
+            {syncState.lastSyncAt && (
+              <p className="text-xs text-subtle font-body">
+                Last synced {new Date(syncState.lastSyncAt).toLocaleString()}
+              </p>
+            )}
+
+            <div className="flex items-start gap-2 text-xs text-subtle font-body bg-white/5 border border-white/10 rounded-lg p-3">
+              <AlertCircle size={14} className="flex-shrink-0 mt-0.5 text-accent" />
+              <span>
+                Restoring merges rather than replaces: media you don't have is added, and
+                watch progress keeps whichever side was watched most recently — so two
+                machines converge instead of the last one to sync overwriting the other.
+              </span>
+            </div>
+
+            <div className="pt-4 border-t border-border">
+              <p className="text-subtle font-body text-[10px] uppercase tracking-wider mb-2">
+                Poster cache
+              </p>
+              <div className="flex items-center justify-between">
+                <p className="text-text font-body text-xs">
+                  {artStats
+                    ? `${artStats.files} images · ${(artStats.bytes / 1024 / 1024).toFixed(1)} MB`
+                    : "…"}
+                </p>
+                <button
+                  onClick={async () => {
+                    await clearArtworkCache();
+                    setArtStats(await artworkCacheStats());
+                    useToastStore.getState().addToast("Poster cache cleared", "info");
+                  }}
+                  className="btn-secondary text-xs py-1.5 px-3"
+                >
+                  Clear
+                </button>
+              </div>
+            </div>
           </div>
         )}
       </div>
+
+      {/* Backup folder / file picker */}
+      {showBackupBrowser && activeRemoteObj && (
+        <RemoteBrowser
+          remoteName={
+            backupFolder.includes(":")
+              ? backupFolder.slice(0, backupFolder.indexOf(":"))
+              : activeRemoteObj.name
+          }
+          remoteType={activeRemoteObj.type}
+          rcloneConfigPath={rcloneConfigPath}
+          initialPath={backupFolder}
+          fileMode={showBackupBrowser === "file"}
+          fileFilter={/\.json(\.gz)?$/i}
+          selectLabel={showBackupBrowser === "file" ? "Use this folder" : "Use this folder"}
+          onSelect={(picked) => {
+            const mode = showBackupBrowser;
+            setShowBackupBrowser(null);
+            if (mode === "file" && /\.json(\.gz)?$/i.test(picked)) {
+              void handleRemoteRestore(picked);
+            } else {
+              setBackupFolder(picked);
+            }
+          }}
+          onClose={() => setShowBackupBrowser(null)}
+        />
+      )}
 
       {/* Folder Picker Modal */}
       {showBrowserFor && activeRemoteObj && (

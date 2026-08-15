@@ -1,0 +1,195 @@
+/**
+ * Backup and restore through an rclone remote.
+ *
+ * This is the sync path that doesn't need OAuth. The user's rclone config
+ * already authenticates every remote they own, so a backup is just a file
+ * written to one of them. Any device with the same rclone.conf can read it.
+ *
+ * Restore merges rather than overwrites: watch progress takes whichever side
+ * was watched more recently, so two devices converge instead of the last one
+ * to sync winning.
+ */
+
+import { invoke } from "@tauri-apps/api/core";
+import {
+  useAppStore,
+  type Library,
+  type MediaItem,
+  type PlaybackSettings,
+  type WatchProgress,
+} from "../store/appStore";
+import { log } from "./log";
+import { persistItems, persistProgress } from "./libraryDb";
+
+export const BACKUP_DIR = "RcloneFlix";
+export const BACKUP_FILE = "rcloneflix-backup.json.gz";
+
+export type BackupPayload = {
+  version: 2;
+  exportedAt: number;
+  deviceName: string;
+  settings: {
+    libraries: Library[];
+    playback: PlaybackSettings;
+    tmdbApiKey: string;
+    thePornDbApiKey: string;
+    rcloneConfigContent: string;
+  };
+  mediaItems: Record<string, MediaItem>;
+  watchProgress: Record<string, WatchProgress>;
+};
+
+export function backupPathFor(remoteFolder: string): string {
+  const base = remoteFolder.replace(/\/$/, "");
+  return `${base}/${BACKUP_FILE}`;
+}
+
+function deviceName(): string {
+  // No hostname API in the webview; a stable per-install label is enough to
+  // tell "which device wrote this" in the UI.
+  const key = "rcloneflix-device-name";
+  let name = localStorage.getItem(key);
+  if (!name) {
+    name = `device-${Math.random().toString(36).slice(2, 8)}`;
+    localStorage.setItem(key, name);
+  }
+  return name;
+}
+
+export async function backupToRemote(remoteFolder: string): Promise<number> {
+  const s = useAppStore.getState();
+  if (!s.rcloneConfigPath) throw new Error("No rclone config loaded");
+
+  const payload: BackupPayload = {
+    version: 2,
+    exportedAt: Date.now(),
+    deviceName: deviceName(),
+    settings: {
+      libraries: s.libraries,
+      playback: s.playback,
+      tmdbApiKey: s.tmdbApiKey,
+      thePornDbApiKey: s.thePornDbApiKey,
+      rcloneConfigContent: s.rcloneConfigContent,
+    },
+    mediaItems: s.mediaItems,
+    watchProgress: s.watchProgress,
+  };
+
+  s.setSyncState({ syncing: true, error: undefined });
+  try {
+    // mkdir is idempotent and cheap; rcat will not create parent folders.
+    await invoke("rclone_mkdir", {
+      configPath: s.rcloneConfigPath,
+      remotePath: remoteFolder.replace(/\/$/, ""),
+    }).catch(() => {});
+
+    const bytes = await invoke<number>("rclone_write_backup", {
+      configPath: s.rcloneConfigPath,
+      remotePath: backupPathFor(remoteFolder),
+      content: JSON.stringify(payload),
+    });
+
+    s.setSyncState({ syncing: false, lastSyncAt: Date.now() });
+    log.info("sync", `backup written to ${remoteFolder} (${bytes} bytes)`);
+    return bytes;
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    s.setSyncState({ syncing: false, error: msg });
+    throw e;
+  }
+}
+
+export type RestoreSummary = {
+  deviceName: string;
+  exportedAt: number;
+  itemsAdded: number;
+  progressUpdated: number;
+  librariesRestored: number;
+};
+
+/**
+ * Restore from a backup file.
+ *
+ * `remotePath` is the full path to the backup (so a user can pick an older
+ * file, or one written by a differently-named device).
+ */
+export async function restoreFromRemote(
+  remotePath: string,
+  options: { replaceLibraries?: boolean } = {}
+): Promise<RestoreSummary> {
+  const s = useAppStore.getState();
+  if (!s.rcloneConfigPath) throw new Error("No rclone config loaded");
+
+  s.setSyncState({ syncing: true, error: undefined });
+  try {
+    const raw = await invoke<string>("rclone_read_backup", {
+      configPath: s.rcloneConfigPath,
+      remotePath,
+    });
+
+    const backup = JSON.parse(raw) as BackupPayload;
+    if (!backup || typeof backup !== "object" || !backup.version) {
+      throw new Error("That file is not a RcloneFlix backup");
+    }
+
+    // Settings
+    const settings = backup.settings ?? ({} as BackupPayload["settings"]);
+    if (settings.tmdbApiKey) s.setTmdbApiKey(settings.tmdbApiKey);
+    if (settings.thePornDbApiKey) s.setThePornDbApiKey(settings.thePornDbApiKey);
+    if (settings.rcloneConfigContent) s.setRcloneConfigContent(settings.rcloneConfigContent);
+    if (settings.playback) s.setPlaybackSettings(settings.playback);
+
+    let librariesRestored = 0;
+    if (settings.libraries?.length) {
+      if (options.replaceLibraries) {
+        s.setLibraries(settings.libraries);
+        librariesRestored = settings.libraries.length;
+      } else {
+        // Add only libraries this device doesn't already have.
+        const known = new Set(s.libraries.map((l) => `${l.type}:${l.remotePaths.join("|")}`));
+        const additions = settings.libraries.filter(
+          (l) => !known.has(`${l.type}:${l.remotePaths.join("|")}`)
+        );
+        if (additions.length) s.setLibraries([...s.libraries, ...additions]);
+        librariesRestored = additions.length;
+      }
+    }
+
+    // Media items: add anything missing, leave local copies alone (they may
+    // carry metadata this backup predates).
+    const current = useAppStore.getState().mediaItems;
+    const incoming = Object.values(backup.mediaItems ?? {});
+    const additions = incoming.filter((i) => !current[i.id]);
+    if (additions.length) {
+      useAppStore.getState().bulkUpsertMediaItems(additions);
+      await persistItems(additions).catch(() => {});
+    }
+
+    // Watch progress: newest wins, which is what makes two devices converge.
+    const localProgress = useAppStore.getState().watchProgress;
+    let progressUpdated = 0;
+    for (const remote of Object.values(backup.watchProgress ?? {})) {
+      const local = localProgress[remote.itemId];
+      if (!local || (remote.lastWatchedAt ?? 0) > (local.lastWatchedAt ?? 0)) {
+        useAppStore.getState().updateWatchProgress(remote);
+        await persistProgress(remote).catch(() => {});
+        progressUpdated++;
+      }
+    }
+
+    useAppStore.getState().setSyncState({ syncing: false, lastSyncAt: Date.now() });
+    const summary: RestoreSummary = {
+      deviceName: backup.deviceName ?? "unknown",
+      exportedAt: backup.exportedAt ?? 0,
+      itemsAdded: additions.length,
+      progressUpdated,
+      librariesRestored,
+    };
+    log.info("sync", `restored from ${remotePath}: ${JSON.stringify(summary)}`);
+    return summary;
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    useAppStore.getState().setSyncState({ syncing: false, error: msg });
+    throw e;
+  }
+}

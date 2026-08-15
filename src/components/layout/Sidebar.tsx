@@ -20,7 +20,7 @@ const NAV_ITEMS = [
 
 export function Sidebar() {
   const {
-    libraries, adultSettings, scanState, googleAccount, resetConfig,
+    libraries, adultSettings, scanState, syncState, resetConfig,
   } = useAppStore();
   const navigate = useNavigate();
 
@@ -47,7 +47,7 @@ export function Sidebar() {
         <h1 className="font-display text-2xl text-accent tracking-widest">RCLONEFLIX</h1>
         {/* Sync indicator */}
         <div className="flex items-center gap-1.5 mt-1">
-          {googleAccount
+          {syncState.lastSyncAt
             ? <><Cloud size={10} className="text-teal" /><span className="text-teal font-body text-xs">Synced</span></>
             : <><CloudOff size={10} className="text-subtle" /><span className="text-subtle font-body text-xs">Local only</span></>}
         </div>

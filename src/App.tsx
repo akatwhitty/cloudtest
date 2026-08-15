@@ -3,6 +3,7 @@ import { Routes, Route, Navigate } from "react-router-dom";
 import { useAppStore } from "./store/appStore";
 import { scanAllLibraries } from "./lib/scanner";
 import { loadSecrets, startSecretSync } from "./lib/secrets";
+import { log } from "./lib/log";
 import { loadLibrary, startLibrarySync, pruneLegacyLocalStorage } from "./lib/libraryDb";
 import { SetupPage } from "./pages/SetupPage";
 import { AppShell } from "./components/layout/AppShell";
@@ -16,6 +17,9 @@ import { SettingsPage } from "./pages/SettingsPage";
 import { VideoPlayerPage } from "./pages/player/VideoPlayerPage";
 import { EpubReaderPage } from "./pages/player/EpubReaderPage";
 import { PdfReaderPage } from "./pages/player/PdfReaderPage";
+
+/** How stale the library may get before a launch triggers a rescan. */
+const AUTO_SCAN_INTERVAL_MS = 6 * 60 * 60 * 1000;
 
 export default function App() {
   const { setupComplete } = useAppStore();
@@ -43,10 +47,24 @@ export default function App() {
   // to rclone, so repeated launches are cheap.
   const hasAutoScanned = useRef(false);
   useEffect(() => {
-    if (secretsReady && setupComplete && !hasAutoScanned.current) {
-      hasAutoScanned.current = true;
-      scanAllLibraries().catch(() => {});
+    if (!secretsReady || !setupComplete || hasAutoScanned.current) return;
+    hasAutoScanned.current = true;
+
+    // Only rescan when the library is actually stale. A full pass over a large
+    // library costs a minute of listing plus a long metadata phase, and running
+    // it on every single launch made the app feel busy for no reason.
+    const { scanState, libraries } = useAppStore.getState();
+    if (libraries.length === 0) return;
+
+    const age = scanState.lastScanAt ? Date.now() - scanState.lastScanAt : Infinity;
+    if (age < AUTO_SCAN_INTERVAL_MS) {
+      log.info(
+        "scan",
+        `skipping startup scan — last run ${Math.round(age / 60000)} min ago`
+      );
+      return;
     }
+    scanAllLibraries().catch(() => {});
   }, [setupComplete, secretsReady]);
 
   if (!secretsReady) {

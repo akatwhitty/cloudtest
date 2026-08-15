@@ -4,6 +4,8 @@ import { Play, MoreVertical, Wrench, CheckCircle2, Clock } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import { type MediaItem, type WatchProgress } from "../../store/appStore";
 import { FixMatchModal } from "./FixMatchModal";
+import { AUDIO_EXTENSIONS } from "../../lib/mediaTypes";
+import { useArtwork } from "../../lib/artwork";
 
 type Props = {
   item: MediaItem;
@@ -41,6 +43,7 @@ export const MediaCard = memo(function MediaCard({ item, progress, onPlay, onFix
   const colorClass = PLACEHOLDER_COLORS[index % PLACEHOLDER_COLORS.length];
   const isLowConfidence = item.metadataConfidence === "low";
   const navigate = useNavigate();
+  const posterSrc = useArtwork(item.posterUrl);
 
   // Callers may supply their own handler; otherwise the card owns the modal so
   // the menu entry is never a dead end.
@@ -59,7 +62,7 @@ export const MediaCard = memo(function MediaCard({ item, progress, onPlay, onFix
       navigate("/play/epub", { state: { item: mediaItem } });
     } else if (ext === "pdf") {
       navigate("/play/pdf", { state: { item: mediaItem } });
-    } else if (["mp3","flac","aac","ogg","m4a","wav","opus","m4b"].includes(ext)) {
+    } else if (AUDIO_EXTENSIONS.includes(ext)) {
       window.dispatchEvent(new CustomEvent("rcloneflix:play-audio", {
         detail: { playlist: [mediaItem], playlistIndex: 0 },
       }));
@@ -80,9 +83,9 @@ export const MediaCard = memo(function MediaCard({ item, progress, onPlay, onFix
         className="relative rounded-xl overflow-hidden aspect-[2/3] cursor-pointer bg-panel border border-border hover:border-muted transition-all duration-300 hover:shadow-card-hover hover:scale-[1.03]"
         onClick={() => handlePlay(item)}
       >
-        {item.posterUrl && !imgError ? (
+        {posterSrc && !imgError ? (
           <img
-            src={item.posterUrl}
+            src={posterSrc}
             alt={item.title}
             className="w-full h-full object-cover"
             onError={() => setImgError(true)}

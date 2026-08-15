@@ -1,6 +1,6 @@
 # RcloneFlix: Known Bugs, Root Cause Analysis & Fix Documentation
 
-Authoritative record of identified bugs, their root causes, and resolution status for **RcloneFlix v0.4.0**.
+Authoritative record of identified bugs, their root causes, and resolution status for **RcloneFlix v0.5.0**.
 
 **Status values mean exactly what they say.** `RESOLVED` requires the fix to be present in
 committed code and verified — by `cargo check` / `tsc`, by grepping for the symbol the fix
@@ -297,5 +297,53 @@ switching, rclone bundling) that were never written, and the claims were believe
 * **Fix:** 18 Rust unit tests covering filename parsing, the year regression, the scan removal diff (including the multi-folder data-loss case and prefix collisions), path-component sanitisation, percent encoding, remote parsing and OAuth URL decoding. 8 Vitest tests covering audiobook/TV/music grouping and the in-progress selector. Both run in CI via `.github/workflows/test.yml` alongside `tsc --noEmit` and `cargo check`.
 * **Status:** `RESOLVED` (v0.4.0)
 
+
 ---
-*Document updated: 15 August 2026 — v0.4.0*
+
+### 33. Library Lists Rendered Every Item
+* **Symptom:** Opening a large library froze the UI.
+* **Root Cause:** `LibraryPage` and `MusicLibraryPage` mapped over the full filtered array, mounting one animated `MediaCard` per item. Tolerable at a few hundred; this library reached 15,495 music files, and an untagged collection collapses into a single "Unknown Album" of 14k rows.
+* **Fix:** `VirtualMediaGrid` and `VirtualTrackList` window their contents with `@tanstack/react-virtual`, using the page's existing scroller plus `scrollMargin` so headers and search still scroll normally. Render cost now tracks viewport size, not library size.
+* **Status:** `RESOLVED` (v0.5.0)
+
+---
+
+### 34. Audiobooks Played Only the First File
+* **Symptom:** A multi-part audiobook played chapter one and stopped.
+* **Root Cause:** `selectAudiobooks()` groups a book's files correctly, but every play path dispatched `playlist: [item]` — the single synthesised card, never the group. Flat one-file-per-book libraries were unaffected, which is why it looked intermittent.
+* **Fix:** `LibraryPage` keeps each card's track list and passes the whole group through `MediaCard`'s `onPlay`. Audio extensions moved to `lib/mediaTypes.ts` so the three play sites cannot drift apart again.
+* **Status:** `RESOLVED` (v0.5.0)
+
+---
+
+### 35. Full Rescan on Every Launch
+* **Symptom:** The app was busy scanning for a long time after every start.
+* **Fix:** The startup scan is gated on `lastScanAt` and only runs when the library is older than six hours; manual scans are unaffected.
+* **Status:** `RESOLVED` (v0.5.0)
+
+---
+
+### 36. Music Filed Under "Unknown Artist"
+* **Symptom:** 14,349 of 15,495 tracks had no artist or album, collapsing the entire music library into one unusable group.
+* **Root Cause:** Artist/album came only from a per-track MusicBrainz lookup. When matching failed — or before the metadata pass ran at all — nothing populated them, even though the folder layout (`Music/Artist/Album/Track.ext`) already held the answer.
+* **Fix:** `extractMusicInfo()` derives artist, album, track number and year from the path during discovery, with no network calls. MusicBrainz now only contributes artwork and ids and can no longer overwrite path-derived tags with a fuzzy match. Covered by 8 unit tests including nested folders, `Artist - Album (Year)` folders, catalogue ids and generic container folders.
+* **Status:** `RESOLVED` (v0.5.0)
+
+---
+
+### 37. Posters Refetched From the CDN on Every Render
+* **Symptom:** Scrolling issued thousands of live image requests; nothing displayed offline.
+* **Fix:** `commands/artwork.rs` caches images to the app cache dir keyed by a hash of the source URL, writing through a `.part` file so a partial download is never served. `useArtwork()` shows the cached copy when present, otherwise the remote URL, and queues a download with a concurrency cap of four. `assetProtocol.scope` gains `$APPCACHE/**` (still not `**`). Settings -> Sync shows cache size with a clear button.
+* **Status:** `RESOLVED` (v0.5.0)
+
+---
+
+### 38. Google Drive Sync Replaced With rclone Sync
+* **Symptom:** Cross-device sync required creating a Google Cloud project, an OAuth client and a consent screen before it could store a single byte — and the flow was fragile enough that it took three separate bug fixes to work at all (items 3, 11, 24).
+* **Fix:** Backup and restore now go through any configured rclone remote via `rclone rcat` / `rclone cat`, gzipped (`commands/rclone_sync.rs`). The user's rclone config already authenticates every remote they own, including Google Drive, so there is no OAuth, no client id and no consent screen. A setup step and a Settings panel browse the remote to pick a backup file. Restore **merges**: missing media is added, and watch progress keeps whichever side has the newer `lastWatchedAt`, so two machines converge rather than the last writer winning.
+* **Removed:** `lib/sync.ts`, `GoogleSignInStep.tsx` and the OAuth dependency for sync. `google.rs` remains for anyone who still wants Drive-specific auth, but nothing calls it.
+* **Supersedes:** items 22 (cosmetic encryption — backups are no longer encrypted with a guessable key; they live wherever the user's remote is) and 24 (rclone.conf materialisation — the config body travels in the backup and is restored to the store).
+* **Status:** `RESOLVED` (v0.5.0)
+
+---
+*Document updated: 15 August 2026 — v0.5.0*

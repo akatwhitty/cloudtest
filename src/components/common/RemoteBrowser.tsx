@@ -1,7 +1,7 @@
 import { useState, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
-  Folder, ChevronRight, X, Check, Loader2, AlertCircle, Home,
+  Folder, ChevronRight, X, Check, Loader2, AlertCircle, Home, FileArchive,
 } from "lucide-react";
 
 type RcloneListItem = {
@@ -18,6 +18,11 @@ type Props = {
   initialPath?: string; // full path e.g. "gdrive:/Movies" or "gdrive:"
   onSelect: (path: string) => void;
   onClose: () => void;
+  /** Show files too and let one be picked (used for choosing a backup). */
+  fileMode?: boolean;
+  /** Only offer files whose name matches, e.g. /\.json(\.gz)?$/ */
+  fileFilter?: RegExp;
+  selectLabel?: string;
 };
 
 function parseSegments(path?: string): string[] {
@@ -33,6 +38,9 @@ export function RemoteBrowser({
   initialPath,
   onSelect,
   onClose,
+  fileMode = false,
+  fileFilter,
+  selectLabel = "Select",
 }: Props) {
   const [segments, setSegments] = useState<string[]>(parseSegments(initialPath));
   const [items, setItems] = useState<RcloneListItem[]>([]);
@@ -53,10 +61,15 @@ export function RemoteBrowser({
       remotePath: currentPath,
     })
       .then((result) => {
-        if (!cancelled) {
-          setItems(result.filter((i) => i.is_dir));
-          setLoading(false);
-        }
+        if (cancelled) return;
+        setItems(
+          result.filter((i) => {
+            if (i.is_dir) return true;
+            if (!fileMode) return false;
+            return fileFilter ? fileFilter.test(i.name) : true;
+          })
+        );
+        setLoading(false);
       })
       .catch((e) => {
         if (!cancelled) {
@@ -65,7 +78,7 @@ export function RemoteBrowser({
         }
       });
     return () => { cancelled = true; };
-  }, [currentPath]);
+  }, [currentPath, fileMode, fileFilter]);
 
   const navigateInto = (name: string) => setSegments([...segments, name]);
   const navigateToIndex = (i: number) => setSegments(segments.slice(0, i + 1));
@@ -134,24 +147,38 @@ export function RemoteBrowser({
             </div>
           ) : items.length === 0 ? (
             <div className="flex items-center justify-center py-12">
-              <p className="text-subtle font-body text-sm">No subfolders here</p>
+              <p className="text-subtle font-body text-sm">Nothing here</p>
             </div>
           ) : (
             <div className="space-y-0.5">
               {items.map((item) => (
                 <button
                   key={item.name}
-                  onClick={() => navigateInto(item.name)}
+                  onClick={() =>
+                    item.is_dir
+                      ? navigateInto(item.name)
+                      : onSelect(`${currentPath.replace(/\/$/, "")}/${item.name}`)
+                  }
                   className="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg hover:bg-panel text-left transition-colors group"
                 >
-                  <Folder size={15} className="text-accent/60 flex-shrink-0" />
+                  {item.is_dir ? (
+                    <Folder size={15} className="text-accent/60 flex-shrink-0" />
+                  ) : (
+                    <FileArchive size={15} className="text-teal/70 flex-shrink-0" />
+                  )}
                   <span className="font-body text-sm text-text flex-1 truncate">
                     {item.name}
                   </span>
-                  <ChevronRight
-                    size={13}
-                    className="text-subtle opacity-0 group-hover:opacity-100 transition-opacity flex-shrink-0"
-                  />
+                  {item.is_dir ? (
+                    <ChevronRight
+                      size={13}
+                      className="text-subtle opacity-0 group-hover:opacity-100 transition-opacity flex-shrink-0"
+                    />
+                  ) : (
+                    <span className="text-subtle font-mono text-[10px] flex-shrink-0">
+                      {(item.size / 1024).toFixed(0)} KB
+                    </span>
+                  )}
                 </button>
               ))}
             </div>
@@ -171,7 +198,7 @@ export function RemoteBrowser({
             className="btn-primary flex items-center gap-1.5 text-sm py-2 px-4 flex-shrink-0"
           >
             <Check size={14} />
-            Select
+            {selectLabel}
           </button>
         </div>
       </div>

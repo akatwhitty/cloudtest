@@ -4,6 +4,7 @@ import { motion } from "framer-motion";
 import { ArrowLeft, Play, Star, Clock, Calendar, Tag, Wrench } from "lucide-react";
 import { useAppStore, type MediaItem } from "../../store/appStore";
 import { FixMatchModal } from "../../components/library/FixMatchModal";
+import { AUDIO_EXTENSIONS } from "../../lib/mediaTypes";
 
 export function MediaDetailPage() {
   const location = useLocation();
@@ -30,7 +31,7 @@ export function MediaDetailPage() {
       navigate("/play/epub", { state: { item } });
     } else if (ext === "pdf") {
       navigate("/play/pdf", { state: { item } });
-    } else if (["mp3","flac","aac","ogg","m4a","wav","opus","m4b"].includes(ext)) {
+    } else if (AUDIO_EXTENSIONS.includes(ext)) {
       window.dispatchEvent(new CustomEvent("rcloneflix:play-audio", {
         detail: { playlist: [item], playlistIndex: 0 },
       }));

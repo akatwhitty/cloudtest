@@ -1,4 +1,5 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, useRef, useEffect } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import { motion } from "framer-motion";
 import { ChevronLeft, Search, Music, Disc3, Clock } from "lucide-react";
 import {
@@ -31,6 +32,7 @@ function formatDuration(seconds: number | undefined) {
 
 export function MusicLibraryPage() {
   const { libraries, mediaItems, tmdbApiKey, thePornDbApiKey } = useAppStore();
+  const scrollRef = useRef<HTMLDivElement>(null);
   const [view, setView] = useState<View>("artists");
   const [selectedArtist, setSelectedArtist] = useState<MusicArtist | null>(null);
   const [selectedAlbum, setSelectedAlbum] = useState<MusicAlbum | null>(null);
@@ -154,7 +156,7 @@ export function MusicLibraryPage() {
   return (
     <div className="flex flex-col h-full">
       <ScanBar libraryId={library?.id} />
-      <div className="flex-1 overflow-y-auto">
+      <div ref={scrollRef} className="flex-1 overflow-y-auto">
         {/* Header */}
         <div className="px-8 pt-8 pb-4 flex items-end justify-between">
           <div>
@@ -298,14 +300,7 @@ export function MusicLibraryPage() {
                       <Clock size={11} />
                     </span>
                   </div>
-                  {filteredTracks.map((track, i) => (
-                    <TrackRow
-                      key={track.id}
-                      track={track}
-                      index={i}
-                      onClick={() => playTrack(i)}
-                    />
-                  ))}
+                  <VirtualTrackList tracks={filteredTracks} onPlay={playTrack} scrollRef={scrollRef} />
                 </div>
               </div>
             )}
@@ -426,5 +421,70 @@ function TrackRow({
         {formatDuration(track.duration)}
       </span>
     </motion.div>
+  );
+}
+
+/**
+ * Windowed track list.
+ *
+ * Album views are usually short, but a library whose tags never matched
+ * collapses into one enormous "Unknown Album" — 14k rows in this library —
+ * so the list has to be windowed rather than trusted to stay small.
+ */
+function VirtualTrackList({
+  tracks,
+  onPlay,
+  scrollRef,
+}: {
+  tracks: MediaItem[];
+  onPlay: (index: number) => void;
+  scrollRef: React.RefObject<HTMLDivElement | null>;
+}) {
+  const listRef = useRef<HTMLDivElement>(null);
+  const [scrollMargin, setScrollMargin] = useState(0);
+
+  useEffect(() => {
+    const el = listRef.current;
+    if (!el) return;
+    const measure = () => setScrollMargin(el.offsetTop);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [tracks.length]);
+
+  const ROW_HEIGHT = 44;
+  const virtualizer = useVirtualizer({
+    count: tracks.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => ROW_HEIGHT,
+    overscan: 12,
+    scrollMargin,
+  });
+
+  return (
+    <div ref={listRef}>
+      <div style={{ height: virtualizer.getTotalSize(), position: "relative", width: "100%" }}>
+        {virtualizer.getVirtualItems().map((row) => (
+          <div
+            key={row.key}
+            style={{
+              position: "absolute",
+              top: 0,
+              left: 0,
+              width: "100%",
+              height: ROW_HEIGHT,
+              transform: `translateY(${row.start - scrollMargin}px)`,
+            }}
+          >
+            <TrackRow
+              track={tracks[row.index]}
+              index={row.index}
+              onClick={() => onPlay(row.index)}
+            />
+          </div>
+        ))}
+      </div>
+    </div>
   );
 }
