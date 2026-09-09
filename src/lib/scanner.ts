@@ -110,32 +110,79 @@ async function safeFetchApi(
 
 // ─── Book & Audiobook Directory Helper ──────────────────────────────────────
 
-function extractBookInfo(
-  remotePath: string,
-  filename: string
-): { title: string; album: string; author?: string } {
-  const parts = remotePath.split("/").filter(Boolean);
-  const fileNameNoExt = filename.replace(/\.[^/.]+$/, "");
+const GENERIC_BOOK_FOLDERS = new Set([
+  "book", "books", "audiobook", "audiobooks", "audio", "ebook", "ebooks",
+  "epub", "epubs", "pdf", "pdfs", "misc", "other",
+]);
 
+export function extractBookInfo(
+  remotePath: string,
+  filename: string,
+  remoteRoots: string[] = []
+): { title: string; album?: string; author?: string; year?: number } {
+  const root =
+    remoteRoots.find((p) => remotePath.startsWith(p.replace(/\/$/, "") + "/")) ??
+    remoteRoots[0] ??
+    "";
+  const rel = root ? remotePath.slice(root.replace(/\/$/, "").length + 1) : remotePath;
+
+  const parts = rel.split("/").filter(Boolean);
+  parts.pop(); // drop the filename; folders only
+
+  while (parts.length > 0 && GENERIC_BOOK_FOLDERS.has(parts[0].toLowerCase())) {
+    parts.shift();
+  }
+
+  const fileNameNoExt = filename.replace(/\.[^/.]+$/, "");
   const cleanTitle = fileNameNoExt
     .replace(/^(\d+[\s._-]+|chapter[\s._-]+\d+[\s._-]*)/i, "")
     .replace(/\[.*?\]|\(.*?\)/g, "")
     .trim();
 
-  let album = cleanTitle || fileNameNoExt;
-  let author: string | undefined = undefined;
+  const title = cleanTitle || fileNameNoExt;
+  let album: string | undefined;
+  let author: string | undefined;
+  let year: number | undefined;
 
-  if (parts.length >= 3) {
-    album = parts[parts.length - 2];
-    author = parts[parts.length - 3];
-  } else if (parts.length === 2) {
-    album = parts[parts.length - 2];
+  if (parts.length >= 2) {
+    author = parts[parts.length - 2];
+    const albumFolder = parts[parts.length - 1];
+    const yMatch = albumFolder.match(/\((\d{4})\)$/);
+    if (yMatch) {
+      year = parseInt(yMatch[1], 10);
+      album = albumFolder.replace(/\s*\(\d{4}\)$/, "").trim();
+    } else {
+      album = albumFolder;
+    }
+  } else if (parts.length === 1) {
+    const folder = parts[0];
+    if (folder.includes(" - ")) {
+      const split = folder.split(" - ");
+      author = split[0].trim();
+      const rest = split.slice(1).join(" - ").trim();
+      const yMatch = rest.match(/\((\d{4})\)$/);
+      if (yMatch) {
+        year = parseInt(yMatch[1], 10);
+        album = rest.replace(/\s*\(\d{4}\)$/, "").trim();
+      } else {
+        album = rest;
+      }
+    } else {
+      const yMatch = folder.match(/\((\d{4})\)$/);
+      if (yMatch) {
+        year = parseInt(yMatch[1], 10);
+        album = folder.replace(/\s*\(\d{4}\)$/, "").trim();
+      } else {
+        album = folder;
+      }
+    }
   }
 
   return {
-    title: cleanTitle || fileNameNoExt,
+    title,
     album,
     author,
+    year,
   };
 }
 
@@ -224,6 +271,141 @@ export function extractMusicInfo(
 }
 
 // ─── Metadata fetchers (Guaranteed Safe) ────────────────────────────────────
+
+export async function fetchCinemetaMovie(
+  title: string,
+  year: number | undefined
+): Promise<Partial<MediaItem>> {
+  try {
+    const q = encodeURIComponent(title);
+    const resp = await safeFetchApi(
+      `https://v3-cinemeta.strem.io/catalog/movie/top/search=${q}.json`
+    );
+    if (!resp || !resp.ok) return {};
+    const data = await resp.json();
+    const metas: any[] = data.metas ?? [];
+    if (metas.length === 0) return {};
+
+    // Match year if provided, otherwise first result
+    let matched = metas[0];
+    if (year) {
+      const exact = metas.find((m) => {
+        const y = parseInt(String(m.releaseInfo || m.year || "").split("-")[0]);
+        return y === year;
+      });
+      if (exact) matched = exact;
+    }
+
+    if (!matched?.id) return {};
+
+    let fullMeta: any = matched;
+    try {
+      const detailResp = await safeFetchApi(
+        `https://v3-cinemeta.strem.io/meta/movie/${matched.id}.json`
+      );
+      if (detailResp && detailResp.ok) {
+        const detailData = await detailResp.json();
+        if (detailData?.meta) fullMeta = detailData.meta;
+      }
+    } catch {}
+
+    const rawYear = fullMeta.year || fullMeta.releaseInfo;
+    const resYear = rawYear ? parseInt(String(rawYear).split("-")[0]) : year;
+
+    return {
+      title: fullMeta.name ?? title,
+      year: isNaN(resYear as number) ? year : resYear,
+      posterUrl: fullMeta.poster,
+      backdropUrl: fullMeta.background,
+      overview: fullMeta.description,
+      rating: fullMeta.imdbRating ? parseFloat(fullMeta.imdbRating) : undefined,
+      metadataId: fullMeta.id,
+      metadataSource: "cinemeta" as const,
+      metadataConfidence: "high" as const,
+    };
+  } catch {
+    return {};
+  }
+}
+
+const cinemetaSeriesCache = new Map<string, any>();
+
+export async function fetchCinemetaTv(
+  showTitle: string,
+  season: number | undefined,
+  episode: number | undefined
+): Promise<Partial<MediaItem>> {
+  try {
+    const cacheKey = showTitle.trim().toLowerCase();
+    let meta = cinemetaSeriesCache.get(cacheKey);
+
+    if (!meta) {
+      const q = encodeURIComponent(showTitle);
+      const searchResp = await safeFetchApi(
+        `https://v3-cinemeta.strem.io/catalog/series/top/search=${q}.json`
+      );
+      if (!searchResp || !searchResp.ok) return {};
+      const searchData = await searchResp.json();
+      const series = searchData.metas?.[0];
+      if (!series?.id) return {};
+
+      const detailResp = await safeFetchApi(
+        `https://v3-cinemeta.strem.io/meta/series/${series.id}.json`
+      );
+      if (!detailResp || !detailResp.ok) return {};
+      const detailData = await detailResp.json();
+      meta = detailData?.meta;
+      if (!meta) return {};
+      cinemetaSeriesCache.set(cacheKey, meta);
+    }
+
+    const showPosterUrl = meta.poster;
+    const showBackdropUrl = meta.background;
+
+    let episodeTitle: string | undefined;
+    let thumbUrl: string | undefined;
+    let episodeOverview: string | undefined;
+    let episodeRating: number | undefined;
+
+    if (season !== undefined && episode !== undefined && Array.isArray(meta.videos)) {
+      const ep = meta.videos.find(
+        (v: any) =>
+          Number(v.season) === season &&
+          (Number(v.episode) === episode || Number(v.number) === episode)
+      );
+      if (ep) {
+        episodeTitle = ep.name || ep.title;
+        thumbUrl = ep.thumbnail;
+        episodeOverview = ep.overview || ep.description;
+        if (ep.rating) episodeRating = parseFloat(ep.rating);
+      }
+    }
+
+    const rawYear = meta.year || meta.releaseInfo;
+    const yearVal = rawYear ? parseInt(String(rawYear).split("-")[0]) : undefined;
+
+    return {
+      showTitle: meta.name ?? showTitle,
+      showId: meta.id,
+      showPosterUrl,
+      showBackdropUrl,
+      showOverview: meta.description,
+      posterUrl: thumbUrl ?? showPosterUrl,
+      backdropUrl: showBackdropUrl,
+      thumbUrl,
+      episodeTitle,
+      overview: episodeOverview || meta.description,
+      year: yearVal && !isNaN(yearVal) ? yearVal : undefined,
+      rating: episodeRating ?? (meta.imdbRating ? parseFloat(meta.imdbRating) : undefined),
+      metadataId: meta.id,
+      metadataSource: "cinemeta" as const,
+      metadataConfidence: "high" as const,
+    };
+  } catch {
+    return {};
+  }
+}
+
 
 async function fetchTmdbMovie(
   title: string,
@@ -461,21 +643,23 @@ async function processSingleFile(
     // Discovery pass: local parsing only, no network. Metadata is filled in
     // afterwards so a huge library cannot starve the ones behind it.
     if (library.type === "books" || library.type === "audiobooks") {
-      const bookInfo = extractBookInfo(file.remote_path, file.filename);
+      const bookInfo = extractBookInfo(file.remote_path, file.filename, library.remotePaths);
       baseItem.title = bookInfo.title;
       baseItem.album = bookInfo.album;
       baseItem.author = bookInfo.author;
       baseItem.artist = bookInfo.author;
+      if (bookInfo.year) baseItem.year = bookInfo.year;
     }
     return baseItem;
   }
 
   if (library.type === "books" || library.type === "audiobooks") {
-    const bookInfo = extractBookInfo(file.remote_path, file.filename);
+    const bookInfo = extractBookInfo(file.remote_path, file.filename, library.remotePaths);
     baseItem.title = bookInfo.title;
     baseItem.album = bookInfo.album;
     baseItem.author = bookInfo.author;
     baseItem.artist = bookInfo.author;
+    if (bookInfo.year) baseItem.year = bookInfo.year;
 
     if (!isQuotaExceeded) {
       meta = await fetchOpenLibrary(
@@ -485,15 +669,21 @@ async function processSingleFile(
     }
   } else if (!isQuotaExceeded) {
     try {
-      if (library.type === "movies" && apiKeys.tmdb) {
-        meta = await fetchTmdbMovie(parsed.title, parsed.year, apiKeys.tmdb);
-      } else if (library.type === "tv" && apiKeys.tmdb) {
-        meta = await fetchTmdbTv(
-          parsed.title,
-          parsed.season,
-          parsed.episode,
-          apiKeys.tmdb
-        );
+      if (library.type === "movies") {
+        meta = await fetchCinemetaMovie(parsed.title, parsed.year);
+        if (!meta.posterUrl && apiKeys.tmdb) {
+          meta = await fetchTmdbMovie(parsed.title, parsed.year, apiKeys.tmdb);
+        }
+      } else if (library.type === "tv") {
+        meta = await fetchCinemetaTv(parsed.title, parsed.season, parsed.episode);
+        if (!meta.showPosterUrl && !meta.posterUrl && apiKeys.tmdb) {
+          meta = await fetchTmdbTv(
+            parsed.title,
+            parsed.season,
+            parsed.episode,
+            apiKeys.tmdb
+          );
+        }
       } else if (library.type === "music") {
         // Only ask for artwork/ids; never let a fuzzy match clobber the
         // artist/album we already derived from the folder structure.

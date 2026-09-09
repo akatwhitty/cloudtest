@@ -1,7 +1,7 @@
 import { useMemo, useState, useRef, useEffect } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { motion } from "framer-motion";
-import { ChevronLeft, Search, Music, Disc3, Clock } from "lucide-react";
+import { ChevronLeft, Search, Music, Disc3, Clock, RefreshCw } from "lucide-react";
 import {
   useAppStore,
   selectMusicArtists,
@@ -31,7 +31,7 @@ function formatDuration(seconds: number | undefined) {
 }
 
 export function MusicLibraryPage() {
-  const { libraries, mediaItems, tmdbApiKey, thePornDbApiKey } = useAppStore();
+  const { libraries, mediaItems, tmdbApiKey, thePornDbApiKey, scanState } = useAppStore();
   const scrollRef = useRef<HTMLDivElement>(null);
   const [view, setView] = useState<View>("artists");
   const [selectedArtist, setSelectedArtist] = useState<MusicArtist | null>(null);
@@ -186,9 +186,14 @@ export function MusicLibraryPage() {
                   await scanLibrary(lib, { tmdb: tmdbApiKey, theporndb: thePornDbApiKey });
                 }
               }}
-              className="btn-secondary text-xs py-2 px-3"
+              disabled={scanState.status === "scanning"}
+              className="btn-secondary text-xs py-2 px-3 flex items-center gap-1.5 disabled:opacity-50"
             >
-              Scan Library
+              <RefreshCw
+                size={13}
+                className={scanState.status === "scanning" ? "animate-spin" : ""}
+              />
+              {scanState.status === "scanning" ? "Scanning…" : "Scan Library"}
             </button>
           )}
         </div>

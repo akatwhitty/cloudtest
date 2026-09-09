@@ -1,11 +1,22 @@
-import { describe, it, expect } from "vitest";
-import { extractMusicInfo } from "./scanner";
+import { describe, it, expect, vi, afterEach } from "vitest";
+import {
+  extractMusicInfo,
+  extractBookInfo,
+  fetchCinemetaMovie,
+  fetchCinemetaTv,
+} from "./scanner";
 
 const ROOTS = ["odrivecrypt:/Music"];
+const BOOK_ROOTS = ["odrivecrypt:/Books", "odrivecrypt:/Audiobooks"];
 
 function parse(path: string) {
   const filename = path.split("/").pop()!;
   return extractMusicInfo(path, filename, ROOTS);
+}
+
+function parseBook(path: string) {
+  const filename = path.split("/").pop()!;
+  return extractBookInfo(path, filename, BOOK_ROOTS);
 }
 
 describe("extractMusicInfo", () => {
@@ -73,3 +84,162 @@ describe("extractMusicInfo", () => {
     expect(r.title).toBe("Song About 1999");
   });
 });
+
+describe("extractBookInfo", () => {
+  it("leaves album undefined for a book directly in the library root to prevent root collapsing", () => {
+    const r = parseBook("odrivecrypt:/Books/1984.epub");
+    expect(r.title).toBe("1984");
+    expect(r.album).toBeUndefined();
+    expect(r.author).toBeUndefined();
+  });
+
+  it("extracts album name for chapter files in a book folder", () => {
+    const r = parseBook("odrivecrypt:/Audiobooks/Dune/01 - Chapter 1.mp3");
+    expect(r.album).toBe("Dune");
+    expect(r.title).toBe("Chapter 1");
+    expect(r.author).toBeUndefined();
+  });
+
+  it("extracts author, album, and year from nested author/book folders", () => {
+    const r = parseBook(
+      "odrivecrypt:/Audiobooks/Frank Herbert/Dune (1965)/01 - Chapter 1.mp3"
+    );
+    expect(r.author).toBe("Frank Herbert");
+    expect(r.album).toBe("Dune");
+    expect(r.year).toBe(1965);
+    expect(r.title).toBe("Chapter 1");
+  });
+
+  it("extracts author and album from an 'Author - Title (Year)' folder", () => {
+    const r = parseBook(
+      "odrivecrypt:/Books/George Orwell - Animal Farm (1945)/Animal Farm.epub"
+    );
+    expect(r.author).toBe("George Orwell");
+    expect(r.album).toBe("Animal Farm");
+    expect(r.year).toBe(1945);
+    expect(r.title).toBe("Animal Farm");
+  });
+
+  it("skips generic container folders for books", () => {
+    const r = parseBook(
+      "odrivecrypt:/Audiobooks/Audio/J.R.R. Tolkien/The Hobbit/01.m4a"
+    );
+    expect(r.author).toBe("J.R.R. Tolkien");
+    expect(r.album).toBe("The Hobbit");
+    expect(r.title).toBe("01");
+  });
+});
+
+describe("Cinemeta metadata fetching", () => {
+  const originalFetch = globalThis.fetch;
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  it("fetches movie metadata from Cinemeta and maps fields", async () => {
+    globalThis.fetch = vi.fn().mockImplementation(async (url: string) => {
+      if (url.includes("/catalog/movie/top/search=The%20Matrix.json")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            metas: [
+              {
+                id: "tt0133093",
+                name: "The Matrix",
+                poster: "https://images.metahub.space/poster/small/tt0133093/img",
+                releaseInfo: "1999",
+              },
+            ],
+          }),
+        } as Response;
+      }
+      if (url.includes("/meta/movie/tt0133093.json")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            meta: {
+              id: "tt0133093",
+              name: "The Matrix",
+              year: "1999",
+              description: "A computer hacker learns the truth.",
+              poster: "https://images.metahub.space/poster/small/tt0133093/img",
+              background: "https://images.metahub.space/background/medium/tt0133093/img",
+              imdbRating: "8.7",
+            },
+          }),
+        } as Response;
+      }
+      return { ok: false, status: 404 } as Response;
+    });
+
+    const meta = await fetchCinemetaMovie("The Matrix", 1999);
+    expect(meta.title).toBe("The Matrix");
+    expect(meta.year).toBe(1999);
+    expect(meta.rating).toBe(8.7);
+    expect(meta.posterUrl).toBe("https://images.metahub.space/poster/small/tt0133093/img");
+    expect(meta.backdropUrl).toBe("https://images.metahub.space/background/medium/tt0133093/img");
+    expect(meta.metadataSource).toBe("cinemeta");
+  });
+
+  it("fetches TV series and episode metadata from Cinemeta", async () => {
+    globalThis.fetch = vi.fn().mockImplementation(async (url: string) => {
+      if (url.includes("/catalog/series/top/search=Breaking%20Bad.json")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            metas: [
+              {
+                id: "tt0903747",
+                name: "Breaking Bad",
+                poster: "https://images.metahub.space/poster/series.jpg",
+                releaseInfo: "2008-2013",
+              },
+            ],
+          }),
+        } as Response;
+      }
+      if (url.includes("/meta/series/tt0903747.json")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            meta: {
+              id: "tt0903747",
+              name: "Breaking Bad",
+              description: "A chemistry teacher turns to cooking meth.",
+              poster: "https://images.metahub.space/poster/series.jpg",
+              background: "https://images.metahub.space/background/series.jpg",
+              imdbRating: "9.5",
+              videos: [
+                {
+                  id: "tt0903747:1:1",
+                  name: "Pilot",
+                  season: 1,
+                  episode: 1,
+                  thumbnail: "https://episodes.metahub.space/tt0903747/1/1/w780.jpg",
+                  overview: "The pilot episode.",
+                  rating: "7.7",
+                },
+              ],
+            },
+          }),
+        } as Response;
+      }
+      return { ok: false, status: 404 } as Response;
+    });
+
+    const meta = await fetchCinemetaTv("Breaking Bad", 1, 1);
+    expect(meta.showTitle).toBe("Breaking Bad");
+    expect(meta.episodeTitle).toBe("Pilot");
+    expect(meta.posterUrl).toBe("https://episodes.metahub.space/tt0903747/1/1/w780.jpg");
+    expect(meta.showPosterUrl).toBe("https://images.metahub.space/poster/series.jpg");
+    expect(meta.rating).toBe(7.7);
+    expect(meta.metadataSource).toBe("cinemeta");
+  });
+});
+
+

@@ -14,7 +14,7 @@ type SearchResult = {
   year?: number;
   posterUrl?: string;
   overview?: string;
-  source: "tmdb" | "musicbrainz" | "openlibrary";
+  source: "cinemeta" | "tmdb" | "musicbrainz" | "openlibrary";
 };
 
 export function FixMatchModal({ item, onClose }: Props) {
@@ -32,10 +32,58 @@ export function FixMatchModal({ item, onClose }: Props) {
     try {
       const found: SearchResult[] = [];
 
-      if ((item.libraryType === "movies" || item.libraryType === "tv" || item.libraryType === "adult") && tmdbApiKey) {
-        const type = item.libraryType === "tv" ? "tv" : "movie";
+      if (item.libraryType === "movies" || item.libraryType === "tv") {
+        const type = item.libraryType === "tv" ? "series" : "movie";
+        try {
+          const res = await fetch(
+            `https://v3-cinemeta.strem.io/catalog/${type}/top/search=${encodeURIComponent(query)}.json`
+          );
+          if (res.ok) {
+            const data = await res.json();
+            (data.metas ?? []).slice(0, 8).forEach((m: Record<string, unknown>) => {
+              const rawYear = (m.year as string) || (m.releaseInfo as string);
+              const y = rawYear ? parseInt(String(rawYear).split("-")[0]) : undefined;
+              found.push({
+                id: (m.id as string) || "",
+                title: (m.name as string) ?? query,
+                year: isNaN(y as number) ? undefined : y,
+                posterUrl: m.poster as string | undefined,
+                overview: m.description as string | undefined,
+                source: "cinemeta",
+              });
+            });
+          }
+        } catch {}
+
+        if (found.length === 0 && tmdbApiKey) {
+          const tmdbType = item.libraryType === "tv" ? "tv" : "movie";
+          const res = await fetch(
+            `https://api.themoviedb.org/3/search/${tmdbType}?query=${encodeURIComponent(query)}&language=en-US&page=1`,
+            { headers: { Authorization: `Bearer ${tmdbApiKey}` } }
+          );
+          if (res.ok) {
+            const data = await res.json();
+            (data.results ?? []).slice(0, 8).forEach((r: Record<string, unknown>) => {
+              found.push({
+                id: String(r.id),
+                title: (r.title as string) ?? (r.name as string) ?? query,
+                year: r.release_date
+                  ? parseInt((r.release_date as string).split("-")[0])
+                  : r.first_air_date
+                  ? parseInt((r.first_air_date as string).split("-")[0])
+                  : undefined,
+                posterUrl: r.poster_path
+                  ? `https://image.tmdb.org/t/p/w92${r.poster_path}`
+                  : undefined,
+                overview: r.overview as string,
+                source: "tmdb",
+              });
+            });
+          }
+        }
+      } else if (item.libraryType === "adult" && tmdbApiKey) {
         const res = await fetch(
-          `https://api.themoviedb.org/3/search/${type}?query=${encodeURIComponent(query)}&language=en-US&page=1`,
+          `https://api.themoviedb.org/3/search/movie?query=${encodeURIComponent(query)}&language=en-US&page=1`,
           { headers: { Authorization: `Bearer ${tmdbApiKey}` } }
         );
         if (res.ok) {
@@ -43,15 +91,9 @@ export function FixMatchModal({ item, onClose }: Props) {
           (data.results ?? []).slice(0, 8).forEach((r: Record<string, unknown>) => {
             found.push({
               id: String(r.id),
-              title: (r.title as string) ?? (r.name as string) ?? query,
-              year: r.release_date
-                ? parseInt((r.release_date as string).split("-")[0])
-                : r.first_air_date
-                ? parseInt((r.first_air_date as string).split("-")[0])
-                : undefined,
-              posterUrl: r.poster_path
-                ? `https://image.tmdb.org/t/p/w92${r.poster_path}`
-                : undefined,
+              title: (r.title as string) ?? query,
+              year: r.release_date ? parseInt((r.release_date as string).split("-")[0]) : undefined,
+              posterUrl: r.poster_path ? `https://image.tmdb.org/t/p/w92${r.poster_path}` : undefined,
               overview: r.overview as string,
               source: "tmdb",
             });

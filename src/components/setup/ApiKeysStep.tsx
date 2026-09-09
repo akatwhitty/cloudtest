@@ -82,7 +82,7 @@ export function ApiKeysStep({ onNext, onBack }: Props) {
   const { tmdbApiKey, thePornDbApiKey, setTmdbApiKey, setThePornDbApiKey } =
     useAppStore();
 
-  const canProceed = tmdbApiKey.trim().length > 0;
+  const canProceed = true;
 
   return (
     <motion.div
@@ -97,20 +97,19 @@ export function ApiKeysStep({ onNext, onBack }: Props) {
           API KEYS
         </h2>
         <p className="text-subtle font-body text-sm leading-relaxed">
-          Some metadata providers need a free API key. These are stored
-          encrypted on your device and never shared.
+          RcloneFlix uses free, open metadata sources by default. You can optionally
+          provide personal API keys for additional fallback providers.
         </p>
       </div>
 
       <div className="space-y-6 mb-8">
         <ApiKeyField
-          label="TMDB — Movies & TV Shows"
+          label="TMDB — Movies & TV Shows (Optional Fallback)"
           value={tmdbApiKey}
           onChange={setTmdbApiKey}
           placeholder="eyJhbGciOiJIUzI1NiJ9..."
           helpUrl="https://www.themoviedb.org/settings/api"
-          helpText="Used for movie and TV show posters, descriptions, ratings, and cast info. Free signup required."
-          required
+          helpText="Stremio Cinemeta provides free movie and TV metadata automatically. TMDB is only queried as an optional fallback."
         />
 
         <div className="border-t border-border" />
@@ -129,8 +128,8 @@ export function ApiKeysStep({ onNext, onBack }: Props) {
       <div className="bg-panel border border-border rounded-xl p-4 mb-8">
         <p className="text-subtle text-xs font-body leading-relaxed">
           <span className="text-teal font-semibold">No key needed:</span>{" "}
-          MusicBrainz (music), Open Library (books), and Audnexus (audiobooks)
-          are fully open APIs built into RcloneFlix — they just work.
+          Stremio Cinemeta (movies & TV), MusicBrainz (music), and Open Library
+          (books) are fully open APIs built into RcloneFlix — they work out of the box with no account required.
         </p>
       </div>
 

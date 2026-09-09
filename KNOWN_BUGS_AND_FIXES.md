@@ -37,11 +37,20 @@ switching, rclone bundling) that were never written, and the claims were believe
 19. [Audiobook Folder Parsing & Grouping](#19-audiobook-folder-parsing--grouping)
 20. [Settings Library Path Editing](#20-settings-library-path-editing)
 
-**Still open**
-21. [localStorage as the Media Database](#21-localstorage-as-the-media-database)
-22. [Drive Backup Encryption is Cosmetic](#22-drive-backup-encryption-is-cosmetic)
-23. [No OAuth State Parameter](#23-no-oauth-state-parameter)
-24. [Restore Does Not Materialise rclone.conf](#24-restore-does-not-materialise-rcloneconf)
+**Resolved in v0.5.0**
+33. [Library Lists Rendered Every Item](#33-library-lists-rendered-every-item)
+34. [Audiobooks Played Only the First File](#34-audiobooks-played-only-the-first-file)
+35. [Full Rescan on Every Launch](#35-full-rescan-on-every-launch)
+36. [Music Filed Under "Unknown Artist"](#36-music-filed-under-unknown-artist)
+37. [Posters Refetched From the CDN on Every Render](#37-posters-refetched-from-the-cdn-on-every-render)
+38. [Google Drive Sync Replaced With rclone Sync](#38-google-drive-sync-replaced-with-rclone-sync)
+39. [Book/Audiobook Root-Folder Collapsing & OpenLibrary Clashing](#39-bookaudiobook-root-folder-collapsing--openlibrary-clashing)
+40. [Stremio Cinemeta as Primary Metadata Engine for Movies & TV](#40-stremio-cinemeta-as-primary-metadata-engine-for-movies--tv)
+41. [Player Unmount Progress Drop & VLC Fallback Position Reset](#41-player-unmount-progress-drop--vlc-fallback-position-reset)
+
+**Historical / Superseded**
+* Items 21, 22, 24 superseded by items 30 and 38.
+* Item 23 (OAuth State Parameter) remains open in legacy `google.rs` but is uncalled since sync switched to rclone.
 
 ---
 
@@ -346,4 +355,27 @@ switching, rclone bundling) that were never written, and the claims were believe
 * **Status:** `RESOLVED` (v0.5.0)
 
 ---
+
+### 39. Book/Audiobook Root-Folder Collapsing & OpenLibrary Clashing
+* **Symptom:** Loose books or audiobooks stored directly in the library root (e.g. `remote:Books/1984.epub`) collapsed into a single card titled "Books", and only the first book in the library was accessible. OpenLibrary searches for loose files were queried with the folder name ("Books") instead of the book title.
+* **Root Cause:** `extractBookInfo` split `remotePath` on `/` without scoping to the library root folder. For items with two components (`["remote:Books", "1984.epub"]`), `parts[parts.length - 2]` resolved to the library root itself, setting `item.album = "remote:Books"`. `selectAudiobooks` then grouped all loose books into one entry sharing that album key.
+* **Fix:** `extractBookInfo` now strips the matching library root prefix, drops generic container folders (`books`, `audiobooks`, `ebooks`, etc.), and properly leaves `album` undefined for root files while extracting author and year from nested folder structures (`Author/Title (Year)` or `Author - Title`).
+* **Status:** `RESOLVED` (v0.5.0)
+
+---
+
+### 40. Stremio Cinemeta as Primary Metadata Engine for Movies & TV
+* **Symptom:** Movies and TV shows had no metadata unless the user registered for a TMDB API key and bearer token. TV episode scans made a separate HTTP request for each individual episode, easily exhausting rate limits and slowing down discovery.
+* **Fix:** Integrated Stremio's free, keyless Cinemeta API (`v3-cinemeta.strem.io`) as the primary metadata engine for movies and TV series, with TMDB preserved as an optional fallback. TV series queries cache full series metadata in-memory, batching episode lookups so a 100-episode show requires only a single series query instead of 100+ requests. Updated CSP in `tauri.conf.json` (`connect-src` and `img-src` for Metahub and Cinemeta domains), `FixMatchModal.tsx`, `ApiKeysStep.tsx` (TMDB key is now optional), and `SettingsPage.tsx`.
+* **Status:** `RESOLVED` (v0.5.0)
+
+---
+
+### 41. Player Unmount Progress Drop & VLC Fallback Position Reset
+* **Symptom:** Leaving the video player without clicking the explicit "Back" button (such as through keyboard shortcuts, browser navigation, or route changes) dropped any watch progress accumulated since the previous 10-second timer tick. Falling back to native VLC on `<video>` decode errors reset playback back to the initial start position rather than where playback was interrupted.
+* **Fix:** The progress interval effect now persists current playback progress on unmount if duration is valid. `startVlcPlayback()` passes `currentTimeRef.current` if playback had progressed beyond 5 seconds. Added `ArrowUp`/`ArrowDown` volume control (±5%) and standard `J`/`L` seek hotkeys.
+* **Status:** `RESOLVED` (v0.5.0)
+
+---
 *Document updated: 15 August 2026 — v0.5.0*
+

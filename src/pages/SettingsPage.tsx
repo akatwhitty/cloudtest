@@ -531,7 +531,9 @@ export function SettingsPage() {
 
             <div className="space-y-4">
               <div>
-                <label className="text-sm font-heading font-medium text-white mb-1.5 block">TMDB API Key (Bearer Token)</label>
+                <label className="text-sm font-heading font-medium text-white mb-1.5 block">
+                  TMDB API Key (Optional Fallback)
+                </label>
                 <input
                   type="password"
                   value={tmdbInput}
@@ -539,6 +541,9 @@ export function SettingsPage() {
                   placeholder="eyJhbGciOiJIUzI1NiJ9..."
                   className="input-field font-mono text-xs"
                 />
+                <p className="text-xs text-subtle mt-1">
+                  Stremio Cinemeta provides free movie and TV metadata automatically. TMDB is only queried if Cinemeta has no match.
+                </p>
               </div>
 
               <div>

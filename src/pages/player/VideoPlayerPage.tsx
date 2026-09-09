@@ -182,11 +182,13 @@ export function VideoPlayerPage() {
     if (!src || vlcStartedRef.current) return;
     vlcStartedRef.current = true;
     try {
+      const currentSec = currentTimeRef.current;
+      const startMs = currentSec > 5 ? Math.round(currentSec * 1000) : src.startMs;
       await invoke("open_media", {
         configPath: rcloneConfigPath,
         remoteRoot: src.remoteRoot,
         filePath: src.relPath,
-        startMs: src.startMs,
+        startMs,
       });
       setUseHtml5Video(false);
       setStreamUrl(null);
@@ -365,6 +367,17 @@ export function VideoPlayerPage() {
     }, 10000);
     return () => {
       if (progressTimerRef.current) clearInterval(progressTimerRef.current);
+      const pos = currentTimeRef.current;
+      const dur = durationRef.current;
+      if (dur > 0) {
+        updateWatchProgress({
+          itemId: item.id,
+          position: pos,
+          duration: dur,
+          completed: pos / dur > 0.9,
+          lastWatchedAt: Date.now(),
+        });
+      }
     };
   }, [item?.id]);
 
@@ -490,12 +503,24 @@ export function VideoPlayerPage() {
           togglePlay();
           break;
         case "ArrowRight":
+        case "l":
+        case "L":
           e.preventDefault();
           skipBy(10);
           break;
         case "ArrowLeft":
+        case "j":
+        case "J":
           e.preventDefault();
           skipBy(-10);
+          break;
+        case "ArrowUp":
+          e.preventDefault();
+          setVolume(Math.min(1, Math.round((psRef.current.volume + 0.05) * 100) / 100), false);
+          break;
+        case "ArrowDown":
+          e.preventDefault();
+          setVolume(Math.max(0, Math.round((psRef.current.volume - 0.05) * 100) / 100), false);
           break;
         case "f":
         case "F":

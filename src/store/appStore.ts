@@ -33,7 +33,7 @@ export type MediaItem = {
   genres?: string[];
   duration?: number;
   metadataId?: string;
-  metadataSource?: "tmdb" | "musicbrainz" | "openlibrary" | "audnexus" | "theporndb" | "manual";
+  metadataSource?: "cinemeta" | "tmdb" | "musicbrainz" | "openlibrary" | "audnexus" | "theporndb" | "manual";
   metadataConfidence?: "high" | "low" | "manual";
   addedAt: number;
   lastScannedAt: number;
