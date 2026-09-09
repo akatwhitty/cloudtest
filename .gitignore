@@ -17,3 +17,4 @@ src-tauri/gen/
 # Bundled rclone binary (76 MB) — referenced by tauri.conf.json "resources".
 # Fetch before building: see SETUP.md "Fetching the bundled rclone binary".
 src-tauri/rclone
+*.deb
