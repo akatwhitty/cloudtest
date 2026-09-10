@@ -46,8 +46,8 @@ export function SetupPage() {
   };
 
   return (
-    <div className="min-h-screen bg-void flex items-center justify-center p-6">
-      <div className="w-full max-w-2xl">
+    <div className="h-screen max-h-screen overflow-y-auto bg-void flex flex-col items-center px-6">
+      <div className="w-full max-w-2xl my-auto py-10">
         {/* Progress indicator */}
         <div className="flex justify-center mb-10">
           <SetupSteps

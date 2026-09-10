@@ -128,7 +128,7 @@ export function RcloneConfigStep({ onNext, onBack }: Props) {
             : "#1E2535",
           backgroundColor: isDragOver ? "rgba(232,160,32,0.04)" : "transparent",
         }}
-        className="border-2 border-dashed rounded-xl p-10 flex flex-col items-center gap-4 transition-colors mb-6 cursor-pointer"
+        className={`border-2 border-dashed rounded-xl ${state === "success" ? "p-5" : "p-10"} flex flex-col items-center gap-4 transition-all mb-6 cursor-pointer`}
         onClick={state !== "loading" ? handlePickFile : undefined}
       >
         <AnimatePresence mode="wait">
@@ -174,9 +174,9 @@ export function RcloneConfigStep({ onNext, onBack }: Props) {
               key="success"
               initial={{ opacity: 0, scale: 0.8 }}
               animate={{ opacity: 1, scale: 1 }}
-              className="flex flex-col items-center gap-3"
+              className="flex flex-col items-center gap-2"
             >
-              <CheckCircle2 size={40} className="text-teal" />
+              <CheckCircle2 size={36} className="text-teal" />
               <div className="text-center">
                 <p className="text-bright font-body font-semibold">
                   Config loaded successfully
@@ -202,7 +202,7 @@ export function RcloneConfigStep({ onNext, onBack }: Props) {
             <p className="text-subtle font-body text-xs uppercase tracking-widest mb-3">
               Found {remotes.length} remote{remotes.length !== 1 ? "s" : ""}
             </p>
-            <div className="space-y-2">
+            <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
               {remotes.map((remote, i) => (
                 <motion.div
                   key={remote.name}
@@ -226,7 +226,7 @@ export function RcloneConfigStep({ onNext, onBack }: Props) {
       </AnimatePresence>
 
       {/* Navigation */}
-      <div className="flex gap-3 justify-between">
+      <div className="flex gap-3 justify-between pt-4 mt-2 sticky bottom-0 bg-void/95 backdrop-blur-sm z-10 border-t border-border/40">
         <button onClick={onBack} className="btn-ghost">
           Back
         </button>
