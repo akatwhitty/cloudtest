@@ -1,7 +1,7 @@
 import { useMemo, useState, useRef, useEffect } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { motion } from "framer-motion";
-import { ChevronLeft, Search, Music, Disc3, Clock, RefreshCw } from "lucide-react";
+import { ChevronLeft, Search, Music, Disc3, Clock, RefreshCw, Play } from "lucide-react";
 import {
   useAppStore,
   selectMusicArtists,
@@ -11,6 +11,8 @@ import {
 } from "../../store/appStore";
 import { ScanBar } from "../../components/common/ScanBar";
 import { scanLibrary } from "../../lib/scanner";
+import { useArtwork } from "../../lib/artwork";
+import { FixMatchModal } from "../../components/library/FixMatchModal";
 
 type View = "artists" | "albums" | "tracks";
 
@@ -37,6 +39,7 @@ export function MusicLibraryPage() {
   const [selectedArtist, setSelectedArtist] = useState<MusicArtist | null>(null);
   const [selectedAlbum, setSelectedAlbum] = useState<MusicAlbum | null>(null);
   const [search, setSearch] = useState("");
+  const [fixMatchTarget, setFixMatchTarget] = useState<MediaItem | null>(null);
 
   const musicLibraries = useMemo(
     () => libraries.filter((l) => l.type === "music"),
@@ -276,50 +279,105 @@ export function MusicLibraryPage() {
             {/* Track list */}
             {view === "tracks" && selectedAlbum && (
               <div className="pb-12 max-w-2xl">
-                {/* Album header with art */}
-                <div className="flex gap-5 mb-8">
-                  <div className="w-32 h-32 rounded-xl overflow-hidden bg-panel border border-border flex-shrink-0">
-                    {selectedAlbum.posterUrl ? (
-                      <img src={selectedAlbum.posterUrl} alt={selectedAlbum.name} className="w-full h-full object-cover" />
-                    ) : (
-                      <div className={`w-full h-full bg-gradient-to-br ${PALETTE[0]} flex items-center justify-center`}>
-                        <Disc3 size={40} className="text-white/40" />
-                      </div>
-                    )}
+                {/* Album header with art & actions */}
+                <div className="flex flex-col sm:flex-row gap-6 mb-8 items-start sm:items-end">
+                  <div className="w-36 h-36 rounded-2xl overflow-hidden bg-panel border border-border shadow-xl flex-shrink-0">
+                    <AlbumHeaderCover posterUrl={selectedAlbum.posterUrl} name={selectedAlbum.name} />
                   </div>
-                  <div className="flex flex-col justify-end">
+                  <div className="flex-1 min-w-0">
                     <p className="text-subtle font-body text-xs uppercase tracking-widest mb-1">Album</p>
-                    <h2 className="text-bright font-display text-2xl leading-tight">{selectedAlbum.name}</h2>
-                    <p className="text-subtle font-body text-sm mt-1">{selectedAlbum.artistName}</p>
-                    {selectedAlbum.year && <p className="text-subtle font-body text-xs mt-0.5">{selectedAlbum.year}</p>}
+                    <h2 className="text-bright font-display text-3xl leading-tight truncate">{selectedAlbum.name}</h2>
+                    <p className="text-text font-body text-base mt-1 font-medium">{selectedAlbum.artistName}</p>
+                    <div className="flex items-center gap-3 text-subtle font-body text-xs mt-1.5">
+                      {selectedAlbum.year && <span>{selectedAlbum.year}</span>}
+                      {selectedAlbum.year && <span>•</span>}
+                      <span>{selectedAlbum.tracks.length} {selectedAlbum.tracks.length === 1 ? "track" : "tracks"}</span>
+                    </div>
+
+                    <div className="flex items-center gap-3 mt-4">
+                      <button
+                        onClick={() => playTrack(0)}
+                        className="btn-primary text-xs py-2 px-4 flex items-center gap-2"
+                      >
+                        <Play size={14} className="fill-current" />
+                        Play Album
+                      </button>
+                      {selectedAlbum.tracks[0] && (
+                        <button
+                          onClick={() => setFixMatchTarget(selectedAlbum.tracks[0])}
+                          className="btn-secondary text-xs py-2 px-3 flex items-center gap-1.5"
+                          title="Search correct artist, album art, and metadata"
+                        >
+                          <Search size={13} />
+                          Fix Match
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </div>
 
                 {/* Track list */}
                 <div className="space-y-1">
                   {/* Header row */}
-                  <div className="grid grid-cols-[32px_1fr_64px] gap-3 px-3 pb-2 border-b border-border">
+                  <div className="grid grid-cols-[36px_1fr_auto_60px] gap-3 px-3 pb-2 border-b border-border">
                     <span className="text-subtle font-body text-xs text-right">#</span>
                     <span className="text-subtle font-body text-xs">Title</span>
+                    <span className="w-5"></span>
                     <span className="text-subtle font-body text-xs text-right flex items-center justify-end gap-1">
                       <Clock size={11} />
                     </span>
                   </div>
-                  <VirtualTrackList tracks={filteredTracks} onPlay={playTrack} scrollRef={scrollRef} />
+                  <VirtualTrackList
+                    tracks={filteredTracks}
+                    onPlay={playTrack}
+                    onFixMatch={(track) => setFixMatchTarget(track)}
+                    scrollRef={scrollRef}
+                  />
                 </div>
               </div>
             )}
           </div>
         )}
       </div>
+
+      {fixMatchTarget && (
+        <FixMatchModal
+          item={fixMatchTarget}
+          onClose={() => setFixMatchTarget(null)}
+        />
+      )}
     </div>
   );
 }
 
 // ── Sub-components ─────────────────────────────────────────────────────────────
 
+function AlbumHeaderCover({ posterUrl, name }: { posterUrl?: string; name: string }) {
+  const [imgErr, setImgErr] = useState(false);
+  const posterSrc = useArtwork(posterUrl);
+
+  if (posterSrc && !imgErr) {
+    return (
+      <img
+        src={posterSrc}
+        alt={name}
+        className="w-full h-full object-cover"
+        onError={() => setImgErr(true)}
+      />
+    );
+  }
+
+  return (
+    <div className={`w-full h-full bg-gradient-to-br ${PALETTE[0]} flex items-center justify-center`}>
+      <Disc3 size={48} className="text-white/40" />
+    </div>
+  );
+}
+
 function ArtistCard({ artist, index, onClick }: { artist: MusicArtist; index: number; onClick: () => void }) {
   const [imgErr, setImgErr] = useState(false);
+  const posterSrc = useArtwork(artist.posterUrl);
+
   return (
     <motion.div
       initial={{ opacity: 0, y: 12 }}
@@ -331,9 +389,9 @@ function ArtistCard({ artist, index, onClick }: { artist: MusicArtist; index: nu
       {/* Round avatar for artists */}
       <div className="relative rounded-full overflow-hidden aspect-square bg-panel border border-border
         hover:border-muted hover:scale-[1.03] hover:shadow-card-hover transition-all duration-300">
-        {artist.posterUrl && !imgErr ? (
+        {posterSrc && !imgErr ? (
           <img
-            src={artist.posterUrl}
+            src={posterSrc}
             alt={artist.name}
             className="w-full h-full object-cover"
             onError={() => setImgErr(true)}
@@ -357,6 +415,8 @@ function ArtistCard({ artist, index, onClick }: { artist: MusicArtist; index: nu
 
 function AlbumCard({ album, index, onClick }: { album: MusicAlbum; index: number; onClick: () => void }) {
   const [imgErr, setImgErr] = useState(false);
+  const posterSrc = useArtwork(album.posterUrl);
+
   return (
     <motion.div
       initial={{ opacity: 0, y: 12 }}
@@ -367,9 +427,9 @@ function AlbumCard({ album, index, onClick }: { album: MusicAlbum; index: number
     >
       <div className="relative rounded-xl overflow-hidden aspect-square bg-panel border border-border
         hover:border-muted hover:scale-[1.03] hover:shadow-card-hover transition-all duration-300">
-        {album.posterUrl && !imgErr ? (
+        {posterSrc && !imgErr ? (
           <img
-            src={album.posterUrl}
+            src={posterSrc}
             alt={album.name}
             className="w-full h-full object-cover"
             onError={() => setImgErr(true)}
@@ -397,10 +457,12 @@ function TrackRow({
   track,
   index,
   onClick,
+  onFixMatch,
 }: {
   track: MediaItem;
   index: number;
   onClick: () => void;
+  onFixMatch?: (track: MediaItem) => void;
 }) {
   return (
     <motion.div
@@ -408,41 +470,51 @@ function TrackRow({
       animate={{ opacity: 1 }}
       transition={{ delay: Math.min(index * 0.02, 0.3) }}
       onClick={onClick}
-      className="grid grid-cols-[32px_1fr_64px] gap-3 px-3 py-2 rounded-lg
-        hover:bg-panel cursor-pointer group transition-colors"
+      className="grid grid-cols-[36px_1fr_auto_60px] gap-3 px-3 py-2.5 rounded-lg
+        hover:bg-panel cursor-pointer group transition-colors items-center"
     >
-      <span className="text-subtle font-body text-sm text-right self-center">
-        {track.trackNumber ?? index + 1}
-      </span>
-      <div className="min-w-0 self-center">
-        <p className="text-text font-body text-sm truncate group-hover:text-accent transition-colors">
+      <div className="text-subtle font-body text-sm text-right flex items-center justify-end">
+        <span className="group-hover:hidden">{track.trackNumber ?? index + 1}</span>
+        <Play size={13} className="hidden group-hover:inline text-accent fill-current" />
+      </div>
+      <div className="min-w-0">
+        <p className="text-text font-body text-sm truncate group-hover:text-accent transition-colors font-medium">
           {track.title}
         </p>
         {track.artist && (
           <p className="text-subtle font-body text-xs truncate">{track.artist}</p>
         )}
       </div>
-      <span className="text-subtle font-body text-xs text-right self-center">
+      <div className="opacity-0 group-hover:opacity-100 transition-opacity">
+        {onFixMatch && (
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              onFixMatch(track);
+            }}
+            title="Fix track match"
+            className="p-1 rounded text-subtle hover:text-text hover:bg-surface/50 transition-colors"
+          >
+            <Search size={13} />
+          </button>
+        )}
+      </div>
+      <span className="text-subtle font-body text-xs text-right">
         {formatDuration(track.duration)}
       </span>
     </motion.div>
   );
 }
 
-/**
- * Windowed track list.
- *
- * Album views are usually short, but a library whose tags never matched
- * collapses into one enormous "Unknown Album" — 14k rows in this library —
- * so the list has to be windowed rather than trusted to stay small.
- */
 function VirtualTrackList({
   tracks,
   onPlay,
+  onFixMatch,
   scrollRef,
 }: {
   tracks: MediaItem[];
   onPlay: (index: number) => void;
+  onFixMatch?: (track: MediaItem) => void;
   scrollRef: React.RefObject<HTMLDivElement | null>;
 }) {
   const listRef = useRef<HTMLDivElement>(null);
@@ -458,7 +530,7 @@ function VirtualTrackList({
     return () => observer.disconnect();
   }, [tracks.length]);
 
-  const ROW_HEIGHT = 44;
+  const ROW_HEIGHT = 48;
   const virtualizer = useVirtualizer({
     count: tracks.length,
     getScrollElement: () => scrollRef.current,
@@ -486,6 +558,7 @@ function VirtualTrackList({
               track={tracks[row.index]}
               index={row.index}
               onClick={() => onPlay(row.index)}
+              onFixMatch={onFixMatch}
             />
           </div>
         ))}

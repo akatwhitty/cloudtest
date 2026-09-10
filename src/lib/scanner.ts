@@ -509,13 +509,200 @@ async function fetchTmdbTv(
   }
 }
 
-async function fetchMusicBrainz(title: string): Promise<Partial<MediaItem>> {
+/** In-memory cache for album metadata so tracks in the same album share 1 network request. */
+export const musicAlbumCache = new Map<string, Partial<MediaItem>>();
+
+export function clearMusicAlbumCache() {
+  musicAlbumCache.clear();
+}
+
+export async function fetchMusicMetadata(
+  artist?: string,
+  album?: string,
+  title?: string
+): Promise<Partial<MediaItem>> {
+  const cleanArtist = (artist ?? "").trim();
+  const cleanAlbum = (album ?? "").trim();
+  const cleanTitle = (title ?? "").trim();
+
+  // 1. Album cache check
+  const albumKey =
+    cleanArtist && cleanAlbum
+      ? `${cleanArtist.toLowerCase()}:::${cleanAlbum.toLowerCase()}`
+      : null;
+
+  if (albumKey && musicAlbumCache.has(albumKey)) {
+    const cached = musicAlbumCache.get(albumKey)!;
+    return { ...cached };
+  }
+
+  // 2. Primary: iTunes Search API
+  try {
+    // 2A. Search for Album if both artist and album are available
+    if (cleanArtist && cleanAlbum) {
+      const itunesAlbumUrl = `https://itunes.apple.com/search?term=${encodeURIComponent(`${cleanArtist} ${cleanAlbum}`)}&entity=album&limit=1`;
+      const resp = await safeFetchApi(itunesAlbumUrl);
+      if (resp && resp.ok) {
+        const data = await resp.json();
+        const col = data.results?.[0];
+        if (col && (col.collectionName || col.artistName)) {
+          const rawPoster = col.artworkUrl100 as string | undefined;
+          const posterUrl = rawPoster
+            ? rawPoster.replace(/\/\d+x\d+bb\./, "/600x600bb.")
+            : undefined;
+          const year = col.releaseDate
+            ? parseInt(col.releaseDate.split("-")[0])
+            : undefined;
+          const meta: Partial<MediaItem> = {
+            posterUrl,
+            year,
+            genres: col.primaryGenreName ? [col.primaryGenreName] : undefined,
+            artist: col.artistName || cleanArtist,
+            album: col.collectionName || cleanAlbum,
+            metadataId: String(col.collectionId),
+            metadataSource: "itunes" as const,
+            metadataConfidence: "high" as const,
+          };
+          if (albumKey) musicAlbumCache.set(albumKey, meta);
+          return meta;
+        }
+      }
+    }
+
+    // 2B. Search for Song/Track (if no album match or album is missing)
+    const songQuery = cleanArtist ? `${cleanArtist} ${cleanTitle}` : cleanTitle;
+    if (songQuery.trim()) {
+      const itunesSongUrl = `https://itunes.apple.com/search?term=${encodeURIComponent(songQuery)}&media=music&entity=song&limit=1`;
+      const resp = await safeFetchApi(itunesSongUrl);
+      if (resp && resp.ok) {
+        const data = await resp.json();
+        const trk = data.results?.[0];
+        if (trk) {
+          const rawPoster = trk.artworkUrl100 as string | undefined;
+          const posterUrl = rawPoster
+            ? rawPoster.replace(/\/\d+x\d+bb\./, "/600x600bb.")
+            : undefined;
+          const year = trk.releaseDate
+            ? parseInt(trk.releaseDate.split("-")[0])
+            : undefined;
+          const duration = trk.trackTimeMillis
+            ? Math.round(trk.trackTimeMillis / 1000)
+            : undefined;
+          const meta: Partial<MediaItem> = {
+            posterUrl,
+            year,
+            duration,
+            genres: trk.primaryGenreName ? [trk.primaryGenreName] : undefined,
+            artist: trk.artistName || cleanArtist,
+            album: trk.collectionName || cleanAlbum,
+            trackNumber: trk.trackNumber,
+            metadataId: String(trk.trackId),
+            metadataSource: "itunes" as const,
+            metadataConfidence: "high" as const,
+          };
+          if (albumKey && posterUrl && !musicAlbumCache.has(albumKey)) {
+            musicAlbumCache.set(albumKey, {
+              posterUrl,
+              year,
+              genres: meta.genres,
+              artist: meta.artist,
+              album: meta.album,
+              metadataSource: "itunes" as const,
+              metadataConfidence: "high" as const,
+            });
+          }
+          return meta;
+        }
+      }
+    }
+  } catch {}
+
+  // 3. Secondary: Deezer Search API
+  try {
+    if (cleanArtist && cleanAlbum) {
+      const deezerAlbumUrl = `https://api.deezer.com/search/album?q=${encodeURIComponent(`${cleanArtist} ${cleanAlbum}`)}&limit=1`;
+      const resp = await safeFetchApi(deezerAlbumUrl);
+      if (resp && resp.ok) {
+        const data = await resp.json();
+        const alb = data.data?.[0];
+        if (alb) {
+          const posterUrl = alb.cover_xl || alb.cover_big || alb.cover_medium;
+          const meta: Partial<MediaItem> = {
+            posterUrl,
+            artist: alb.artist?.name || cleanArtist,
+            album: alb.title || cleanAlbum,
+            metadataId: String(alb.id),
+            metadataSource: "deezer" as const,
+            metadataConfidence: "high" as const,
+          };
+          if (albumKey) musicAlbumCache.set(albumKey, meta);
+          return meta;
+        }
+      }
+    }
+
+    const deezerTrackQuery = cleanArtist ? `${cleanArtist} ${cleanTitle}` : cleanTitle;
+    if (deezerTrackQuery.trim()) {
+      const deezerTrackUrl = `https://api.deezer.com/search?q=${encodeURIComponent(deezerTrackQuery)}&limit=1`;
+      const resp = await safeFetchApi(deezerTrackUrl);
+      if (resp && resp.ok) {
+        const data = await resp.json();
+        const trk = data.data?.[0];
+        if (trk) {
+          const posterUrl =
+            trk.album?.cover_xl || trk.album?.cover_big || trk.album?.cover_medium;
+          const meta: Partial<MediaItem> = {
+            posterUrl,
+            duration: trk.duration,
+            artist: trk.artist?.name || cleanArtist,
+            album: trk.album?.title || cleanAlbum,
+            metadataId: String(trk.id),
+            metadataSource: "deezer" as const,
+            metadataConfidence: "high" as const,
+          };
+          if (albumKey && posterUrl && !musicAlbumCache.has(albumKey)) {
+            musicAlbumCache.set(albumKey, {
+              posterUrl,
+              artist: meta.artist,
+              album: meta.album,
+              metadataSource: "deezer" as const,
+              metadataConfidence: "high" as const,
+            });
+          }
+          return meta;
+        }
+      }
+    }
+  } catch {}
+
+  // 4. Tertiary Fallback: MusicBrainz
+  try {
+    const mbQuery = cleanArtist && cleanTitle
+      ? `artist:${cleanArtist} AND recording:${cleanTitle}`
+      : cleanTitle
+      ? `recording:${cleanTitle}`
+      : "";
+    if (mbQuery) {
+      const mbMeta = await fetchMusicBrainz(mbQuery);
+      if (mbMeta.posterUrl || mbMeta.metadataId) {
+        if (albumKey && mbMeta.posterUrl) {
+          musicAlbumCache.set(albumKey, mbMeta);
+        }
+        return mbMeta;
+      }
+    }
+  } catch {}
+
+  return {};
+}
+
+export async function fetchMusicBrainz(title: string): Promise<Partial<MediaItem>> {
   try {
     const resp = await safeFetchApi(
       `https://musicbrainz.org/ws/2/recording?query=${encodeURIComponent(title)}&limit=1&fmt=json`,
       {
         headers: {
-          "User-Agent": "RcloneFlix/0.1 (https://github.com/Ashim3000/rcloneflix)",
+          "User-Agent": "RcloneFlix/0.5.2 (https://github.com/Ashim3000/rcloneflix)",
         },
       }
     );
@@ -534,6 +721,7 @@ async function fetchMusicBrainz(title: string): Promise<Partial<MediaItem>> {
         if (caaResp && caaResp.ok) {
           const caaData = await caaResp.json();
           posterUrl =
+            caaData.images?.[0]?.thumbnails?.["500"] ??
             caaData.images?.[0]?.thumbnails?.["250"] ??
             caaData.images?.[0]?.thumbnails?.small ??
             caaData.images?.[0]?.image;
@@ -627,7 +815,7 @@ async function processSingleFile(
   };
 
   // Path-derived music tags are free and reliable; apply them always so the
-  // library is organised even before (or without) a MusicBrainz match.
+  // library is organised even before (or without) an online match.
   if (library.type === "music") {
     const info = extractMusicInfo(file.remote_path, file.filename, library.remotePaths);
     baseItem.title = info.title;
@@ -661,13 +849,11 @@ async function processSingleFile(
     baseItem.artist = bookInfo.author;
     if (bookInfo.year) baseItem.year = bookInfo.year;
 
-    if (!isQuotaExceeded) {
-      meta = await fetchOpenLibrary(
-        bookInfo.album || bookInfo.title,
-        bookInfo.author
-      );
-    }
-  } else if (!isQuotaExceeded) {
+    meta = await fetchOpenLibrary(
+      bookInfo.album || bookInfo.title,
+      bookInfo.author
+    );
+  } else {
     try {
       if (library.type === "movies") {
         meta = await fetchCinemetaMovie(parsed.title, parsed.year);
@@ -685,16 +871,22 @@ async function processSingleFile(
           );
         }
       } else if (library.type === "music") {
-        // Only ask for artwork/ids; never let a fuzzy match clobber the
-        // artist/album we already derived from the folder structure.
-        const mb = await fetchMusicBrainz(baseItem.title);
+        const musicMeta = await fetchMusicMetadata(
+          baseItem.artist,
+          baseItem.album,
+          baseItem.title
+        );
         meta = {
-          posterUrl: mb.posterUrl,
-          metadataId: mb.metadataId,
-          metadataSource: mb.metadataSource,
-          metadataConfidence: mb.posterUrl ? mb.metadataConfidence : undefined,
-          artist: baseItem.artist ?? mb.artist,
-          album: baseItem.album ?? mb.album,
+          posterUrl: musicMeta.posterUrl,
+          duration: musicMeta.duration ?? baseItem.duration,
+          year: baseItem.year ?? musicMeta.year,
+          genres: musicMeta.genres,
+          metadataId: musicMeta.metadataId,
+          metadataSource: musicMeta.metadataSource,
+          metadataConfidence: musicMeta.posterUrl ? "high" : "low",
+          artist: baseItem.artist ?? musicMeta.artist,
+          album: baseItem.album ?? musicMeta.album,
+          trackNumber: baseItem.trackNumber ?? musicMeta.trackNumber,
         };
       } else if (library.type === "adult" && apiKeys.theporndb) {
         const resp = await safeFetchApi(
@@ -939,6 +1131,8 @@ async function runFullScan() {
 
   const apiKeys = { tmdb: tmdbApiKey, theporndb: thePornDbApiKey };
   const failed: string[] = [];
+  throttledHosts.clear();
+  clearMusicAlbumCache();
   log.info("scan", `full scan of ${libraries.length} libraries`);
 
   // Phase 1: discover files everywhere before fetching any metadata.

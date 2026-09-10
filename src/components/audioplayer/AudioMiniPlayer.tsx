@@ -6,6 +6,7 @@ import {
 } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { useAppStore, type MediaItem } from "../../store/appStore";
+import { useArtwork } from "../../lib/artwork";
 
 type Props = {
   playlist: MediaItem[];
@@ -15,6 +16,9 @@ type Props = {
 
 export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, onClose }: Props) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const prefetchAudioRef = useRef<HTMLAudioElement | null>(null);
+  const prefetchTrackIdRef = useRef<string | null>(null);
+  const prefetchUrlRef = useRef<string | null>(null);
   const { rcloneConfigPath, libraries, updateWatchProgress, watchProgress } = useAppStore();
 
   const [currentIndex, setCurrentIndex] = useState(initialIndex);
@@ -28,6 +32,7 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, onClose
   const [error, setError] = useState<string | null>(null);
 
   const currentTrack = playlist[currentIndex] ?? null;
+  const posterSrc = useArtwork(currentTrack?.posterUrl);
 
   // Stream URL fetcher via rclone HTTP daemon (instant streaming)
   const getStreamUrlForTrack = useCallback(
@@ -54,7 +59,48 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, onClose
     [rcloneConfigPath, libraries]
   );
 
-  // Global unmount cleanup: STOP playback immediately when closed
+  // Prefetch helper for the next track in the playlist
+  const prefetchNextTrack = useCallback(
+    (track: MediaItem | undefined) => {
+      if (!track) {
+        if (prefetchAudioRef.current) {
+          prefetchAudioRef.current.pause();
+          prefetchAudioRef.current.src = "";
+          prefetchAudioRef.current = null;
+        }
+        prefetchTrackIdRef.current = null;
+        prefetchUrlRef.current = null;
+        return;
+      }
+
+      // Avoid re-fetching if already prefetching this track
+      if (prefetchTrackIdRef.current === track.id) return;
+
+      prefetchTrackIdRef.current = track.id;
+
+      getStreamUrlForTrack(track)
+        .then((url) => {
+          if (prefetchTrackIdRef.current !== track.id) return;
+          prefetchUrlRef.current = url;
+
+          if (!prefetchAudioRef.current) {
+            prefetchAudioRef.current = new Audio();
+          }
+          const pAudio = prefetchAudioRef.current;
+          pAudio.preload = "auto";
+          pAudio.src = url;
+          pAudio.load();
+        })
+        .catch((err) => {
+          console.warn("Next-track prefetch error:", err);
+          prefetchTrackIdRef.current = null;
+          prefetchUrlRef.current = null;
+        });
+    },
+    [getStreamUrlForTrack]
+  );
+
+  // Global unmount cleanup: STOP active & prefetch playback immediately when closed
   useEffect(() => {
     return () => {
       if (audioRef.current) {
@@ -62,6 +108,13 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, onClose
         audioRef.current.src = "";
         audioRef.current = null;
       }
+      if (prefetchAudioRef.current) {
+        prefetchAudioRef.current.pause();
+        prefetchAudioRef.current.src = "";
+        prefetchAudioRef.current = null;
+      }
+      prefetchTrackIdRef.current = null;
+      prefetchUrlRef.current = null;
     };
   }, []);
 
@@ -70,43 +123,34 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, onClose
     if (!currentTrack) return;
 
     let mounted = true;
-
-    // Reuse or create single HTMLAudioElement instance
-    if (!audioRef.current) {
-      audioRef.current = new Audio();
-    }
-    const audio = audioRef.current;
-    audio.pause();
-
-    setLoading(true);
-    setCurrentTime(0);
-    setDuration(0);
-    setError(null);
+    const nextTrack = playlist[currentIndex + 1];
 
     const saved = watchProgress[currentTrack.id];
     const initialPos = saved?.position ?? 0;
 
-    // Attach event listeners directly to the persistent audio element
+    // Attach event listeners directly to the active audio element
     const onTimeUpdate = () => {
-      if (mounted) setCurrentTime(audio.currentTime);
+      if (mounted && audioRef.current) setCurrentTime(audioRef.current.currentTime);
     };
     const onLoadedMetadata = () => {
-      if (!mounted) return;
-      setDuration(audio.duration);
-      if (initialPos > 5 && initialPos < audio.duration - 5) {
-        audio.currentTime = initialPos;
+      if (!mounted || !audioRef.current) return;
+      setDuration(audioRef.current.duration);
+      if (initialPos > 5 && initialPos < audioRef.current.duration - 5) {
+        audioRef.current.currentTime = initialPos;
       }
     };
     const onEnded = () => {
       if (!mounted) return;
       setPlaying(false);
-      updateWatchProgress({
-        itemId: currentTrack.id,
-        position: audio.duration,
-        duration: audio.duration,
-        completed: true,
-        lastWatchedAt: Date.now(),
-      });
+      if (audioRef.current) {
+        updateWatchProgress({
+          itemId: currentTrack.id,
+          position: audioRef.current.duration,
+          duration: audioRef.current.duration,
+          completed: true,
+          lastWatchedAt: Date.now(),
+        });
+      }
       if (currentIndex < playlist.length - 1) {
         setCurrentIndex((i) => i + 1);
       }
@@ -119,6 +163,75 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, onClose
       setLoading(false);
       setPlaying(false);
     };
+
+    // Check if this track was already preloaded by the background prefetcher
+    const isPreloaded =
+      prefetchAudioRef.current &&
+      prefetchTrackIdRef.current === currentTrack.id &&
+      prefetchUrlRef.current;
+
+    if (isPreloaded && prefetchAudioRef.current) {
+      // Swap active audio element with preloaded one immediately!
+      const oldAudio = audioRef.current;
+      if (oldAudio) {
+        oldAudio.pause();
+        oldAudio.src = "";
+      }
+
+      const audio = prefetchAudioRef.current;
+      audioRef.current = audio;
+      prefetchAudioRef.current = null;
+      prefetchTrackIdRef.current = null;
+      const preloadedUrl = prefetchUrlRef.current!;
+      prefetchUrlRef.current = null;
+
+      setCurrentUrl(preloadedUrl);
+      setLoading(false);
+      setError(null);
+      setCurrentTime(0);
+      setDuration(audio.duration || 0);
+
+      audio.addEventListener("timeupdate", onTimeUpdate);
+      audio.addEventListener("loadedmetadata", onLoadedMetadata);
+      audio.addEventListener("ended", onEnded);
+      audio.addEventListener("error", onError);
+
+      audio.volume = muted ? 0 : volume;
+      audio
+        .play()
+        .then(() => {
+          if (mounted) setPlaying(true);
+        })
+        .catch((err) => {
+          if (mounted) {
+            console.warn("Autoplay error or blocked on preloaded track:", err);
+            setLoading(false);
+          }
+        });
+
+      // Warm up the NEXT track in background
+      prefetchNextTrack(nextTrack);
+
+      return () => {
+        mounted = false;
+        audio.removeEventListener("timeupdate", onTimeUpdate);
+        audio.removeEventListener("loadedmetadata", onLoadedMetadata);
+        audio.removeEventListener("ended", onEnded);
+        audio.removeEventListener("error", onError);
+      };
+    }
+
+    // Normal path (first track or non-preloaded track jump)
+    if (!audioRef.current) {
+      audioRef.current = new Audio();
+    }
+    const audio = audioRef.current;
+    audio.pause();
+
+    setLoading(true);
+    setCurrentTime(0);
+    setDuration(0);
+    setError(null);
 
     audio.addEventListener("timeupdate", onTimeUpdate);
     audio.addEventListener("loadedmetadata", onLoadedMetadata);
@@ -146,6 +259,9 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, onClose
               setLoading(false);
             }
           });
+
+        // Current track has started streaming; start prefetching the next track!
+        prefetchNextTrack(nextTrack);
       })
       .catch((e) => {
         if (!mounted) return;
@@ -161,7 +277,7 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, onClose
       audio.removeEventListener("ended", onEnded);
       audio.removeEventListener("error", onError);
     };
-  }, [currentIndex, currentTrack?.id]);
+  }, [currentIndex, currentTrack?.id, getStreamUrlForTrack, prefetchNextTrack, playlist]);
 
   // Periodic progress persistence
   useEffect(() => {
@@ -231,8 +347,8 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, onClose
         {/* Track Info */}
         <div className="flex items-center gap-4 min-w-0 w-64">
           <div className="w-12 h-12 rounded-lg bg-white/10 flex items-center justify-center overflow-hidden flex-shrink-0 border border-white/10">
-            {currentTrack.posterUrl ? (
-              <img src={currentTrack.posterUrl} alt={currentTrack.title} className="w-full h-full object-cover" />
+            {posterSrc ? (
+              <img src={posterSrc} alt={currentTrack.title} className="w-full h-full object-cover" />
             ) : (
               <Disc size={24} className="text-accent animate-spin-slow" />
             )}

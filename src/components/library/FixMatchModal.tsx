@@ -11,15 +11,27 @@ type Props = {
 type SearchResult = {
   id: string;
   title: string;
+  artist?: string;
+  album?: string;
   year?: number;
+  duration?: number;
+  genres?: string[];
   posterUrl?: string;
   overview?: string;
-  source: "cinemeta" | "tmdb" | "musicbrainz" | "openlibrary";
+  source: "cinemeta" | "tmdb" | "musicbrainz" | "openlibrary" | "itunes" | "deezer";
 };
 
 export function FixMatchModal({ item, onClose }: Props) {
   const { tmdbApiKey, updateItemMetadata } = useAppStore();
-  const [query, setQuery] = useState(item.title);
+  const initialQuery =
+    item.libraryType === "music"
+      ? item.album
+        ? `${item.artist ? item.artist + " " : ""}${item.album}`
+        : item.artist
+        ? `${item.artist} ${item.title}`
+        : item.title
+      : item.title;
+  const [query, setQuery] = useState(initialQuery);
   const [results, setResults] = useState<SearchResult[]>([]);
   const [loading, setLoading] = useState(false);
   const [selected, setSelected] = useState<string | null>(null);
@@ -120,22 +132,79 @@ export function FixMatchModal({ item, onClose }: Props) {
           });
         }
       } else if (item.libraryType === "music") {
-        const res = await fetch(
-          `https://musicbrainz.org/ws/2/recording?query=${encodeURIComponent(query)}&limit=8&fmt=json`,
-          { headers: { "User-Agent": "RcloneFlix/0.1 (rcloneflix@example.com)" } }
-        );
-        if (res.ok) {
-          const data = await res.json();
-          (data.recordings ?? []).forEach((r: Record<string, unknown>) => {
-            const credits = r["artist-credit"] as Array<Record<string, unknown>> | undefined;
-            found.push({
-              id: r.id as string,
-              title: r.title as string,
-              year: undefined,
-              overview: credits?.map((c) => c.name).join(", "),
-              source: "musicbrainz",
+        // Query iTunes first (fast, comprehensive, includes 600x600 artwork)
+        try {
+          const itunesRes = await fetch(
+            `https://itunes.apple.com/search?term=${encodeURIComponent(query)}&media=music&limit=10`
+          );
+          if (itunesRes.ok) {
+            const data = await itunesRes.json();
+            (data.results ?? []).forEach((r: any) => {
+              const rawPoster = r.artworkUrl100 as string | undefined;
+              const poster = rawPoster ? rawPoster.replace(/\/\d+x\d+bb\./, "/600x600bb.") : undefined;
+              const y = r.releaseDate ? parseInt(r.releaseDate.split("-")[0]) : undefined;
+              const isCollection = r.wrapperType === "collection";
+              found.push({
+                id: String(r.trackId || r.collectionId),
+                title: isCollection ? r.collectionName : (r.trackName ?? r.collectionName ?? query),
+                artist: r.artistName,
+                album: r.collectionName,
+                year: isNaN(y as number) ? undefined : y,
+                duration: r.trackTimeMillis ? Math.round(r.trackTimeMillis / 1000) : undefined,
+                genres: r.primaryGenreName ? [r.primaryGenreName] : undefined,
+                posterUrl: poster,
+                overview: `${r.artistName ?? ""}${r.collectionName ? ` • ${r.collectionName}` : ""}${r.primaryGenreName ? ` (${r.primaryGenreName})` : ""}`,
+                source: "itunes",
+              });
             });
-          });
+          }
+        } catch {}
+
+        // Deezer fallback if iTunes had no results
+        if (found.length === 0) {
+          try {
+            const deezerRes = await fetch(
+              `https://api.deezer.com/search?q=${encodeURIComponent(query)}&limit=10`
+            );
+            if (deezerRes.ok) {
+              const data = await deezerRes.json();
+              (data.data ?? []).forEach((r: any) => {
+                found.push({
+                  id: String(r.id),
+                  title: r.title ?? query,
+                  artist: r.artist?.name,
+                  album: r.album?.title,
+                  duration: r.duration,
+                  posterUrl: r.album?.cover_xl || r.album?.cover_big || r.album?.cover_medium,
+                  overview: `${r.artist?.name ?? ""}${r.album?.title ? ` • ${r.album.title}` : ""}`,
+                  source: "deezer",
+                });
+              });
+            }
+          } catch {}
+        }
+
+        // MusicBrainz fallback if both returned empty
+        if (found.length === 0) {
+          try {
+            const res = await fetch(
+              `https://musicbrainz.org/ws/2/recording?query=${encodeURIComponent(query)}&limit=8&fmt=json`,
+              { headers: { "User-Agent": "RcloneFlix/0.5.2 (https://github.com/Ashim3000/rcloneflix)" } }
+            );
+            if (res.ok) {
+              const data = await res.json();
+              (data.recordings ?? []).forEach((r: Record<string, unknown>) => {
+                const credits = r["artist-credit"] as Array<Record<string, unknown>> | undefined;
+                found.push({
+                  id: r.id as string,
+                  title: r.title as string,
+                  year: undefined,
+                  overview: credits?.map((c) => c.name).join(", "),
+                  source: "musicbrainz",
+                });
+              });
+            }
+          } catch {}
         }
       }
 
@@ -149,13 +218,41 @@ export function FixMatchModal({ item, onClose }: Props) {
     setSelected(result.id);
     updateItemMetadata(item.id, {
       title: result.title,
-      year: result.year,
+      artist: result.artist ?? item.artist,
+      album: result.album ?? item.album,
+      duration: result.duration ?? item.duration,
+      genres: result.genres ?? item.genres,
+      year: result.year ?? item.year,
       posterUrl: result.posterUrl,
       overview: result.overview,
       metadataId: result.id,
       metadataSource: result.source,
       metadataConfidence: "manual",
     });
+
+    // If this item belongs to an album, propagate artwork & artist to sibling tracks
+    if (item.libraryType === "music" && item.album && result.posterUrl) {
+      const allItems = useAppStore.getState().mediaItems;
+      const updates: MediaItem[] = [];
+      for (const other of Object.values(allItems)) {
+        if (
+          other.libraryId === item.libraryId &&
+          other.album === item.album &&
+          other.id !== item.id
+        ) {
+          updates.push({
+            ...other,
+            posterUrl: other.posterUrl || result.posterUrl,
+            artist: other.artist || result.artist,
+            year: other.year || result.year,
+          });
+        }
+      }
+      if (updates.length > 0) {
+        useAppStore.getState().bulkUpsertMediaItems(updates);
+      }
+    }
+
     setTimeout(onClose, 600);
   };
 

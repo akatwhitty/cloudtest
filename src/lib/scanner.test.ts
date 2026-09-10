@@ -1,9 +1,12 @@
-import { describe, it, expect, vi, afterEach } from "vitest";
+import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 import {
   extractMusicInfo,
   extractBookInfo,
   fetchCinemetaMovie,
   fetchCinemetaTv,
+  fetchMusicMetadata,
+  clearMusicAlbumCache,
+  musicAlbumCache,
 } from "./scanner";
 
 const ROOTS = ["odrivecrypt:/Music"];
@@ -241,5 +244,125 @@ describe("Cinemeta metadata fetching", () => {
     expect(meta.metadataSource).toBe("cinemeta");
   });
 });
+
+describe("Music metadata fetching", () => {
+  const originalFetch = globalThis.fetch;
+
+  beforeEach(() => {
+    clearMusicAlbumCache();
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    clearMusicAlbumCache();
+  });
+
+  it("fetches album metadata from iTunes and scales artwork to 600x600", async () => {
+    globalThis.fetch = vi.fn().mockImplementation(async (url: string) => {
+      if (url.includes("itunes.apple.com") && url.includes("entity=album")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            resultCount: 1,
+            results: [
+              {
+                wrapperType: "collection",
+                collectionType: "Album",
+                collectionId: 1097861387,
+                artistName: "Radiohead",
+                collectionName: "OK Computer",
+                artworkUrl100:
+                  "https://is1-ssl.mzstatic.com/image/thumb/Music116/v4/07/60/ba/0760ba0f/634904078164.png/100x100bb.jpg",
+                releaseDate: "1997-05-21T07:00:00Z",
+                primaryGenreName: "Alternative",
+              },
+            ],
+          }),
+        } as Response;
+      }
+      return { ok: false, status: 404 } as Response;
+    });
+
+    const meta = await fetchMusicMetadata("Radiohead", "OK Computer", "Airbag");
+    expect(meta.artist).toBe("Radiohead");
+    expect(meta.album).toBe("OK Computer");
+    expect(meta.year).toBe(1997);
+    expect(meta.posterUrl).toBe(
+      "https://is1-ssl.mzstatic.com/image/thumb/Music116/v4/07/60/ba/0760ba0f/634904078164.png/600x600bb.jpg"
+    );
+    expect(meta.genres).toEqual(["Alternative"]);
+    expect(meta.metadataSource).toBe("itunes");
+    expect(meta.metadataConfidence).toBe("high");
+  });
+
+  it("reuses album cache for subsequent tracks without network requests", async () => {
+    const fetchMock = vi.fn().mockImplementation(async () => {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          resultCount: 1,
+          results: [
+            {
+              collectionId: 1097861387,
+              artistName: "Radiohead",
+              collectionName: "OK Computer",
+              artworkUrl100: "https://is1-ssl.mzstatic.com/thumb/100x100bb.jpg",
+              releaseDate: "1997-05-21",
+            },
+          ],
+        }),
+      } as Response;
+    });
+    globalThis.fetch = fetchMock;
+
+    // First track calls network and caches
+    const track1 = await fetchMusicMetadata("Radiohead", "OK Computer", "Airbag");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(track1.posterUrl).toBe("https://is1-ssl.mzstatic.com/thumb/600x600bb.jpg");
+
+    // Second track retrieves from cache with 0 additional network calls
+    const track2 = await fetchMusicMetadata("Radiohead", "OK Computer", "Paranoid Android");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(track2.posterUrl).toBe("https://is1-ssl.mzstatic.com/thumb/600x600bb.jpg");
+    expect(track2.album).toBe("OK Computer");
+  });
+
+  it("falls back to Deezer when iTunes returns empty", async () => {
+    globalThis.fetch = vi.fn().mockImplementation(async (url: string) => {
+      if (url.includes("itunes.apple.com")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ resultCount: 0, results: [] }),
+        } as Response;
+      }
+      if (url.includes("api.deezer.com/search/album")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            data: [
+              {
+                id: 14879699,
+                title: "OK Computer",
+                cover_xl: "https://cdn-images.dzcdn.net/images/cover/1000x1000.jpg",
+                artist: { name: "Radiohead" },
+              },
+            ],
+          }),
+        } as Response;
+      }
+      return { ok: false, status: 404 } as Response;
+    });
+
+    const meta = await fetchMusicMetadata("Radiohead", "OK Computer", "Karma Police");
+    expect(meta.metadataSource).toBe("deezer");
+    expect(meta.posterUrl).toBe("https://cdn-images.dzcdn.net/images/cover/1000x1000.jpg");
+    expect(meta.album).toBe("OK Computer");
+  });
+});
+
 
 

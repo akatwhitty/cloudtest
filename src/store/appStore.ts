@@ -33,7 +33,7 @@ export type MediaItem = {
   genres?: string[];
   duration?: number;
   metadataId?: string;
-  metadataSource?: "cinemeta" | "tmdb" | "musicbrainz" | "openlibrary" | "audnexus" | "theporndb" | "manual";
+  metadataSource?: "cinemeta" | "tmdb" | "musicbrainz" | "openlibrary" | "audnexus" | "theporndb" | "manual" | "itunes" | "deezer";
   metadataConfidence?: "high" | "low" | "manual";
   addedAt: number;
   lastScannedAt: number;
@@ -403,6 +403,13 @@ export function selectMusicArtists(items: Record<string, MediaItem>, libraryId: 
     if (!artist.albums[albumName]) {
       artist.albums[albumName] = { name: albumName, artistName, year: track.year, posterUrl: track.posterUrl, tracks: [] };
       artist.albumCount++;
+    } else {
+      if (!artist.albums[albumName].posterUrl && track.posterUrl) {
+        artist.albums[albumName].posterUrl = track.posterUrl;
+      }
+      if (!artist.albums[albumName].year && track.year) {
+        artist.albums[albumName].year = track.year;
+      }
     }
     // Use first available poster as the artist image
     if (!artist.posterUrl && track.posterUrl) artist.posterUrl = track.posterUrl;

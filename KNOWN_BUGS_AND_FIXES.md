@@ -47,6 +47,7 @@ switching, rclone bundling) that were never written, and the claims were believe
 39. [Book/Audiobook Root-Folder Collapsing & OpenLibrary Clashing](#39-bookaudiobook-root-folder-collapsing--openlibrary-clashing)
 40. [Stremio Cinemeta as Primary Metadata Engine for Movies & TV](#40-stremio-cinemeta-as-primary-metadata-engine-for-movies--tv)
 41. [Player Unmount Progress Drop & VLC Fallback Position Reset](#41-player-unmount-progress-drop--vlc-fallback-position-reset)
+42. [Music Metadata Engine Overhaul & Keyless Free Providers](#42-music-metadata-engine-overhaul--keyless-free-providers)
 
 **Historical / Superseded**
 * Items 21, 22, 24 superseded by items 30 and 38.
@@ -376,6 +377,22 @@ switching, rclone bundling) that were never written, and the claims were believe
 * **Fix:** The progress interval effect now persists current playback progress on unmount if duration is valid. `startVlcPlayback()` passes `currentTimeRef.current` if playback had progressed beyond 5 seconds. Added `ArrowUp`/`ArrowDown` volume control (±5%) and standard `J`/`L` seek hotkeys.
 * **Status:** `RESOLVED` (v0.5.0)
 
+### 42. Music Metadata Engine Overhaul & Keyless Free Providers
+* **Symptom:** Music files had no metadata or album art, tracks matched completely wrong artists/albums, and scanning a music library caused all subsequent metadata lookups across movies, TV, and books to silently fail.
+* **Root Cause:**
+  1. *Blind Title Query:* `fetchMusicBrainz(title)` only passed track title (e.g. "Intro", "Airbag") without artist or album context.
+  2. *Strict 1 req/sec Rate Limit & Global Kill-Switch:* MusicBrainz returned HTTP 503/429 on subsequent requests, setting `isQuotaExceeded = true`, which permanently aborted all metadata fetching across every library in the entire scan.
+  3. *CoverArtArchive Redirections Blocked by CSP:* CoverArtArchive redirected to `archive.org`, which was not allowed in `tauri.conf.json` CSP.
+  4. *No Album Batching/Caching:* Every track in an album made separate redundant network queries.
+* **Fix:**
+  1. Implemented `fetchMusicMetadata(artist, album, title)` using the iTunes Search API as the primary keyless provider (fast CDN, no API key needed, high-res 600x600 artwork, duration, genres, release year), with Deezer and MusicBrainz as secondary fallbacks.
+  2. Implemented `musicAlbumCache`: tracks in the same album share 1 network request, eliminating redundant queries and network latency.
+  3. Scoped rate limit tracking strictly to per-host (`throttledHosts`), removing the global kill-switch so one throttled service does not disable other providers.
+  4. Allowed Apple Music (`mzstatic.com`), Deezer (`dzcdn.net`), and Archive.org (`archive.org`, `coverartarchive.org`) domains in `tauri.conf.json` CSP (`connect-src`, `img-src`, `media-src`).
+  5. Polished Music UI: Integrated `useArtwork()` local disk caching across `ArtistCard`, `AlbumCard`, Album header, and `AudioMiniPlayer`. Added "Play Album" and "Fix Match" buttons to Album view, hover play and quick-fix match actions to track rows, and connected `FixMatchModal` to iTunes & Deezer with automatic sibling-track artwork propagation.
+  6. *Gapless Album Playback via Next-Track Prefetching:* Implemented dual-buffer audio preloading in `AudioMiniPlayer`. While track $N$ streams, the stream session for track $N+1$ is resolved in the background and pre-buffered into a secondary audio element. When track $N$ ends (or on skip), the player swaps elements immediately, delivering smooth, continuous album playback with zero buffering delay between tracks.
+* **Status:** `RESOLVED` (v0.5.2)
+
 ---
-*Document updated: 15 August 2026 — v0.5.0*
+*Document updated: 16 August 2026 — v0.5.2*
 
