@@ -8,6 +8,7 @@ import {
   fetchMusicMetadata,
   clearMusicAlbumCache,
   musicAlbumCache,
+  fetchThePornDbMetadata,
 } from "./scanner";
 
 const ROOTS = ["odrivecrypt:/Music"];
@@ -408,6 +409,101 @@ describe("extractTvInfo", () => {
     expect(r.season).toBe(1);
     expect(r.episode).toBe(2);
     expect(r.cleanTitle).toBe("Tabula Rasa");
+  });
+});
+
+describe("ThePornDB metadata fetching", () => {
+  const originalFetch = globalThis.fetch;
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  it("returns empty object if no api key provided", async () => {
+    const meta = await fetchThePornDbMetadata("Some Title", "Some Title.mp4", "");
+    expect(meta).toEqual({});
+  });
+
+  it("fetches scene metadata with correct Authorization header and maps fields", async () => {
+    let capturedUrl = "";
+    let capturedAuth = "";
+
+    globalThis.fetch = vi.fn().mockImplementation(async (url: string, init?: RequestInit) => {
+      capturedUrl = url;
+      capturedAuth = (init?.headers as Record<string, string>)?.Authorization ?? "";
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          data: [
+            {
+              id: "scene-123",
+              title: "Bentley's West Quest",
+              date: "2026-09-10",
+              duration: 1500,
+              description: "A great scene.",
+              poster: "https://thumb.theporndb.net/poster.webp",
+              posters: {
+                large: "https://thumb.theporndb.net/poster-large.webp",
+              },
+              background: {
+                large: "https://cdn.theporndb.net/bg-large.jpg",
+              },
+              tags: [{ name: "Adventure" }, { name: "Action" }],
+            },
+          ],
+        }),
+      } as Response;
+    });
+
+    const meta = await fetchThePornDbMetadata("Bentley's West Quest", "Bentley.West.Quest.mp4", "test-token");
+    expect(capturedUrl).toBe("https://api.theporndb.net/scenes?q=Bentley's%20West%20Quest");
+    expect(capturedAuth).toBe("Bearer test-token");
+    expect(meta.title).toBe("Bentley's West Quest");
+    expect(meta.posterUrl).toBe("https://thumb.theporndb.net/poster.webp");
+    expect(meta.backdropUrl).toBe("https://cdn.theporndb.net/bg-large.jpg");
+    expect(meta.year).toBe(2026);
+    expect(meta.duration).toBe(1500);
+    expect(meta.genres).toEqual(["Adventure", "Action"]);
+    expect(meta.metadataId).toBe("scene-123");
+    expect(meta.metadataSource).toBe("theporndb");
+    expect(meta.metadataConfidence).toBe("high");
+  });
+
+  it("falls back to filename stem when title search returns no matches", async () => {
+    const urlsCalled: string[] = [];
+
+    globalThis.fetch = vi.fn().mockImplementation(async (url: string) => {
+      urlsCalled.push(url);
+      if (url.includes("q=Parsed%20Title")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ data: [] }),
+        } as Response;
+      }
+      if (url.includes("q=Raw.Filename.With.Studio")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            data: [
+              {
+                id: "scene-456",
+                title: "Matching Scene",
+                poster: "https://thumb.theporndb.net/scene-456.jpg",
+              },
+            ],
+          }),
+        } as Response;
+      }
+      return { ok: false, status: 404 } as Response;
+    });
+
+    const meta = await fetchThePornDbMetadata("Parsed Title", "Raw.Filename.With.Studio.mp4", "test-token");
+    expect(urlsCalled.length).toBe(2);
+    expect(meta.title).toBe("Matching Scene");
+    expect(meta.metadataId).toBe("scene-456");
   });
 });
 

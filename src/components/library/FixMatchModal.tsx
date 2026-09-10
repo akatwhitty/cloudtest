@@ -18,11 +18,11 @@ type SearchResult = {
   genres?: string[];
   posterUrl?: string;
   overview?: string;
-  source: "cinemeta" | "tmdb" | "musicbrainz" | "openlibrary" | "itunes" | "deezer";
+  source: "cinemeta" | "tmdb" | "musicbrainz" | "openlibrary" | "itunes" | "deezer" | "theporndb";
 };
 
 export function FixMatchModal({ item, onClose }: Props) {
-  const { tmdbApiKey, updateItemMetadata } = useAppStore();
+  const { tmdbApiKey, thePornDbApiKey, updateItemMetadata } = useAppStore();
   const initialQuery =
     item.libraryType === "music"
       ? item.album
@@ -93,23 +93,60 @@ export function FixMatchModal({ item, onClose }: Props) {
             });
           }
         }
-      } else if (item.libraryType === "adult" && tmdbApiKey) {
-        const res = await fetch(
-          `https://api.themoviedb.org/3/search/movie?query=${encodeURIComponent(query)}&language=en-US&page=1`,
-          { headers: { Authorization: `Bearer ${tmdbApiKey}` } }
-        );
-        if (res.ok) {
-          const data = await res.json();
-          (data.results ?? []).slice(0, 8).forEach((r: Record<string, unknown>) => {
-            found.push({
-              id: String(r.id),
-              title: (r.title as string) ?? query,
-              year: r.release_date ? parseInt((r.release_date as string).split("-")[0]) : undefined,
-              posterUrl: r.poster_path ? `https://image.tmdb.org/t/p/w92${r.poster_path}` : undefined,
-              overview: r.overview as string,
-              source: "tmdb",
-            });
-          });
+      } else if (item.libraryType === "adult") {
+        if (thePornDbApiKey) {
+          try {
+            const res = await fetch(
+              `https://api.theporndb.net/scenes?q=${encodeURIComponent(query)}`,
+              { headers: { Authorization: `Bearer ${thePornDbApiKey}` } }
+            );
+            if (res.ok) {
+              const data = await res.json();
+              (data.data ?? []).slice(0, 8).forEach((scene: any) => {
+                const poster =
+                  scene.poster ??
+                  scene.posters?.large ??
+                  scene.posters?.medium ??
+                  scene.posters?.small ??
+                  scene.posters?.full ??
+                  (Array.isArray(scene.posters)
+                    ? (typeof scene.posters[0] === "string" ? scene.posters[0] : scene.posters[0]?.url)
+                    : undefined);
+                const y = scene.date ? parseInt(scene.date.substring(0, 4), 10) : undefined;
+                found.push({
+                  id: String(scene.id),
+                  title: scene.title ?? query,
+                  year: isNaN(y as number) ? undefined : y,
+                  duration: typeof scene.duration === "number" ? scene.duration : undefined,
+                  genres: Array.isArray(scene.tags) ? scene.tags.map((t: any) => t.name).filter(Boolean) : undefined,
+                  posterUrl: poster,
+                  overview: scene.description,
+                  source: "theporndb",
+                });
+              });
+            }
+          } catch {}
+        }
+        if (found.length === 0 && tmdbApiKey) {
+          try {
+            const res = await fetch(
+              `https://api.themoviedb.org/3/search/movie?query=${encodeURIComponent(query)}&language=en-US&page=1`,
+              { headers: { Authorization: `Bearer ${tmdbApiKey}` } }
+            );
+            if (res.ok) {
+              const data = await res.json();
+              (data.results ?? []).slice(0, 8).forEach((r: Record<string, unknown>) => {
+                found.push({
+                  id: String(r.id),
+                  title: (r.title as string) ?? query,
+                  year: r.release_date ? parseInt((r.release_date as string).split("-")[0]) : undefined,
+                  posterUrl: r.poster_path ? `https://image.tmdb.org/t/p/w92${r.poster_path}` : undefined,
+                  overview: r.overview as string,
+                  source: "tmdb",
+                });
+              });
+            }
+          } catch {}
         }
       } else if (item.libraryType === "books" || item.libraryType === "audiobooks") {
         const res = await fetch(

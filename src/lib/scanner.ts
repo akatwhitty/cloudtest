@@ -909,6 +909,65 @@ async function fetchOpenLibrary(
   }
 }
 
+export async function fetchThePornDbMetadata(
+  title: string,
+  rawFilename: string,
+  apiKey: string
+): Promise<Partial<MediaItem>> {
+  if (!apiKey) return {};
+  try {
+    let resp = await safeFetchApi(
+      `https://api.theporndb.net/scenes?q=${encodeURIComponent(title)}`,
+      { headers: { Authorization: `Bearer ${apiKey}` } }
+    );
+    let data = resp && resp.ok ? await resp.json() : null;
+    let scene = data?.data?.[0];
+
+    // Fallback: search raw filename stem if parsed title yielded no results
+    const stem = rawFilename.replace(/\.[^/.]+$/, "");
+    if (!scene && stem && stem !== title) {
+      resp = await safeFetchApi(
+        `https://api.theporndb.net/scenes?q=${encodeURIComponent(stem)}`,
+        { headers: { Authorization: `Bearer ${apiKey}` } }
+      );
+      if (resp && resp.ok) {
+        data = await resp.json();
+        scene = data?.data?.[0];
+      }
+    }
+
+    if (scene) {
+      const poster =
+        scene.poster ??
+        scene.posters?.large ??
+        scene.posters?.medium ??
+        scene.posters?.small ??
+        scene.posters?.full ??
+        (Array.isArray(scene.posters)
+          ? (typeof scene.posters[0] === "string" ? scene.posters[0] : scene.posters[0]?.url)
+          : undefined);
+      const backdrop =
+        scene.background?.large ??
+        scene.background?.full ??
+        scene.background?.medium;
+      const parsedYear = scene.date ? parseInt(scene.date.substring(0, 4), 10) : undefined;
+      return {
+        title: scene.title ?? title,
+        posterUrl: poster,
+        backdropUrl: backdrop,
+        overview: scene.description,
+        year: isNaN(parsedYear as number) ? undefined : parsedYear,
+        duration: typeof scene.duration === "number" ? scene.duration : undefined,
+        genres: Array.isArray(scene.tags) ? scene.tags.map((t: any) => t.name).filter(Boolean) : undefined,
+        metadataId: String(scene.id),
+        metadataSource: "theporndb",
+        metadataConfidence: "high",
+      };
+    }
+  } catch {}
+  return {};
+}
+
 // ─── Single File Processor (Fail-Safe) ───────────────────────────────────────
 
 async function processSingleFile(
@@ -1038,24 +1097,7 @@ async function processSingleFile(
           trackNumber: baseItem.trackNumber ?? musicMeta.trackNumber,
         };
       } else if (library.type === "adult" && apiKeys.theporndb) {
-        const resp = await safeFetchApi(
-          `https://theporndb.net/api/scenes?q=${encodeURIComponent(parsed.title)}`,
-          { headers: { Authorization: `Bearer ${apiKeys.theporndb}` } }
-        );
-        if (resp && resp.ok) {
-          const data = await resp.json();
-          const scene = data.data?.[0];
-          if (scene) {
-            meta = {
-              title: scene.title ?? parsed.title,
-              posterUrl: scene.posters?.[0]?.url,
-              overview: scene.description,
-              metadataId: String(scene.id),
-              metadataSource: "theporndb",
-              metadataConfidence: "high",
-            };
-          }
-        }
+        meta = await fetchThePornDbMetadata(parsed.title, file.filename, apiKeys.theporndb);
       }
     } catch {}
   }
