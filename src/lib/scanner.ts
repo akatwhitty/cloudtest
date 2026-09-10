@@ -270,6 +270,119 @@ export function extractMusicInfo(
   return { artist, album, title: title || stem, trackNumber, year };
 }
 
+// ─── TV path parsing ────────────────────────────────────────────────────────
+
+const GENERIC_TV_FOLDERS = new Set([
+  "tv", "tv shows", "tv-shows", "tvshows", "shows", "series",
+  "television", "videos", "video", "episodes",
+]);
+
+export function extractTvInfo(
+  remotePath: string,
+  filename: string,
+  remoteRoots: string[]
+): {
+  showTitle?: string;
+  season?: number;
+  episode?: number;
+  year?: number;
+  cleanTitle?: string;
+} {
+  const root =
+    remoteRoots.find((p) => remotePath.startsWith(p.replace(/\/$/, "") + "/")) ??
+    remoteRoots[0] ??
+    "";
+  const rel = root ? remotePath.slice(root.replace(/\/$/, "").length + 1) : remotePath;
+
+  const parts = rel.split("/").filter(Boolean);
+  parts.pop(); // remove filename, keep folders only
+
+  // Skip top-level container folders like "TV Shows", "Series", etc.
+  while (parts.length > 0 && GENERIC_TV_FOLDERS.has(parts[0].toLowerCase())) {
+    parts.shift();
+  }
+
+  let season: number | undefined;
+  let showFolder: string | undefined;
+
+  // Check if the deepest folder is a season folder, e.g. "Season 1", "Season 02", "Specials", "S01"
+  if (parts.length > 0) {
+    const lastFolder = parts[parts.length - 1];
+    const seasonMatch =
+      lastFolder.match(/^(?:Season|Series|Staffel|Saison)\s*(\d{1,2})$/i) ||
+      lastFolder.match(/^S(\d{1,2})$/i);
+    const isSpecials = /^(?:Specials?|Season\s*0)$/i.test(lastFolder);
+
+    if (seasonMatch) {
+      season = parseInt(seasonMatch[1], 10);
+      parts.pop();
+    } else if (isSpecials) {
+      season = 0;
+      parts.pop();
+    }
+  }
+
+  if (parts.length > 0) {
+    showFolder = parts[parts.length - 1];
+  }
+
+  let showTitle: string | undefined;
+  let year: number | undefined;
+
+  if (showFolder) {
+    const yMatch = showFolder.match(/[[(](19\d\d|20\d\d)[\])]/);
+    if (yMatch) {
+      year = parseInt(yMatch[1], 10);
+    }
+    showTitle = showFolder
+      .replace(/[[(](19\d\d|20\d\d)[\])]/g, "")
+      .replace(/\[.*?\]/g, "")
+      .replace(/[_.]+/g, " ")
+      .trim();
+  }
+
+  // Episode and Season extraction from filename
+  const stem = filename.replace(/\.[^/.]+$/, "");
+  let episode: number | undefined;
+  let cleanTitle: string | undefined;
+
+  // 1. S01E02 or S1E2 pattern
+  const sMatch = stem.match(/[sS](\d{1,2})[eE](\d{1,2})/);
+  if (sMatch) {
+    if (season === undefined) season = parseInt(sMatch[1], 10);
+    episode = parseInt(sMatch[2], 10);
+    const after = stem.slice(sMatch.index! + sMatch[0].length).replace(/^[\s._-]+/, "").trim();
+    if (after) {
+      cleanTitle = after.replace(/[_.]+/g, " ").replace(/\s{2,}/g, " ").trim();
+    }
+  } else {
+    // 2. 1x02 pattern
+    const altMatch = stem.match(/\b(\d{1,2})x(\d{1,2})\b/);
+    if (altMatch) {
+      if (season === undefined) season = parseInt(altMatch[1], 10);
+      episode = parseInt(altMatch[2], 10);
+      const after = stem.slice(altMatch.index! + altMatch[0].length).replace(/^[\s._-]+/, "").trim();
+      if (after) {
+        cleanTitle = after.replace(/[_.]+/g, " ").replace(/\s{2,}/g, " ").trim();
+      }
+    } else {
+      // 3. Just episode number, e.g. "01.mkv" or "01 - Pilot.mkv" or "Episode 1"
+      const epOnlyMatch = stem.match(/(?:(?:ep|episode)[._\s-]*)?(\d{1,3})/i);
+      if (epOnlyMatch) {
+        episode = parseInt(epOnlyMatch[1], 10);
+      }
+    }
+  }
+
+  return {
+    showTitle,
+    season,
+    episode,
+    year,
+    cleanTitle,
+  };
+}
+
 // ─── Metadata fetchers (Guaranteed Safe) ────────────────────────────────────
 
 export async function fetchCinemetaMovie(
@@ -384,7 +497,15 @@ export async function fetchCinemetaTv(
     const rawYear = meta.year || meta.releaseInfo;
     const yearVal = rawYear ? parseInt(String(rawYear).split("-")[0]) : undefined;
 
+    const resolvedEpisodeTitle = episodeTitle;
+    const resolvedTitle =
+      resolvedEpisodeTitle ||
+      (meta.name && season !== undefined && episode !== undefined
+        ? `${meta.name} S${String(season).padStart(2, "0")}E${String(episode).padStart(2, "0")}`
+        : meta.name ?? showTitle);
+
     return {
+      title: resolvedTitle,
       showTitle: meta.name ?? showTitle,
       showId: meta.id,
       showPosterUrl,
@@ -393,7 +514,7 @@ export async function fetchCinemetaTv(
       posterUrl: thumbUrl ?? showPosterUrl,
       backdropUrl: showBackdropUrl,
       thumbUrl,
-      episodeTitle,
+      episodeTitle: resolvedEpisodeTitle,
       overview: episodeOverview || meta.description,
       year: yearVal && !isNaN(yearVal) ? yearVal : undefined,
       rating: episodeRating ?? (meta.imdbRating ? parseFloat(meta.imdbRating) : undefined),
@@ -486,7 +607,15 @@ async function fetchTmdbTv(
       } catch {}
     }
 
+    const resolvedEpisodeTitle = episodeTitle;
+    const resolvedTitle =
+      resolvedEpisodeTitle ||
+      (show.name && season !== undefined && episode !== undefined
+        ? `${show.name} S${String(season).padStart(2, "0")}E${String(episode).padStart(2, "0")}`
+        : show.name ?? showTitle);
+
     return {
+      title: resolvedTitle,
       showTitle: show.name ?? showTitle,
       showId: String(show.id),
       showPosterUrl,
@@ -495,7 +624,7 @@ async function fetchTmdbTv(
       posterUrl: thumbUrl ?? showPosterUrl,
       backdropUrl: showBackdropUrl,
       thumbUrl,
-      episodeTitle,
+      episodeTitle: resolvedEpisodeTitle,
       year: show.first_air_date
         ? parseInt(show.first_air_date.split("-")[0])
         : undefined,
@@ -823,6 +952,19 @@ async function processSingleFile(
     baseItem.album = info.album;
     baseItem.trackNumber = info.trackNumber;
     baseItem.year = info.year ?? baseItem.year;
+  } else if (library.type === "tv") {
+    const tvInfo = extractTvInfo(file.remote_path, file.filename, library.remotePaths);
+    baseItem.season = parsed.season ?? tvInfo.season;
+    baseItem.episode = parsed.episode ?? tvInfo.episode;
+    baseItem.showTitle = tvInfo.showTitle || (parsed.title && !/^[sS]\d{1,2}[eE]\d{1,2}/i.test(parsed.title) ? parsed.title : undefined);
+    if (tvInfo.year && !baseItem.year) baseItem.year = tvInfo.year;
+    if (tvInfo.cleanTitle && !baseItem.episodeTitle) baseItem.episodeTitle = tvInfo.cleanTitle;
+
+    if (baseItem.season !== undefined && baseItem.episode !== undefined) {
+      baseItem.title = `${baseItem.showTitle || "TV"} - S${String(baseItem.season).padStart(2, "0")}E${String(baseItem.episode).padStart(2, "0")}`;
+    } else if (baseItem.showTitle) {
+      baseItem.title = baseItem.showTitle;
+    }
   }
 
   let meta: Partial<MediaItem> = {};
@@ -861,12 +1003,19 @@ async function processSingleFile(
           meta = await fetchTmdbMovie(parsed.title, parsed.year, apiKeys.tmdb);
         }
       } else if (library.type === "tv") {
-        meta = await fetchCinemetaTv(parsed.title, parsed.season, parsed.episode);
+        const showQuery =
+          parsed.title && parsed.title.length > 1 && !/^[sS]\d{1,2}[eE]\d{1,2}/i.test(parsed.title)
+            ? parsed.title
+            : baseItem.showTitle || parsed.title || file.filename;
+        const seasonVal = baseItem.season ?? parsed.season;
+        const episodeVal = baseItem.episode ?? parsed.episode;
+
+        meta = await fetchCinemetaTv(showQuery, seasonVal, episodeVal);
         if (!meta.showPosterUrl && !meta.posterUrl && apiKeys.tmdb) {
           meta = await fetchTmdbTv(
-            parsed.title,
-            parsed.season,
-            parsed.episode,
+            showQuery,
+            seasonVal,
+            episodeVal,
             apiKeys.tmdb
           );
         }
@@ -1054,24 +1203,44 @@ export async function scanLibrary(
 }
 
 /**
- * Fetch metadata for items that still have none.
- *
- * Runs after every library has been discovered, so artwork filling in slowly
- * for a huge music library never delays another library appearing at all.
+ * Re-fetch online metadata for existing items in a library.
+ * Useful when metadata sources improve (e.g. Cinemeta, iTunes) or when initial
+ * discovery occurred without complete metadata.
  */
-async function enrichLibrary(
+export async function refreshLibraryMetadata(
   library: Library,
-  apiKeys: { tmdb: string; theporndb: string }
+  apiKeys: { tmdb: string; theporndb: string },
+  forceAll: boolean = true
 ): Promise<void> {
+  const currentStatus = useAppStore.getState().scanState.status;
+  if (currentStatus === "scanning") return;
+
+  isQuotaExceeded = false;
+  throttledHosts.clear();
+  clearMusicAlbumCache();
+
   const { mediaItems, setScanState, bulkUpsertMediaItems } = useAppStore.getState();
 
-  const pending = Object.values(mediaItems).filter(
-    (i) => i.libraryId === library.id && i.metadataConfidence !== "high" && i.metadataConfidence !== "manual"
-  );
-  if (pending.length === 0) return;
+  const pending = Object.values(mediaItems).filter((i) => {
+    if (i.libraryId !== library.id) return false;
+    if (forceAll) return i.metadataConfidence !== "manual";
+    return i.metadataConfidence !== "high" && i.metadataConfidence !== "manual";
+  });
 
-  log.info("scan", `enriching ${pending.length} items in "${library.name}"`);
-  setScanState({ status: "scanning", currentLibrary: `${library.name} (metadata)`, progress: 0 });
+  if (pending.length === 0) {
+    useToastStore
+      .getState()
+      .addToast(`No items to refresh in "${library.name}"`, "info", 4000);
+    return;
+  }
+
+  log.info("scan", `refreshing metadata for ${pending.length} items in "${library.name}"`);
+  setScanState({
+    status: "scanning",
+    currentLibrary: `${library.name} (refreshing metadata)`,
+    progress: 0,
+    lastError: undefined,
+  });
 
   const BATCH = 5;
   for (let i = 0; i < pending.length; i += BATCH) {
@@ -1087,22 +1256,46 @@ async function enrichLibrary(
             mime_type: null,
           },
           library,
-          apiKeys
+          apiKeys,
+          false
         ).then((fresh) => ({
-          // Keep the original id/addedAt; only metadata should change.
           ...item,
           ...fresh,
           id: item.id,
           addedAt: item.addedAt,
+          lastScannedAt: Date.now(),
         }))
       )
     );
-    bulkUpsertMediaItems(enriched);
-    setScanState({ progress: Math.round(((i + batch.length) / pending.length) * 100) });
+    await bulkUpsertMediaItems(enriched);
+    const completed = Math.min(i + batch.length, pending.length);
+    setScanState({
+      progress: Math.round((completed / pending.length) * 100),
+    });
   }
 
-  setScanState({ status: "idle", currentLibrary: undefined, lastScanAt: Date.now() });
-  log.info("scan", `enrichment of "${library.name}" complete`);
+  setScanState({
+    status: "idle",
+    currentLibrary: undefined,
+    lastScanAt: Date.now(),
+    progress: 100,
+  });
+
+  useToastStore
+    .getState()
+    .addToast(
+      `Metadata refreshed for "${library.name}" (${pending.length} items)`,
+      "success",
+      5000
+    );
+  log.info("scan", `metadata refresh for "${library.name}" complete`);
+}
+
+async function enrichLibrary(
+  library: Library,
+  apiKeys: { tmdb: string; theporndb: string }
+): Promise<void> {
+  return refreshLibraryMetadata(library, apiKeys, false);
 }
 
 /**

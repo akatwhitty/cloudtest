@@ -7,3 +7,4 @@ pub mod google;
 pub mod library_db;
 pub mod artwork;
 pub mod rclone_sync;
+pub mod download;

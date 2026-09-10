@@ -116,6 +116,9 @@ pub fn run() {
             commands::google::save_google_tokens,
             commands::google::load_google_tokens,
             commands::google::clear_google_tokens,
+            commands::download::start_download,
+            commands::download::get_default_download_dir,
+            commands::download::open_download_folder,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

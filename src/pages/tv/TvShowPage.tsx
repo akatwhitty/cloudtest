@@ -1,8 +1,9 @@
 import { useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { motion, AnimatePresence } from "framer-motion";
-import { ArrowLeft, Star, Play, ChevronDown, ChevronUp } from "lucide-react";
+import { ArrowLeft, Star, Play, ChevronDown, ChevronUp, Download } from "lucide-react";
 import { useAppStore, type TvShow, type TvEpisode } from "../../store/appStore";
+import { downloadSingleItem, downloadSeason } from "../../lib/downloadManager";
 
 export function TvShowPage() {
   const location = useLocation();
@@ -99,9 +100,22 @@ export function TvShowPage() {
                   {season.episodes.length} episode{season.episodes.length !== 1 ? "s" : ""}
                 </span>
               </div>
-              {expandedSeason === season.seasonNumber
-                ? <ChevronUp size={16} className="text-subtle" />
-                : <ChevronDown size={16} className="text-subtle" />}
+              <div className="flex items-center gap-3">
+                <button
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    downloadSeason(season.episodes, show.title, season.seasonNumber);
+                  }}
+                  title={`Download ${season.seasonNumber === 0 ? "Specials" : `Season ${season.seasonNumber}`}`}
+                  className="btn-secondary text-xs py-1 px-2.5 flex items-center gap-1.5 hover:text-accent transition-colors"
+                >
+                  <Download size={12} />
+                  Download Season
+                </button>
+                {expandedSeason === season.seasonNumber
+                  ? <ChevronUp size={16} className="text-subtle" />
+                  : <ChevronDown size={16} className="text-subtle" />}
+              </div>
             </button>
 
             {/* Episode list */}
@@ -193,6 +207,20 @@ function EpisodeRow({
             Resume · {Math.round(pct)}% watched
           </p>
         )}
+      </div>
+
+      {/* Episode actions */}
+      <div className="flex items-center self-center pl-2 opacity-0 group-hover:opacity-100 transition-opacity">
+        <button
+          onClick={(e) => {
+            e.stopPropagation();
+            downloadSingleItem(episode);
+          }}
+          title={`Download E${episode.episode ?? ""}: ${episode.episodeTitle ?? episode.title}`}
+          className="p-2 rounded-lg bg-surface/80 hover:bg-surface text-subtle hover:text-accent transition-colors"
+        >
+          <Download size={15} />
+        </button>
       </div>
     </motion.div>
   );

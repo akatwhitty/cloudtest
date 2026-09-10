@@ -2,11 +2,12 @@ import { useEffect, useRef, useState, useCallback } from "react";
 import { motion } from "framer-motion";
 import {
   Play, Pause, SkipBack, SkipForward, Volume2, VolumeX,
-  ChevronDown, Disc, Loader2,
+  ChevronDown, Disc, Loader2, Download,
 } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { useAppStore, type MediaItem } from "../../store/appStore";
 import { useArtwork } from "../../lib/artwork";
+import { downloadSingleItem } from "../../lib/downloadManager";
 
 type Props = {
   playlist: MediaItem[];
@@ -432,6 +433,15 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, onClose
               className="w-16 h-1 appearance-none bg-white/20 rounded-full cursor-pointer"
             />
           </div>
+          {currentTrack && (
+            <button
+              onClick={() => downloadSingleItem(currentTrack)}
+              title={`Download "${currentTrack.title}"`}
+              className="p-1 rounded hover:bg-white/10 text-white/60 hover:text-white transition-colors"
+            >
+              <Download size={16} />
+            </button>
+          )}
           <button
             onClick={() => {
               if (audioRef.current) {

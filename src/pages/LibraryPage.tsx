@@ -1,6 +1,6 @@
 import { useState, useMemo, useCallback, useRef } from "react";
 import { useNavigate } from "react-router-dom";
-import { Search, SortAsc, BookOpen } from "lucide-react";
+import { Search, SortAsc, BookOpen, Sparkles, RefreshCw } from "lucide-react";
 import {
   useAppStore,
   selectItemsByLibrary,
@@ -13,7 +13,7 @@ import { AdultPinLock } from "../components/adult/AdultPinLock";
 import { VirtualMediaGrid } from "../components/library/VirtualMediaGrid";
 import { MediaShelf } from "../components/library/MediaShelf";
 import { ScanBar } from "../components/common/ScanBar";
-import { scanLibrary } from "../lib/scanner";
+import { scanLibrary, refreshLibraryMetadata } from "../lib/scanner";
 import { AUDIO_EXTENSIONS } from "../lib/mediaTypes";
 
 type SortKey = "addedAt" | "title" | "year" | "rating";
@@ -31,6 +31,7 @@ export function LibraryPage({ libraryType }: Props) {
     adultSettings,
     tmdbApiKey,
     thePornDbApiKey,
+    scanState,
   } = useAppStore();
 
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -150,6 +151,19 @@ export function LibraryPage({ libraryType }: Props) {
     }
   };
 
+  const handleRefreshAllMetadata = async () => {
+    for (const lib of matchingLibraries) {
+      await refreshLibraryMetadata(
+        lib,
+        {
+          tmdb: tmdbApiKey,
+          theporndb: thePornDbApiKey,
+        },
+        true
+      );
+    }
+  };
+
   if (pinLocked) {
     return <AdultPinLock />;
   }
@@ -179,12 +193,31 @@ export function LibraryPage({ libraryType }: Props) {
             </p>
           </div>
           {matchingLibraries.length > 0 && (
-            <button
-              onClick={handleScanAllTypeLibraries}
-              className="btn-secondary text-xs py-2 px-3 flex items-center gap-1.5"
-            >
-              Scan Libraries
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                onClick={handleRefreshAllMetadata}
+                disabled={scanState.status === "scanning"}
+                title="Re-fetch metadata and artwork for all items"
+                className="btn-secondary text-xs py-2 px-3 flex items-center gap-1.5 disabled:opacity-50"
+              >
+                <Sparkles
+                  size={13}
+                  className={scanState.status === "scanning" ? "animate-spin text-accent" : "text-accent"}
+                />
+                Refresh Metadata
+              </button>
+              <button
+                onClick={handleScanAllTypeLibraries}
+                disabled={scanState.status === "scanning"}
+                className="btn-secondary text-xs py-2 px-3 flex items-center gap-1.5 disabled:opacity-50"
+              >
+                <RefreshCw
+                  size={13}
+                  className={scanState.status === "scanning" ? "animate-spin" : ""}
+                />
+                {scanState.status === "scanning" ? "Scanning…" : "Scan Libraries"}
+              </button>
+            </div>
           )}
         </div>
 

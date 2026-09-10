@@ -394,5 +394,35 @@ switching, rclone bundling) that were never written, and the claims were believe
 * **Status:** `RESOLVED` (v0.5.2)
 
 ---
-*Document updated: 16 August 2026 — v0.5.2*
+
+### 43. TV Show Title Metadata Not Updating & Missing TV Path Extraction
+* **Symptom:** TV show section failed to update episode titles, show titles, and artwork after scanning in v0.5.1. Episodes appeared as generic filenames (e.g. `S01E01.mkv`, `01.mp4`) or blank titles.
+* **Root Cause:**
+  1. *Incremental Scanner Ignored Existing Files:* `scanLibrary` compares remote paths against `knownPaths` and only calls `processSingleFile` on newly discovered files. Files already stored in `library.db` were skipped on subsequent scans.
+  2. *Missing TV Folder Hierarchy Extraction (`extractTvInfo`):* Unlike music (`extractMusicInfo`) and books (`extractBookInfo`), there was no TV folder extractor. When an episode was named `S01E01.mkv` inside `TV/Breaking Bad/Season 1/`, `parse_media_filename` returned an empty title (`""`), causing Cinemeta series queries to search for `""` and return nothing.
+  3. *`fetchCinemetaTv` and `fetchTmdbTv` Omitted `title`:* Both fetchers set `showTitle` and `episodeTitle` but left `title` undefined. When merged (`{ ...baseItem, ...meta }`), `item.title` remained the raw filename.
+* **Fix:**
+  1. Implemented `extractTvInfo(remotePath, filename, remoteRoots)` to extract `showTitle`, `season`, `episode`, `year`, and clean episode titles from nested folder structures (`Show/Season/S01E01.ext`, `Show (Year)/Season/01.ext`, etc.) while stripping generic containers (`tv`, `tv shows`, `series`).
+  2. Updated `fetchCinemetaTv` and `fetchTmdbTv` to ensure `title: episodeTitle || (showName + SxxExx) || showName` is returned and mapped directly onto the item.
+  3. Updated `processSingleFile` to resolve show titles even for generic filenames, querying Cinemeta with the folder-derived show name.
+  4. Added unit test suite covering `extractTvInfo` across various folder structures, years, and episode number formats.
+* **Status:** `RESOLVED` (v0.5.3)
+
+---
+
+### 44. Download Capabilities & Library-Level Metadata Refresh
+* **Symptom:** No ability to download media files locally for offline playback or transfer. In addition, there was no way to re-fetch metadata across an entire library when metadata providers improved or previous scans had partial matches, without clearing the entire database.
+* **Fix:**
+  1. **Rust Backend Download Engine (`commands/download.rs`):** Implemented `start_download`, `get_default_download_dir`, and `open_download_folder` commands leveraging bundled `rclone copyto`. Features safe path segment sanitization to prevent directory traversal and emits asynchronous `download-progress` events.
+  2. **Frontend Download Manager (`lib/downloadManager.ts`):** Reactive Zustand download store and Tauri event bridge. Added helper methods `downloadSingleItem`, `downloadAlbum`, and `downloadSeason`. Automatically shows toast notifications with progress and a direct "Open Folder" action.
+  3. **Download Buttons in Player Bar & Library Pages:**
+     - **Player Bar:** Download button added to `AudioMiniPlayer` and `VideoPlayerPage` to download currently playing track or video.
+     - **TV Shows:** "Download Season" button on each season header; individual episode download button on each episode row.
+     - **Music:** "Download Album" button on Album view header; individual track download button on each track row.
+     - **Media Detail:** Download button added to `MediaDetailPage` for movies and single items.
+  4. **Library-Level Metadata Refresh:** Added `refreshLibraryMetadata(library, apiKeys, forceAll)` in `lib/scanner.ts` with real-time progress reporting, and added dedicated "Refresh Metadata" buttons across TV Shows (`TvLibraryPage.tsx`), Music (`MusicLibraryPage.tsx`), and Movies/Books/Adult (`LibraryPage.tsx`).
+* **Status:** `RESOLVED` (v0.5.3)
+
+---
+*Document updated: 16 August 2026 — v0.5.3*
 

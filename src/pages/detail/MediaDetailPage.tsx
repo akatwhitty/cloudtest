@@ -1,10 +1,11 @@
 import { useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { motion } from "framer-motion";
-import { ArrowLeft, Play, Star, Clock, Calendar, Tag, Wrench } from "lucide-react";
+import { ArrowLeft, Play, Star, Clock, Calendar, Tag, Wrench, Download } from "lucide-react";
 import { useAppStore, type MediaItem } from "../../store/appStore";
 import { FixMatchModal } from "../../components/library/FixMatchModal";
 import { AUDIO_EXTENSIONS } from "../../lib/mediaTypes";
+import { downloadSingleItem } from "../../lib/downloadManager";
 
 export function MediaDetailPage() {
   const location = useLocation();
@@ -150,6 +151,15 @@ export function MediaDetailPage() {
             <Play size={18} fill="currentColor" />
             {progress && !progress.completed && pct > 5 ? "Resume" : "Play"}
           </motion.button>
+
+          <button
+            onClick={() => downloadSingleItem(item)}
+            className="btn-secondary flex items-center gap-2 px-4 py-3"
+            title={`Download "${item.title}"`}
+          >
+            <Download size={16} />
+            Download
+          </button>
 
           <button
             onClick={() => setShowFixMatch(true)}

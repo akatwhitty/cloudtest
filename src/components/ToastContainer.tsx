@@ -34,7 +34,20 @@ function ToastItem({ toast }: { toast: Toast }) {
       className={`flex items-start gap-3 bg-panel border ${borderColors[toast.type]} rounded-xl px-4 py-3 shadow-card-hover min-w-[280px] max-w-[360px]`}
     >
       <Icon size={16} className={`${iconColors[toast.type]} flex-shrink-0 mt-0.5`} />
-      <p className="font-body text-sm text-text flex-1 leading-snug">{toast.message}</p>
+      <div className="flex-1 min-w-0">
+        <p className="font-body text-sm text-text leading-snug">{toast.message}</p>
+        {toast.action && (
+          <button
+            onClick={() => {
+              toast.action?.onClick();
+              removeToast(toast.id);
+            }}
+            className="text-xs font-semibold text-accent hover:underline mt-1.5 block"
+          >
+            {toast.action.label}
+          </button>
+        )}
+      </div>
       <button
         onClick={() => removeToast(toast.id)}
         className="text-subtle hover:text-text transition-colors flex-shrink-0 ml-1"

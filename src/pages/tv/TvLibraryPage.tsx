@@ -1,11 +1,11 @@
 import { useState, useMemo } from "react";
 import { useNavigate } from "react-router-dom";
 import { motion, AnimatePresence } from "framer-motion";
-import { Search, RefreshCw } from "lucide-react";
+import { Search, RefreshCw, Sparkles } from "lucide-react";
 import { useAppStore, selectTvShows, type TvShow } from "../../store/appStore";
 import { ScanBar } from "../../components/common/ScanBar";
 import { MediaShelf } from "../../components/library/MediaShelf";
-import { scanLibrary } from "../../lib/scanner";
+import { scanLibrary, refreshLibraryMetadata } from "../../lib/scanner";
 import { selectInProgress } from "../../store/appStore";
 
 export function TvLibraryPage() {
@@ -51,21 +51,44 @@ export function TvLibraryPage() {
             </p>
           </div>
           {tvLibraries.length > 0 && (
-            <button
-              onClick={async () => {
-                for (const lib of tvLibraries) {
-                  await scanLibrary(lib, { tmdb: tmdbApiKey, theporndb: thePornDbApiKey });
-                }
-              }}
-              disabled={scanState.status === "scanning"}
-              className="btn-secondary text-xs py-2 px-3 flex items-center gap-1.5 disabled:opacity-50"
-            >
-              <RefreshCw
-                size={13}
-                className={scanState.status === "scanning" ? "animate-spin" : ""}
-              />
-              {scanState.status === "scanning" ? "Scanning…" : "Scan Library"}
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                onClick={async () => {
+                  for (const lib of tvLibraries) {
+                    await refreshLibraryMetadata(
+                      lib,
+                      { tmdb: tmdbApiKey, theporndb: thePornDbApiKey },
+                      true
+                    );
+                  }
+                }}
+                disabled={scanState.status === "scanning"}
+                title="Re-fetch TV metadata and artwork for all episodes"
+                className="btn-secondary text-xs py-2 px-3 flex items-center gap-1.5 disabled:opacity-50"
+              >
+                <Sparkles
+                  size={13}
+                  className={scanState.status === "scanning" ? "animate-spin text-accent" : "text-accent"}
+                />
+                Refresh Metadata
+              </button>
+
+              <button
+                onClick={async () => {
+                  for (const lib of tvLibraries) {
+                    await scanLibrary(lib, { tmdb: tmdbApiKey, theporndb: thePornDbApiKey });
+                  }
+                }}
+                disabled={scanState.status === "scanning"}
+                className="btn-secondary text-xs py-2 px-3 flex items-center gap-1.5 disabled:opacity-50"
+              >
+                <RefreshCw
+                  size={13}
+                  className={scanState.status === "scanning" ? "animate-spin" : ""}
+                />
+                {scanState.status === "scanning" ? "Scanning…" : "Scan Library"}
+              </button>
+            </div>
           )}
         </div>
 

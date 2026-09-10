@@ -3,11 +3,12 @@ import { useLocation, useNavigate } from "react-router-dom";
 import { motion, AnimatePresence } from "framer-motion";
 import {
   Play, Pause, Volume2, VolumeX, Maximize, Minimize,
-  SkipBack, SkipForward, ChevronLeft, Loader2, Headphones, Languages, X,
+  SkipBack, SkipForward, ChevronLeft, Loader2, Headphones, Languages, X, Download,
 } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useAppStore, type MediaItem } from "../../store/appStore";
+import { downloadSingleItem } from "../../lib/downloadManager";
 
 type PlayerState = {
   playing: boolean;
@@ -821,6 +822,16 @@ export function VideoPlayerPage() {
                       [&::-webkit-slider-thumb]:bg-white"
                   />
                 </div>
+
+                <button
+                  onClick={() => {
+                    if (item) downloadSingleItem(item);
+                  }}
+                  title="Download media"
+                  className="text-white/70 hover:text-white transition-colors ml-2"
+                >
+                  <Download size={20} />
+                </button>
 
                 <button
                   onClick={toggleFullscreen}

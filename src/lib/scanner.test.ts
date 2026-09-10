@@ -2,6 +2,7 @@ import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 import {
   extractMusicInfo,
   extractBookInfo,
+  extractTvInfo,
   fetchCinemetaMovie,
   fetchCinemetaTv,
   fetchMusicMetadata,
@@ -11,6 +12,7 @@ import {
 
 const ROOTS = ["odrivecrypt:/Music"];
 const BOOK_ROOTS = ["odrivecrypt:/Books", "odrivecrypt:/Audiobooks"];
+const TV_ROOTS = ["odrivecrypt:/TV", "odrivecrypt:/TV Shows"];
 
 function parse(path: string) {
   const filename = path.split("/").pop()!;
@@ -20,6 +22,11 @@ function parse(path: string) {
 function parseBook(path: string) {
   const filename = path.split("/").pop()!;
   return extractBookInfo(path, filename, BOOK_ROOTS);
+}
+
+function parseTv(path: string) {
+  const filename = path.split("/").pop()!;
+  return extractTvInfo(path, filename, TV_ROOTS);
 }
 
 describe("extractMusicInfo", () => {
@@ -361,6 +368,46 @@ describe("Music metadata fetching", () => {
     expect(meta.metadataSource).toBe("deezer");
     expect(meta.posterUrl).toBe("https://cdn-images.dzcdn.net/images/cover/1000x1000.jpg");
     expect(meta.album).toBe("OK Computer");
+  });
+});
+
+describe("extractTvInfo", () => {
+  it("extracts show title, season, and episode from Show/Season/S01E01", () => {
+    const r = parseTv("odrivecrypt:/TV/Breaking Bad/Season 1/S01E01.mkv");
+    expect(r.showTitle).toBe("Breaking Bad");
+    expect(r.season).toBe(1);
+    expect(r.episode).toBe(1);
+  });
+
+  it("extracts year from show folder and episode number from flat 01.mkv", () => {
+    const r = parseTv("odrivecrypt:/TV Shows/Severance (2022)/Season 01/01.mkv");
+    expect(r.showTitle).toBe("Severance");
+    expect(r.year).toBe(2022);
+    expect(r.season).toBe(1);
+    expect(r.episode).toBe(1);
+  });
+
+  it("extracts specials folder as season 0", () => {
+    const r = parseTv("odrivecrypt:/TV/Doctor Who/Specials/S00E01.mp4");
+    expect(r.showTitle).toBe("Doctor Who");
+    expect(r.season).toBe(0);
+    expect(r.episode).toBe(1);
+  });
+
+  it("extracts clean episode title when provided in filename", () => {
+    const r = parseTv("odrivecrypt:/TV/The Office/Season 2/The.Office.S02E01.The.Dundies.mkv");
+    expect(r.showTitle).toBe("The Office");
+    expect(r.season).toBe(2);
+    expect(r.episode).toBe(1);
+    expect(r.cleanTitle).toBe("The Dundies");
+  });
+
+  it("handles alt 1x02 episode format", () => {
+    const r = parseTv("odrivecrypt:/TV/Lost/Season 1/1x02 - Tabula Rasa.avi");
+    expect(r.showTitle).toBe("Lost");
+    expect(r.season).toBe(1);
+    expect(r.episode).toBe(2);
+    expect(r.cleanTitle).toBe("Tabula Rasa");
   });
 });
 
