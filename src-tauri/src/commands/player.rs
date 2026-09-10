@@ -140,27 +140,34 @@ impl VlcManager {
         let port = portpicker::pick_unused_port().ok_or("No available port")?;
         let rclone = rclone_binary(app);
 
+        let msg = if remote_root.starts_with('/') || !remote_root.contains(':') {
+            "Preparing local media stream…"
+        } else {
+            "Connecting to remote…"
+        };
         let _ = app.emit(
             "rclone:status",
-            serde_json::json!({ "state": "starting", "message": "Connecting to remote…" }),
+            serde_json::json!({ "state": "starting", "message": msg }),
         );
 
-        let child = Command::new(&rclone)
-            .args([
-                "serve",
-                "http",
-                "--config",
-                config_path,
-                "--addr",
-                &format!("127.0.0.1:{}", port),
-                "--read-only",
-                "--no-checksum",
-                // No --allow-origin: the stream is only ever consumed by
-                // <video>/<audio> src and by VLC, none of which need CORS.
-                // A wildcard would let any site the user visits read the whole
-                // remote over loopback.
-                remote_root,
-            ])
+        let mut cmd = Command::new(&rclone);
+        cmd.arg("serve").arg("http");
+        if !config_path.is_empty() && std::path::Path::new(config_path).exists() {
+            cmd.args(["--config", config_path]);
+        }
+        cmd.args([
+            "--addr",
+            &format!("127.0.0.1:{}", port),
+            "--read-only",
+            "--no-checksum",
+            "--copy-links",
+            // No --allow-origin: the stream is only ever consumed by
+            // <video>/<audio> src and by VLC, none of which need CORS.
+            // A wildcard would let any site the user visits read the whole
+            // remote over loopback.
+            remote_root,
+        ]);
+        let child = cmd
             .spawn()
             .map_err(|e| format!("Failed to start rclone serve: {}", e))?;
 
@@ -676,6 +683,39 @@ pub async fn start_stream_session(
     let port = vlc.get_or_start_serve(&app, &config_path, &remote_root).await?;
     let encoded = percent_encode_path(file_path.trim_start_matches('/'));
     let file_url = format!("http://127.0.0.1:{}/{}", port, encoded);
+    Ok(serde_json::json!({ "file_url": file_url }))
+}
+
+/// Start an HTTP stream server for a local file so WebKitGTK / HTML5 player
+/// can stream it with HTTP Range support.
+#[tauri::command]
+pub async fn start_local_file_stream(
+    app: AppHandle,
+    vlc: State<'_, VlcManager>,
+    file_path: String,
+) -> Result<serde_json::Value, String> {
+    let path = std::path::Path::new(&file_path);
+    if !path.exists() {
+        return Err(format!("Local file does not exist: {}", file_path));
+    }
+
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let parent_dir = canonical
+        .parent()
+        .ok_or_else(|| "No parent directory for file".to_string())?
+        .to_string_lossy()
+        .into_owned();
+
+    let filename = canonical
+        .file_name()
+        .ok_or_else(|| "No filename".to_string())?
+        .to_string_lossy()
+        .into_owned();
+
+    let port = vlc.get_or_start_serve(&app, "", &parent_dir).await?;
+    let encoded_file = percent_encode_path(&filename);
+    let file_url = format!("http://127.0.0.1:{}/{}", port, encoded_file);
+
     Ok(serde_json::json!({ "file_url": file_url }))
 }
 

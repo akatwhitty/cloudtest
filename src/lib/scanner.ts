@@ -1202,6 +1202,40 @@ export async function scanLibrary(
   }
 }
 
+function mergeEnrichedItem(existing: MediaItem, fresh: Partial<MediaItem>): MediaItem {
+  return {
+    ...existing,
+    ...fresh,
+    title: fresh.title || existing.title,
+    posterUrl: fresh.posterUrl || existing.posterUrl,
+    thumbUrl: fresh.thumbUrl || existing.thumbUrl,
+    backdropUrl: fresh.backdropUrl || existing.backdropUrl,
+    showPosterUrl: fresh.showPosterUrl || existing.showPosterUrl,
+    showBackdropUrl: fresh.showBackdropUrl || existing.showBackdropUrl,
+    showOverview: fresh.showOverview || existing.showOverview,
+    overview: fresh.overview || existing.overview,
+    year: fresh.year ?? existing.year,
+    rating: fresh.rating ?? existing.rating,
+    genres: fresh.genres && fresh.genres.length > 0 ? fresh.genres : existing.genres,
+    artist: fresh.artist || existing.artist,
+    album: fresh.album || existing.album,
+    author: fresh.author || existing.author,
+    episodeTitle: fresh.episodeTitle || existing.episodeTitle,
+    metadataConfidence:
+      fresh.metadataConfidence === "high" || !existing.metadataConfidence
+        ? (fresh.metadataConfidence ?? existing.metadataConfidence)
+        : existing.metadataConfidence,
+    metadataSource: fresh.metadataSource || existing.metadataSource,
+    metadataId: fresh.metadataId || existing.metadataId,
+    id: existing.id,
+    libraryId: existing.libraryId,
+    remotePath: existing.remotePath,
+    filename: existing.filename,
+    addedAt: existing.addedAt,
+    lastScannedAt: Date.now(),
+  };
+}
+
 /**
  * Re-fetch online metadata for existing items in a library.
  * Useful when metadata sources improve (e.g. Cinemeta, iTunes) or when initial
@@ -1258,13 +1292,7 @@ export async function refreshLibraryMetadata(
           library,
           apiKeys,
           false
-        ).then((fresh) => ({
-          ...item,
-          ...fresh,
-          id: item.id,
-          addedAt: item.addedAt,
-          lastScannedAt: Date.now(),
-        }))
+        ).then((fresh) => mergeEnrichedItem(item, fresh))
       )
     );
     await bulkUpsertMediaItems(enriched);

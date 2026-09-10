@@ -104,6 +104,7 @@ pub fn run() {
             commands::player::open_media,
             commands::player::open_local_media,
             commands::player::start_stream_session,
+            commands::player::start_local_file_stream,
             commands::player::player_play,
             commands::player::player_pause,
             commands::player::player_seek,

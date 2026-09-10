@@ -259,17 +259,24 @@ export function VideoPlayerPage() {
           return;
         }
 
-        const assetUrl = convertFileSrc(localPath);
         if (playback.videoEngine === "auto") {
           setProbing(true);
-          const audioCount = await countAudioStreams(assetUrl);
+          const audioCount = await countAudioStreams(localPath);
           setProbing(false);
           if (audioCount > 1) {
             await startVlcPlayback(localPath);
             return;
           }
         }
-        setStreamUrl(assetUrl);
+
+        try {
+          const res = await invoke<{ file_url: string }>("start_local_file_stream", {
+            filePath: localPath,
+          });
+          setStreamUrl(res.file_url);
+        } catch {
+          await startVlcPlayback(localPath);
+        }
         setLoading(false);
         return;
       }

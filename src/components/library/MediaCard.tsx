@@ -94,7 +94,13 @@ export const MediaCard = memo(function MediaCard({ item, progress, onPlay, onFix
             src={posterSrc}
             alt={item.title}
             className="w-full h-full object-cover"
-            onError={() => setImgError(true)}
+            onError={(e) => {
+              if (item.posterUrl && e.currentTarget.src !== item.posterUrl) {
+                e.currentTarget.src = item.posterUrl;
+              } else {
+                setImgError(true);
+              }
+            }}
             loading="lazy"
           />
         ) : (

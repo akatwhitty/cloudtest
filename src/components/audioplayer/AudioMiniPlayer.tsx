@@ -44,7 +44,14 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, onClose
       const localPath = await getDownloadedFilePath(track);
       if (localPath) {
         setIsLocal(true);
-        return convertFileSrc(localPath);
+        try {
+          const res = await invoke<{ file_url: string }>("start_local_file_stream", {
+            filePath: localPath,
+          });
+          return res.file_url;
+        } catch {
+          return convertFileSrc(localPath);
+        }
       }
       setIsLocal(false);
 
