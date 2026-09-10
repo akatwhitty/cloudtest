@@ -50,30 +50,14 @@ export function MusicLibraryPage() {
   );
   const library = musicLibraries[0];
 
-  // Artists are merged across every music library so a second library's
-  // albums land under the same artist rather than disappearing.
+  // Artists are unified across all music libraries, deduplicating tracks
+  // and albums and deferring duplicate tracks to the local version.
   const artists = useMemo(() => {
-    const merged = new Map<string, MusicArtist>();
-    for (const lib of musicLibraries) {
-      for (const artist of selectMusicArtists(mediaItems, lib.id)) {
-        const existing = merged.get(artist.name);
-        if (!existing) {
-          merged.set(artist.name, artist);
-          continue;
-        }
-        for (const [albumName, album] of Object.entries(artist.albums)) {
-          if (existing.albums[albumName]) {
-            existing.albums[albumName].tracks.push(...album.tracks);
-          } else {
-            existing.albums[albumName] = album;
-            existing.albumCount++;
-          }
-        }
-        existing.trackCount += artist.trackCount;
-        if (!existing.posterUrl) existing.posterUrl = artist.posterUrl;
-      }
-    }
-    return [...merged.values()].sort((a, b) => a.name.localeCompare(b.name));
+    const musicLibIds = new Set(musicLibraries.map((l) => l.id));
+    const musicItems = Object.fromEntries(
+      Object.entries(mediaItems).filter(([_, item]) => musicLibIds.has(item.libraryId))
+    );
+    return selectMusicArtists(musicItems);
   }, [mediaItems, musicLibraries]);
 
   const filteredArtists = useMemo(() => {

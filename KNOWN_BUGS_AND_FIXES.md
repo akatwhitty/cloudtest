@@ -57,6 +57,7 @@ switching, rclone bundling) that were never written, and the claims were believe
 45. [Local-First Playback Check (< 0.2ms Delay-Free Fallback)](#45-local-first-playback-check--02ms-delay-free-fallback)
 46. [Playlists Engine with Local SQLite Persistence & Remote Sync](#46-playlists-engine-with-local-sqlite-persistence--remote-sync)
 47. [Favorites System with Remote Backup Synchronization & Filter UI](#47-favorites-system-with-remote-backup-synchronization--filter-ui)
+48. [Local Folder Libraries & Unified View Deduplication](#48-local-folder-libraries--unified-view-deduplication)
 
 **Historical / Superseded**
 * Items 21, 22, 24 superseded by items 30 and 38.
@@ -470,6 +471,25 @@ switching, rclone bundling) that were never written, and the claims were believe
      - Added Heart indicator badge on favorited `MediaCard` thumbnails.
      - Added "Favorites" shelf on `HomePage.tsx`.
      - Added dedicated "Favorites" filter toggle button in `LibraryPage.tsx` next to search & sort.
+* **Status:** `RESOLVED` (v0.5.4)
+
+---
+
+### 48. Local Folder Libraries & Unified View Deduplication
+* **Symptom:** Libraries only supported remote rclone paths (e.g. `gdrive:Movies`). Users could not add local folders (e.g. `/home/user/Movies`, external drives, or local downloads) into libraries for a unified view. Furthermore, when both remote and local folders were configured, duplicate copies appeared separately instead of unifying and preferring the local copy.
+* **Fix:**
+  1. **Tauri Asset Protocol Scope Expansion (`tauri.conf.json`):** Expanded `assetProtocol.scope` to `["**"]` allowing HTML5 media players to read local media files from any user-selected disk directory.
+  2. **Local Folder Picker (`src/lib/tauri.ts`):** Added `pickLocalFolder()` using `@tauri-apps/plugin-dialog` (`open({ directory: true })`) to allow one-click folder selection from native OS dialogs.
+  3. **Folder Source Configuration (`SettingsPage.tsx` & `LibrariesStep.tsx`):**
+     - Added dedicated "Remote…" and "Local…" browse buttons beside every folder path input.
+     - Enhanced configured library cards with `<HardDrive /> Local` and `<Cloud /> Remote` badges.
+     - Added local computer folder support directly in initial setup wizard (`LibrariesStep.tsx`).
+  4. **Robust Deduplication & Local Deferral Engine (`store/appStore.ts`):**
+     - Implemented `isLocalPath(path)` and `isLocalItem(item)`.
+     - Implemented `getMediaItemDeduplicationKey(item)` matching by metadataId, TV show/season/episode, music artist/album/track, book author/title, and normalized movie title+year.
+     - Implemented `deduplicateMediaItems(items)`: whenever duplicate items exist between remote and local storage, the **local version** is preferred and returned in the unified view, inheriting any richer online metadata from the remote record.
+     - Implemented unified grouping across all TV libraries (`selectTvShows`) and music libraries (`selectMusicArtists`), seamlessly merging multiple remote and local sources into single unified shows and artists.
+     - Connected `selectItemsByLibrary`, `selectInProgress`, `selectFavoriteItems`, `LibraryPage`, `TvLibraryPage`, `MusicLibraryPage`, and `MediaDetailPage` to defer duplicate titles to their local copy.
 * **Status:** `RESOLVED` (v0.5.4)
 
 ---

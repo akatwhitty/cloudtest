@@ -68,15 +68,18 @@ pub async fn scan_library_files(
 
     // A recursive lsjson over a large remote can take minutes — keep it off
     // the async runtime so other commands stay responsive.
-    let output = TokioCommand::new(&rclone)
-        .args([
-            "lsjson",
-            "--config", &config_path,
-            "--recursive",
-            "--no-modtime",
-            "--files-only",
-            &remote_path,
-        ])
+    let mut cmd = TokioCommand::new(&rclone);
+    cmd.arg("lsjson");
+    if !config_path.is_empty() && std::path::Path::new(&config_path).exists() {
+        cmd.args(["--config", &config_path]);
+    }
+    cmd.args([
+        "--recursive",
+        "--no-modtime",
+        "--files-only",
+        &remote_path,
+    ]);
+    let output = cmd
         .output()
         .await
         .map_err(|e| format!("Failed to run rclone: {}", e))?;

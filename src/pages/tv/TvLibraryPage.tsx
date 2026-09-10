@@ -20,10 +20,13 @@ export function TvLibraryPage() {
   );
   const library = tvLibraries[0];
 
-  const shows = useMemo(
-    () => tvLibraries.flatMap((lib) => selectTvShows(mediaItems, lib.id)),
-    [mediaItems, tvLibraries]
-  );
+  const shows = useMemo(() => {
+    const tvLibIds = new Set(tvLibraries.map((l) => l.id));
+    const tvItems = Object.fromEntries(
+      Object.entries(mediaItems).filter(([_, item]) => tvLibIds.has(item.libraryId))
+    );
+    return selectTvShows(tvItems);
+  }, [mediaItems, tvLibraries]);
 
   const filtered = useMemo(() => {
     if (!search.trim()) return shows;

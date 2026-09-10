@@ -106,14 +106,13 @@ pub async fn list_remote_path(
 ) -> Result<Vec<RcloneListItem>, String> {
     let rclone = rclone_binary(&app);
 
-    let output = TokioCommand::new(&rclone)
-        .args([
-            "lsjson",
-            "--config",
-            &config_path,
-            "--no-modtime",
-            &remote_path,
-        ])
+    let mut cmd = TokioCommand::new(&rclone);
+    cmd.arg("lsjson");
+    if !config_path.is_empty() && std::path::Path::new(&config_path).exists() {
+        cmd.args(["--config", &config_path]);
+    }
+    cmd.args(["--no-modtime", &remote_path]);
+    let output = cmd
         .output()
         .await
         .map_err(|e| format!("Failed to run rclone: {}. Is rclone installed?", e))?;

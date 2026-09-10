@@ -22,6 +22,7 @@
         "fullscreen": false,
         "decorations": true,
         "transparent": false,
+        "theme": "Dark",
         "center": true
       }
     ],
@@ -39,8 +40,7 @@
       "assetProtocol": {
         "enable": true,
         "scope": [
-          "$TEMP/**",
-          "$APPCACHE/**"
+          "**"
         ]
       }
     }

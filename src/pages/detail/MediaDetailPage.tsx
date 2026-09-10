@@ -1,8 +1,14 @@
-import { useState } from "react";
+import { useState, useMemo } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { motion } from "framer-motion";
-import { ArrowLeft, Play, Star, Clock, Calendar, Tag, Wrench, Download } from "lucide-react";
-import { useAppStore, type MediaItem } from "../../store/appStore";
+import { ArrowLeft, Play, Star, Clock, Calendar, Tag, Wrench, Download, CheckCircle2, HardDrive } from "lucide-react";
+import {
+  useAppStore,
+  isLocalItem,
+  getMediaItemDeduplicationKey,
+  mergeMediaItems,
+  type MediaItem,
+} from "../../store/appStore";
 import { FixMatchModal } from "../../components/library/FixMatchModal";
 import { AUDIO_EXTENSIONS } from "../../lib/mediaTypes";
 import { downloadSingleItem } from "../../lib/downloadManager";
@@ -12,9 +18,20 @@ import { AddToPlaylistButton } from "../../components/playlist/AddToPlaylistButt
 export function MediaDetailPage() {
   const location = useLocation();
   const navigate = useNavigate();
-  const { watchProgress } = useAppStore();
-  const item = location.state?.item as MediaItem | undefined;
+  const { watchProgress, mediaItems } = useAppStore();
+  const rawItem = location.state?.item as MediaItem | undefined;
   const [showFixMatch, setShowFixMatch] = useState(false);
+
+  // If a duplicate exists locally, defer to the local version
+  const item = useMemo(() => {
+    if (!rawItem) return undefined;
+    if (isLocalItem(rawItem)) return rawItem;
+    const key = getMediaItemDeduplicationKey(rawItem);
+    const localMatch = Object.values(mediaItems).find(
+      (m) => isLocalItem(m) && getMediaItemDeduplicationKey(m) === key
+    );
+    return localMatch ? mergeMediaItems(localMatch, rawItem) : rawItem;
+  }, [rawItem, mediaItems]);
 
   if (!item) {
     return (
@@ -104,6 +121,12 @@ export function MediaDetailPage() {
 
         {/* Meta row */}
         <div className="flex flex-wrap items-center gap-4 mb-6 text-subtle font-body text-sm">
+          {isLocalItem(item) && (
+            <span className="px-2 py-0.5 rounded text-[11px] font-semibold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 flex items-center gap-1">
+              <HardDrive size={11} />
+              Local File
+            </span>
+          )}
           {item.year && (
             <span className="flex items-center gap-1.5">
               <Calendar size={13} />
@@ -157,14 +180,24 @@ export function MediaDetailPage() {
           <FavoriteButton itemId={item.id} size="lg" showLabel />
           <AddToPlaylistButton items={item} size="lg" showLabel />
 
-          <button
-            onClick={() => downloadSingleItem(item)}
-            className="btn-secondary flex items-center gap-2 px-4 py-3"
-            title={`Download "${item.title}"`}
-          >
-            <Download size={16} />
-            Download
-          </button>
+          {isLocalItem(item) ? (
+            <div
+              className="btn-secondary opacity-75 cursor-default flex items-center gap-2 px-4 py-3 text-emerald-400"
+              title="This title is stored locally on your device"
+            >
+              <CheckCircle2 size={16} />
+              Stored Locally
+            </div>
+          ) : (
+            <button
+              onClick={() => downloadSingleItem(item)}
+              className="btn-secondary flex items-center gap-2 px-4 py-3"
+              title={`Download "${item.title}"`}
+            >
+              <Download size={16} />
+              Download
+            </button>
+          )}
 
           <button
             onClick={() => setShowFixMatch(true)}

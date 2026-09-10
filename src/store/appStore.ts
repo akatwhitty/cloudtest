@@ -518,10 +518,172 @@ export const useAppStore = create<AppStore>()(
 
 // ─── Selectors ────────────────────────────────────────────────────────────────
 
+// ─── Local Path & Deduplication Helpers ─────────────────────────────────────
+
+export function isLocalPath(path?: string): boolean {
+  if (!path) return false;
+  // Unix absolute path or home path
+  if (path.startsWith("/") || path.startsWith("~") || path.startsWith("./") || path.startsWith("../")) {
+    return true;
+  }
+  // Windows absolute path (e.g., C:\ or C:/ or \\server\share)
+  if (/^[a-zA-Z]:[\\/]/.test(path) || path.startsWith("\\\\")) {
+    return true;
+  }
+  // If path has no remote prefix before colon
+  const colonIndex = path.indexOf(":");
+  if (colonIndex === -1) {
+    return true;
+  }
+  // Windows single letter drive like C:
+  if (colonIndex === 1 && /^[a-zA-Z]$/.test(path.slice(0, 1))) {
+    return true;
+  }
+  return false;
+}
+
+export function isLocalItem(item?: MediaItem): boolean {
+  if (!item) return false;
+  return isLocalPath(item.remotePath);
+}
+
+function normalizeKeyStr(str?: string): string {
+  if (!str) return "";
+  return str
+    .toLowerCase()
+    .replace(/['".,_\-\(\)\[\]]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Computes a deduplication fingerprint for a media item.
+ * Items referring to the same content share the same fingerprint.
+ */
+export function getMediaItemDeduplicationKey(item: MediaItem): string {
+  // 1. Matched online metadata identifier (Cinemeta / TMDb / MusicBrainz / OpenLibrary / PornDB)
+  if (item.metadataId && item.metadataSource) {
+    return `${item.libraryType}:meta:${item.metadataSource}:${item.metadataId}`;
+  }
+
+  // 2. TV episode: show + season + episode
+  if (item.libraryType === "tv") {
+    const show = normalizeKeyStr(item.showTitle || item.title);
+    if (item.season !== undefined && item.episode !== undefined) {
+      return `tv:ep:${show}:s${item.season}:e${item.episode}`;
+    }
+  }
+
+  // 3. Music track: artist + album + (trackNumber or title)
+  if (item.libraryType === "music") {
+    const artist = normalizeKeyStr(item.artist);
+    const album = normalizeKeyStr(item.album);
+    const trackNum = item.trackNumber ? `trk:${item.trackNumber}` : "";
+    const title = normalizeKeyStr(item.title);
+    if (artist && (album || trackNum)) {
+      return `music:${artist}:${album}:${trackNum || title}`;
+    }
+  }
+
+  // 4. Books / Audiobooks: author + title (or album)
+  if (item.libraryType === "books" || item.libraryType === "audiobooks") {
+    const author = normalizeKeyStr(item.author || item.artist);
+    const title = normalizeKeyStr(item.album || item.title);
+    if (author && title) {
+      return `${item.libraryType}:${author}:${title}`;
+    }
+  }
+
+  // 5. General / Movies / Adult: title + year (or title)
+  const normTitle = normalizeKeyStr(item.title);
+  if (normTitle) {
+    const yearStr = item.year ? `:${item.year}` : "";
+    return `${item.libraryType}:title:${normTitle}${yearStr}`;
+  }
+
+  // Fallback to filename
+  return `${item.libraryType}:file:${item.filename.toLowerCase().trim()}`;
+}
+
+/**
+ * Merges two duplicate items, preferring fields from `preferred` while inheriting
+ * any richer metadata present in `secondary`.
+ */
+export function mergeMediaItems(preferred: MediaItem, secondary: MediaItem): MediaItem {
+  return {
+    ...secondary,
+    ...preferred,
+    posterUrl: preferred.posterUrl || secondary.posterUrl,
+    backdropUrl: preferred.backdropUrl || secondary.backdropUrl,
+    thumbUrl: preferred.thumbUrl || secondary.thumbUrl,
+    overview: preferred.overview || secondary.overview,
+    rating: preferred.rating || secondary.rating,
+    genres: (preferred.genres && preferred.genres.length > 0) ? preferred.genres : secondary.genres,
+    duration: preferred.duration || secondary.duration,
+    year: preferred.year || secondary.year,
+    metadataId: preferred.metadataId || secondary.metadataId,
+    metadataSource: preferred.metadataSource || secondary.metadataSource,
+    metadataConfidence: preferred.metadataConfidence || secondary.metadataConfidence,
+    episodeTitle: preferred.episodeTitle || secondary.episodeTitle,
+    showTitle: preferred.showTitle || secondary.showTitle,
+    showPosterUrl: preferred.showPosterUrl || secondary.showPosterUrl,
+    showBackdropUrl: preferred.showBackdropUrl || secondary.showBackdropUrl,
+    showOverview: preferred.showOverview || secondary.showOverview,
+    artist: preferred.artist || secondary.artist,
+    album: preferred.album || secondary.album,
+    trackNumber: preferred.trackNumber || secondary.trackNumber,
+    author: preferred.author || secondary.author,
+  };
+}
+
+/**
+ * Deduplicates a list of media items.
+ * If duplicate items are detected (same content across local and remote sources),
+ * the LOCAL version is always preferred and returned in the unified view.
+ */
+export function deduplicateMediaItems(items: MediaItem[]): MediaItem[] {
+  const map = new Map<string, MediaItem>();
+
+  for (const item of items) {
+    const key = getMediaItemDeduplicationKey(item);
+    const existing = map.get(key);
+
+    if (!existing) {
+      map.set(key, item);
+      continue;
+    }
+
+    const itemIsLocal = isLocalItem(item);
+    const existingIsLocal = isLocalItem(existing);
+
+    if (itemIsLocal && !existingIsLocal) {
+      // Local version supersedes remote duplicate
+      map.set(key, mergeMediaItems(item, existing));
+    } else if (!itemIsLocal && existingIsLocal) {
+      // Keep existing local version, inherit any new metadata
+      map.set(key, mergeMediaItems(existing, item));
+    } else {
+      // Both local or both remote: prefer higher confidence or newer item
+      const preferNew =
+        (item.metadataConfidence === "high" && existing.metadataConfidence !== "high") ||
+        (item.posterUrl && !existing.posterUrl) ||
+        item.addedAt > existing.addedAt;
+      if (preferNew) {
+        map.set(key, mergeMediaItems(item, existing));
+      } else {
+        map.set(key, mergeMediaItems(existing, item));
+      }
+    }
+  }
+
+  return Array.from(map.values());
+}
+
+// ─── Selectors ────────────────────────────────────────────────────────────────
+
 export function selectItemsByLibrary(items: Record<string, MediaItem>, libraryId: string): MediaItem[] {
-  return Object.values(items)
-    .filter((i) => i.libraryId === libraryId)
-    .sort((a, b) => b.addedAt - a.addedAt);
+  const raw = Object.values(items).filter((i) => i.libraryId === libraryId);
+  return deduplicateMediaItems(raw).sort((a, b) => b.addedAt - a.addedAt);
 }
 
 export function selectRecentlyAdded(items: Record<string, MediaItem>, libraryId: string, limit = 20): MediaItem[] {
@@ -533,11 +695,30 @@ export function selectInProgress(
   progress: Record<string, WatchProgress>,
   limit = 20
 ): (MediaItem & { progress: WatchProgress })[] {
-  return Object.values(progress)
+  const deduped = deduplicateMediaItems(Object.values(items));
+  const keyToPreferred = new Map<string, MediaItem>();
+  for (const item of deduped) {
+    keyToPreferred.set(getMediaItemDeduplicationKey(item), item);
+  }
+
+  const result: (MediaItem & { progress: WatchProgress })[] = [];
+  const seenIds = new Set<string>();
+
+  const sortedProgress = Object.values(progress)
     .filter((p) => !p.completed && p.position > 30 && items[p.itemId])
-    .sort((a, b) => b.lastWatchedAt - a.lastWatchedAt)
-    .slice(0, limit)
-    .map((p) => ({ ...items[p.itemId], progress: p }));
+    .sort((a, b) => b.lastWatchedAt - a.lastWatchedAt);
+
+  for (const p of sortedProgress) {
+    const raw = items[p.itemId];
+    if (!raw) continue;
+    const preferred = keyToPreferred.get(getMediaItemDeduplicationKey(raw)) ?? raw;
+    if (!seenIds.has(preferred.id)) {
+      seenIds.add(preferred.id);
+      result.push({ ...preferred, progress: p });
+    }
+  }
+
+  return result.slice(0, limit);
 }
 
 // ─── Music hierarchy ──────────────────────────────────────────────────────────
@@ -558,10 +739,11 @@ export type MusicArtist = {
   trackCount: number;
 };
 
-export function selectMusicArtists(items: Record<string, MediaItem>, libraryId: string): MusicArtist[] {
-  const tracks = Object.values(items).filter(
-    (i) => i.libraryId === libraryId && (i.libraryType === "music" || i.libraryType === "audiobooks")
+export function selectMusicArtists(items: Record<string, MediaItem>, libraryId?: string): MusicArtist[] {
+  const rawTracks = Object.values(items).filter(
+    (i) => (libraryId ? i.libraryId === libraryId : true) && (i.libraryType === "music" || i.libraryType === "audiobooks")
   );
+  const tracks = deduplicateMediaItems(rawTracks);
   const artistMap: Record<string, MusicArtist> = {};
   for (const track of tracks) {
     const artistName = track.artist ?? "Unknown Artist";
@@ -603,11 +785,11 @@ export type AudiobookGroup = {
   tracks: MediaItem[];
 };
 
-export function selectAudiobooks(items: Record<string, MediaItem>, libraryId: string): AudiobookGroup[] {
-  const books = Object.values(items).filter(
-    (i) => i.libraryId === libraryId && (i.libraryType === "audiobooks" || i.libraryType === "books")
+export function selectAudiobooks(items: Record<string, MediaItem>, libraryId?: string): AudiobookGroup[] {
+  const rawBooks = Object.values(items).filter(
+    (i) => (libraryId ? i.libraryId === libraryId : true) && (i.libraryType === "audiobooks" || i.libraryType === "books")
   );
-
+  const books = deduplicateMediaItems(rawBooks);
   const groupMap: Record<string, AudiobookGroup> = {};
 
   for (const item of books) {
@@ -620,7 +802,7 @@ export function selectAudiobooks(items: Record<string, MediaItem>, libraryId: st
         year: item.year,
         posterUrl: item.posterUrl,
         overview: item.overview,
-        libraryId,
+        libraryId: item.libraryId,
         tracks: [],
       };
     }
@@ -638,11 +820,12 @@ export function selectAudiobooks(items: Record<string, MediaItem>, libraryId: st
 }
 
 // Group TV episodes into Show -> Season -> Episode hierarchy
-export function selectTvShows(items: Record<string, MediaItem>, libraryId: string): TvShow[] {
-  const episodes = Object.values(items).filter(
-    (i) => i.libraryId === libraryId && i.libraryType === "tv"
+export function selectTvShows(items: Record<string, MediaItem>, libraryId?: string): TvShow[] {
+  const rawEpisodes = Object.values(items).filter(
+    (i) => (libraryId ? i.libraryId === libraryId : true) && i.libraryType === "tv"
   ) as TvEpisode[];
 
+  const episodes = deduplicateMediaItems(rawEpisodes) as TvEpisode[];
   const showMap: Record<string, TvShow> = {};
 
   for (const ep of episodes) {
@@ -656,7 +839,7 @@ export function selectTvShows(items: Record<string, MediaItem>, libraryId: strin
         overview: ep.showOverview ?? ep.overview,
         rating: ep.rating,
         year: ep.year,
-        libraryId,
+        libraryId: ep.libraryId,
         seasons: {},
         episodeCount: 0,
       };
@@ -678,10 +861,26 @@ export function selectFavoriteItems(
   items: Record<string, MediaItem>,
   favorites: Record<string, number>
 ): MediaItem[] {
-  return Object.keys(favorites)
-    .filter((id) => Boolean(items[id]))
-    .map((id) => items[id])
-    .sort((a, b) => (favorites[b.id] ?? 0) - (favorites[a.id] ?? 0));
+  const deduped = deduplicateMediaItems(Object.values(items));
+  const keyToPreferred = new Map<string, MediaItem>();
+  for (const item of deduped) {
+    keyToPreferred.set(getMediaItemDeduplicationKey(item), item);
+  }
+
+  const result: MediaItem[] = [];
+  const seenIds = new Set<string>();
+
+  for (const id of Object.keys(favorites)) {
+    const raw = items[id];
+    if (!raw) continue;
+    const preferred = keyToPreferred.get(getMediaItemDeduplicationKey(raw)) ?? raw;
+    if (!seenIds.has(preferred.id)) {
+      seenIds.add(preferred.id);
+      result.push(preferred);
+    }
+  }
+
+  return result.sort((a, b) => (favorites[b.id] ?? 0) - (favorites[a.id] ?? 0));
 }
 
 export function selectPlaylistItems(

@@ -11,9 +11,11 @@ import {
   Trash2,
   ChevronRight,
   FolderOpen,
+  HardDrive,
 } from "lucide-react";
-import { useAppStore, type Library } from "../../store/appStore";
+import { useAppStore, isLocalPath, type Library } from "../../store/appStore";
 import { RemoteBrowser } from "../common/RemoteBrowser";
+import { pickLocalFolder } from "../../lib/tauri";
 
 type Props = {
   onNext: () => void;
@@ -87,16 +89,30 @@ function LibraryRow({
 
         {/* Remote + path row */}
         <div className="flex items-center gap-2">
-          <FolderOpen size={14} className="text-subtle flex-shrink-0" />
+          {isLocalPath(firstPath) ? (
+            <HardDrive size={14} className="text-emerald-400 flex-shrink-0" />
+          ) : (
+            <FolderOpen size={14} className="text-subtle flex-shrink-0" />
+          )}
           <select
-            value={currentRemoteName}
-            onChange={(e) => handleRemoteChange(e.target.value)}
+            value={isLocalPath(firstPath) ? "__local__" : currentRemoteName}
+            onChange={async (e) => {
+              if (e.target.value === "__local__") {
+                const picked = await pickLocalFolder();
+                if (picked) {
+                  onUpdate({ remotePaths: [picked] });
+                }
+              } else {
+                handleRemoteChange(e.target.value);
+              }
+            }}
             className="bg-surface border border-border rounded-lg px-3 py-1.5 text-text text-xs font-body outline-none focus:border-accent transition-colors flex-shrink-0"
           >
-            <option value="">Remote…</option>
+            <option value="">Source…</option>
+            <option value="__local__">📁 Local Computer Folder</option>
             {remotes.map((r) => (
               <option key={r.name} value={r.name}>
-                {r.name} ({r.type})
+                ☁️ {r.name} ({r.type})
               </option>
             ))}
           </select>
@@ -104,19 +120,38 @@ function LibraryRow({
           {/* Path display + Browse */}
           <div className="flex-1 flex items-center gap-2 bg-surface border border-border rounded-lg px-3 py-1.5 min-w-0">
             <span className="font-mono text-xs flex-1 truncate min-w-0">
-              {currentRemoteName ? (
+              {isLocalPath(firstPath) ? (
+                firstPath
+              ) : currentRemoteName ? (
                 subPath || <span className="text-subtle italic">/ root</span>
               ) : (
-                <span className="text-subtle italic">select a remote first</span>
+                <span className="text-subtle italic">select a remote or local folder</span>
               )}
             </span>
-            <button
-              onClick={() => setShowBrowser(true)}
-              disabled={!currentRemoteName}
-              className="text-accent hover:text-accent-glow text-xs font-body font-semibold transition-colors disabled:opacity-30 disabled:cursor-not-allowed flex-shrink-0"
-            >
-              Browse
-            </button>
+            {isLocalPath(firstPath) ? (
+              <button
+                type="button"
+                onClick={async () => {
+                  const picked = await pickLocalFolder();
+                  if (picked) {
+                    const newPaths = [...(lib.remotePaths ?? [])];
+                    newPaths[0] = picked;
+                    onUpdate({ remotePaths: newPaths });
+                  }
+                }}
+                className="text-emerald-400 hover:text-emerald-300 text-xs font-body font-semibold transition-colors flex-shrink-0"
+              >
+                Change…
+              </button>
+            ) : (
+              <button
+                onClick={() => setShowBrowser(true)}
+                disabled={!currentRemoteName}
+                className="text-accent hover:text-accent-glow text-xs font-body font-semibold transition-colors disabled:opacity-30 disabled:cursor-not-allowed flex-shrink-0"
+              >
+                Browse
+              </button>
+            )}
             {(lib.remotePaths?.length ?? 0) > 1 && (
               <span className="text-subtle font-body text-xs flex-shrink-0">
                 +{lib.remotePaths.length - 1} more

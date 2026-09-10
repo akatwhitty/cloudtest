@@ -29,6 +29,16 @@ export async function pickRcloneConfig(): Promise<string | null> {
   return selected as string | null;
 }
 
+// Open a native folder picker for local libraries
+export async function pickLocalFolder(): Promise<string | null> {
+  const selected = await open({
+    directory: true,
+    multiple: false,
+    title: "Select local folder for library",
+  });
+  return selected as string | null;
+}
+
 // Parse rclone config and return list of remotes
 export async function parseRcloneConfig(
   configPath: string

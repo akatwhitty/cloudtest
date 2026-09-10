@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { create } from "zustand";
-import { useAppStore, type MediaItem } from "../store/appStore";
+import { useAppStore, isLocalPath, type MediaItem } from "../store/appStore";
 import { useToastStore } from "../store/toastStore";
 
 export type DownloadItem = {
@@ -203,6 +203,10 @@ export function getMediaSubfolder(item: MediaItem): string {
 
 /** Download a single media item */
 export async function downloadSingleItem(item: MediaItem): Promise<string | null> {
+  if (isLocalPath(item.remotePath)) {
+    useToastStore.getState().addToast(`"${item.title}" is already stored locally on your device`, "info");
+    return null;
+  }
   const subfolder = getMediaSubfolder(item);
   const title = item.episodeTitle || item.title || item.filename;
   return startDownloadJob(title, [
@@ -218,28 +222,37 @@ export async function downloadSingleItem(item: MediaItem): Promise<string | null
 export async function downloadSeason(
   episodes: MediaItem[],
   showTitle: string,
-  seasonNumber: number
+  seasonNum: number
 ): Promise<string | null> {
-  if (!episodes.length) return null;
-  const subfolder = `TV/${showTitle}/Season ${seasonNumber}`;
-  const items: DownloadItem[] = episodes.map((ep) => ({
+  const show = showTitle || "TV Show";
+  const subfolder = `TV/${show}/Season ${seasonNum}`;
+  const remoteEpisodes = episodes.filter((ep) => !isLocalPath(ep.remotePath));
+  if (remoteEpisodes.length === 0) {
+    useToastStore.getState().addToast(`All episodes of ${show} Season ${seasonNum} are already stored locally`, "info");
+    return null;
+  }
+  const items: DownloadItem[] = remoteEpisodes.map((ep) => ({
     remote_path: ep.remotePath,
     filename: ep.filename,
     subfolder,
   }));
-  return startDownloadJob(`${showTitle} Season ${seasonNumber}`, items);
+  return startDownloadJob(`${show} Season ${seasonNum}`, items);
 }
 
-/** Download an entire music album */
+/** Download an entire Music album */
 export async function downloadAlbum(
   tracks: MediaItem[],
   albumTitle: string,
   artistName?: string
 ): Promise<string | null> {
-  if (!tracks.length) return null;
   const artist = artistName || tracks[0]?.artist || "Unknown Artist";
   const subfolder = `Music/${artist}/${albumTitle}`;
-  const items: DownloadItem[] = tracks.map((t) => ({
+  const remoteTracks = tracks.filter((t) => !isLocalPath(t.remotePath));
+  if (remoteTracks.length === 0) {
+    useToastStore.getState().addToast(`All tracks of "${albumTitle}" are already stored locally`, "info");
+    return null;
+  }
+  const items: DownloadItem[] = remoteTracks.map((t) => ({
     remote_path: t.remotePath,
     filename: t.filename,
     subfolder,
@@ -252,6 +265,10 @@ export async function downloadAlbum(
  * Takes < 0.2ms and returns the local file path, or null if not downloaded.
  */
 export async function getDownloadedFilePath(item: MediaItem): Promise<string | null> {
+  // If item is already on a local folder path, return it directly (< 0.01ms)
+  if (isLocalPath(item.remotePath)) {
+    return item.remotePath;
+  }
   try {
     const subfolder = getMediaSubfolder(item);
     const localPath = await invoke<string | null>("find_downloaded_file", {

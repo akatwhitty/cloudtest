@@ -6,6 +6,7 @@ import {
   selectItemsByLibrary,
   selectInProgress,
   selectAudiobooks,
+  deduplicateMediaItems,
   type LibraryType,
   type MediaItem,
 } from "../store/appStore";
@@ -78,7 +79,7 @@ export function LibraryPage({ libraryType }: Props) {
         items.push(...selectItemsByLibrary(mediaItems, lib.id));
       }
     }
-    return { allItems: items, tracksByCardId: tracks };
+    return { allItems: deduplicateMediaItems(items), tracksByCardId: tracks };
   }, [mediaItems, matchingLibraries, isBookLibrary]);
 
   /** Play a card: for a grouped book, queue every chapter in order. */

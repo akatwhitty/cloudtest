@@ -1,11 +1,12 @@
 import { useState, useEffect } from "react";
 import {
   Folder, Lock, RefreshCw, Key, Shield, AlertCircle, Play,
-  Trash2, Plus, Edit2, X, Cloud, EyeOff, Save, Check,
+  Trash2, Plus, Edit2, X, Cloud, EyeOff, Save, Check, HardDrive,
 } from "lucide-react";
 import { getVersion } from "@tauri-apps/api/app";
 import {
   useAppStore,
+  isLocalPath,
   type Library,
   type LibraryType,
   type RcloneRemote,
@@ -16,6 +17,7 @@ import { getLogPath, readLogTail } from "../lib/log";
 import { backupToRemote, restoreFromRemote, BACKUP_FILE } from "../lib/rcloneSync";
 import { artworkCacheStats, clearArtworkCache } from "../lib/artwork";
 import { RemoteBrowser } from "../components/common/RemoteBrowser";
+import { pickLocalFolder } from "../lib/tauri";
 
 type SettingsSection = "libraries" | "apikeys" | "playback" | "adult" | "sync" | "diagnostics";
 
@@ -160,7 +162,7 @@ export function SettingsPage() {
     if (!newLib) return;
     const cleanPaths = newLib.remotePaths.map((p) => p.trim()).filter(Boolean);
     if (!newLib.name.trim() || cleanPaths.length === 0) {
-      useToastStore.getState().addToast("Please provide a name and at least one remote path", "error");
+      useToastStore.getState().addToast("Please provide a name and at least one folder path (remote or local)", "error");
       return;
     }
 
@@ -178,7 +180,7 @@ export function SettingsPage() {
     if (!editingLib) return;
     const cleanPaths = editingLib.remotePaths.map((p) => p.trim()).filter(Boolean);
     if (cleanPaths.length === 0) {
-      useToastStore.getState().addToast("Please provide at least one valid remote path", "error");
+      useToastStore.getState().addToast("Please provide at least one valid folder path (remote or local)", "error");
       return;
     }
 
@@ -337,7 +339,7 @@ export function SettingsPage() {
                 </div>
 
                 <div>
-                  <label className="text-subtle text-xs mb-1.5 block">Remote Paths (e.g. gdrive:Movies or myremote:Media/Books)</label>
+                  <label className="text-subtle text-xs mb-1.5 block">Folder Paths (Remote e.g. gdrive:Movies or Local e.g. /home/user/Movies)</label>
                   <div className="space-y-2">
                     {newLib.remotePaths.map((path, i) => (
                       <div key={i} className="flex items-center gap-2">
@@ -349,15 +351,33 @@ export function SettingsPage() {
                             updated[i] = e.target.value;
                             setNewLib({ ...newLib, remotePaths: updated });
                           }}
-                          placeholder="gdrive:Path/To/Folder"
+                          placeholder="gdrive:Path or /home/user/Media"
                           className="input-field text-sm font-mono flex-1"
                         />
                         <button
                           type="button"
                           onClick={() => setShowBrowserFor({ mode: "new", pathIndex: i })}
-                          className="btn-secondary text-xs py-2 px-3 flex-shrink-0"
+                          className="btn-secondary text-xs py-2 px-3 flex-shrink-0 flex items-center gap-1"
+                          title="Browse remote storage"
                         >
-                          Browse
+                          <Cloud size={12} />
+                          Remote…
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const picked = await pickLocalFolder();
+                            if (picked) {
+                              const updated = [...newLib.remotePaths];
+                              updated[i] = picked;
+                              setNewLib({ ...newLib, remotePaths: updated });
+                            }
+                          }}
+                          className="btn-secondary text-xs py-2 px-3 flex-shrink-0 flex items-center gap-1"
+                          title="Browse local computer folder"
+                        >
+                          <HardDrive size={12} />
+                          Local…
                         </button>
                         {newLib.remotePaths.length > 1 && (
                           <button
@@ -427,7 +447,7 @@ export function SettingsPage() {
                       </div>
 
                       <div>
-                        <label className="text-subtle text-xs mb-1.5 block">Remote Paths</label>
+                        <label className="text-subtle text-xs mb-1.5 block">Folder Paths (Remote e.g. gdrive:Movies or Local e.g. /home/user/Movies)</label>
                         <div className="space-y-2">
                           {editingLib.remotePaths.map((path, i) => (
                             <div key={i} className="flex items-center gap-2">
@@ -439,15 +459,33 @@ export function SettingsPage() {
                                   updated[i] = e.target.value;
                                   setEditingLib({ ...editingLib, remotePaths: updated });
                                 }}
-                                placeholder="gdrive:Path/To/Folder"
+                                placeholder="gdrive:Path or /home/user/Media"
                                 className="input-field text-sm font-mono flex-1"
                               />
                               <button
                                 type="button"
                                 onClick={() => setShowBrowserFor({ mode: "edit", pathIndex: i })}
-                                className="btn-secondary text-xs py-2 px-3 flex-shrink-0"
+                                className="btn-secondary text-xs py-2 px-3 flex-shrink-0 flex items-center gap-1"
+                                title="Browse remote storage"
                               >
-                                Browse
+                                <Cloud size={12} />
+                                Remote…
+                              </button>
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  const picked = await pickLocalFolder();
+                                  if (picked) {
+                                    const updated = [...editingLib.remotePaths];
+                                    updated[i] = picked;
+                                    setEditingLib({ ...editingLib, remotePaths: updated });
+                                  }
+                                }}
+                                className="btn-secondary text-xs py-2 px-3 flex-shrink-0 flex items-center gap-1"
+                                title="Browse local computer folder"
+                              >
+                                <HardDrive size={12} />
+                                Local…
                               </button>
                               {editingLib.remotePaths.length > 1 && (
                                 <button
@@ -471,7 +509,7 @@ export function SettingsPage() {
                           onClick={() => setEditingLib({ ...editingLib, remotePaths: [...editingLib.remotePaths, ""] })}
                           className="mt-2 text-accent text-xs font-body hover:underline flex items-center gap-1"
                         >
-                          <Plus size={12} /> Add Path
+                          <Plus size={12} /> Add Another Folder Path
                         </button>
                       </div>
 
@@ -493,9 +531,20 @@ export function SettingsPage() {
                             {lib.type}
                           </span>
                         </div>
-                        <div className="space-y-0.5">
+                        <div className="space-y-1">
                           {lib.remotePaths.map((p, idx) => (
-                            <p key={idx} className="text-xs font-mono text-subtle truncate max-w-lg">{p}</p>
+                            <div key={idx} className="flex items-center gap-1.5 text-xs font-mono text-subtle truncate max-w-lg">
+                              {isLocalPath(p) ? (
+                                <span className="flex items-center gap-1 text-emerald-400 bg-emerald-500/10 px-1.5 py-0.5 rounded text-[10px] font-semibold flex-shrink-0">
+                                  <HardDrive size={10} /> Local
+                                </span>
+                              ) : (
+                                <span className="flex items-center gap-1 text-sky-400 bg-sky-500/10 px-1.5 py-0.5 rounded text-[10px] font-semibold flex-shrink-0">
+                                  <Cloud size={10} /> Remote
+                                </span>
+                              )}
+                              <span className="truncate">{p}</span>
+                            </div>
                           ))}
                         </div>
                       </div>

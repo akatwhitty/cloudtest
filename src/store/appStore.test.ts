@@ -4,6 +4,8 @@ import {
   selectTvShows,
   selectMusicArtists,
   selectInProgress,
+  isLocalPath,
+  deduplicateMediaItems,
   type MediaItem,
   type WatchProgress,
 } from "./appStore";
@@ -120,5 +122,111 @@ describe("selectInProgress", () => {
     const items = asMap([item({ id: "a" })]);
     const p = { a: progress({ itemId: "a" }), ghost: progress({ itemId: "ghost" }) };
     expect(selectInProgress(items, p)).toHaveLength(1);
+  });
+});
+
+describe("isLocalPath", () => {
+  it("recognizes unix and windows local paths", () => {
+    expect(isLocalPath("/home/user/media/movie.mp4")).toBe(true);
+    expect(isLocalPath("~/Downloads/media.mkv")).toBe(true);
+    expect(isLocalPath("./media/test.mp3")).toBe(true);
+    expect(isLocalPath("C:\\Media\\video.mp4")).toBe(true);
+    expect(isLocalPath("D:/Audio/track.flac")).toBe(true);
+    expect(isLocalPath("\\\\server\\share\\video.mkv")).toBe(true);
+  });
+
+  it("recognizes remote paths", () => {
+    expect(isLocalPath("gdrive:Movies/Inception.mkv")).toBe(false);
+    expect(isLocalPath("seedbox:TV/Show/S01E01.mkv")).toBe(false);
+    expect(isLocalPath("premiumize:Books/book.epub")).toBe(false);
+  });
+});
+
+describe("deduplicateMediaItems & defer to local", () => {
+  it("defers to the local version when both remote and local duplicates exist", () => {
+    const remoteMovie = item({
+      id: "remote-1",
+      remotePath: "gdrive:Movies/Inception (2010)/Inception.mkv",
+      title: "Inception",
+      year: 2010,
+      posterUrl: "https://image.tmdb.org/t/p/w500/remote-poster.jpg",
+      metadataId: "tt1375666",
+      metadataSource: "cinemeta",
+    });
+
+    const localMovie = item({
+      id: "local-1",
+      remotePath: "/home/user/Movies/Inception (2010)/Inception.mkv",
+      title: "Inception",
+      year: 2010,
+      metadataId: "tt1375666",
+      metadataSource: "cinemeta",
+    });
+
+    const result = deduplicateMediaItems([remoteMovie, localMovie]);
+    expect(result).toHaveLength(1);
+    expect(result[0].id).toBe("local-1");
+    expect(result[0].remotePath).toBe("/home/user/Movies/Inception (2010)/Inception.mkv");
+    // Inherited poster from remote
+    expect(result[0].posterUrl).toBe("https://image.tmdb.org/t/p/w500/remote-poster.jpg");
+  });
+
+  it("defers TV episode duplicates to the local version in selectTvShows", () => {
+    const remoteEp = item({
+      id: "rem-ep1",
+      libraryType: "tv",
+      remotePath: "gdrive:TV/Breaking Bad/Season 1/S01E01.mkv",
+      showTitle: "Breaking Bad",
+      season: 1,
+      episode: 1,
+      showPosterUrl: "https://poster.jpg",
+    });
+
+    const localEp = item({
+      id: "loc-ep1",
+      libraryType: "tv",
+      remotePath: "/home/user/TV/Breaking Bad/Season 1/S01E01.mkv",
+      showTitle: "Breaking Bad",
+      season: 1,
+      episode: 1,
+    });
+
+    const shows = selectTvShows(asMap([remoteEp, localEp]));
+    expect(shows).toHaveLength(1);
+    expect(shows[0].seasons[1].episodes).toHaveLength(1);
+    expect(shows[0].seasons[1].episodes[0].id).toBe("loc-ep1");
+    expect(shows[0].seasons[1].episodes[0].remotePath).toBe("/home/user/TV/Breaking Bad/Season 1/S01E01.mkv");
+  });
+
+  it("defers Music track duplicates to the local version in selectMusicArtists", () => {
+    const remoteTrack = item({
+      id: "rem-tr1",
+      libraryType: "music",
+      remotePath: "gdrive:Music/Radiohead/Kid A/01 Everything in Its Right Place.flac",
+      artist: "Radiohead",
+      album: "Kid A",
+      trackNumber: 1,
+      title: "Everything in Its Right Place",
+      posterUrl: "https://art.jpg",
+    });
+
+    const localTrack = item({
+      id: "loc-tr1",
+      libraryType: "music",
+      remotePath: "/home/user/Music/Radiohead/Kid A/01 Everything in Its Right Place.mp3",
+      artist: "Radiohead",
+      album: "Kid A",
+      trackNumber: 1,
+      title: "Everything in Its Right Place",
+    });
+
+    const artists = selectMusicArtists(asMap([remoteTrack, localTrack]));
+    expect(artists).toHaveLength(1);
+    const album = artists[0].albums["Kid A"];
+    expect(album.tracks).toHaveLength(1);
+    expect(album.tracks[0].id).toBe("loc-tr1");
+    expect(album.tracks[0].remotePath).toBe("/home/user/Music/Radiohead/Kid A/01 Everything in Its Right Place.mp3");
+    // Inherited album art
+    expect(album.tracks[0].posterUrl).toBe("https://art.jpg");
   });
 });
