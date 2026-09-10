@@ -638,47 +638,56 @@ function normalizeKeyStr(str?: string): string {
  * Items referring to the same content share the same fingerprint.
  */
 export function getMediaItemDeduplicationKey(item: MediaItem): string {
-  // 1. Matched online metadata identifier (Cinemeta / TMDb / MusicBrainz / OpenLibrary / PornDB)
-  if (item.metadataId && item.metadataSource) {
-    return `${item.libraryType}:meta:${item.metadataSource}:${item.metadataId}`;
-  }
-
-  // 2. TV episode: show + season + episode
+  // 1. TV episode: show + season + episode
+  // NOTE: For TV, metadataId is the SERIES ID (e.g. IMDb tt0944947 or TMDb 1399).
+  // All episodes of a series share this metadataId, so TV episodes must be
+  // distinguished by show + season + episode (or filename) so distinct episodes are never merged.
   if (item.libraryType === "tv") {
     const show = normalizeKeyStr(item.showTitle || item.title);
-    if (item.season !== undefined && item.episode !== undefined) {
-      return `tv:ep:${show}:s${item.season}:e${item.episode}`;
+    if (item.episode !== undefined) {
+      const season = item.season ?? 1;
+      return `tv:ep:${show}:s${season}:e${item.episode}`;
     }
+    return `tv:ep:${show}:${item.filename.toLowerCase().trim()}`;
   }
 
-  // 3. Music track: artist + album + (trackNumber or title)
+  // 2. Music track: artist + album + (trackNumber or title or filename)
+  // NOTE: For music, iTunes / Deezer metadataId is often the ALBUM collectionId.
+  // Tracks must be distinguished by trackNumber or track title so songs are not collapsed into 1.
   if (item.libraryType === "music") {
     const artist = normalizeKeyStr(item.artist);
     const album = normalizeKeyStr(item.album);
     const trackNum = item.trackNumber ? `trk:${item.trackNumber}` : "";
     const title = normalizeKeyStr(item.title);
     if (artist && (album || trackNum)) {
-      return `music:${artist}:${album}:${trackNum || title}`;
+      return `music:${artist}:${album}:${trackNum || title || item.filename.toLowerCase().trim()}`;
     }
+    return `music:${artist || "unknown"}:${album || "unknown"}:${item.filename.toLowerCase().trim()}`;
   }
 
-  // 4. Books / Audiobooks: author + title (or album)
+  // 3. Audiobooks / Books: author + book title + filename/chapter
+  // NOTE: Audiobooks often have multiple chapter files for the same book (same OpenLibrary metadataId).
+  // Chapters must be kept distinct.
   if (item.libraryType === "books" || item.libraryType === "audiobooks") {
-    const author = normalizeKeyStr(item.author || item.artist);
-    const title = normalizeKeyStr(item.album || item.title);
-    if (author && title) {
-      return `${item.libraryType}:${author}:${title}`;
-    }
+    const author = normalizeKeyStr(item.author || item.artist) || "unknown";
+    const title = normalizeKeyStr(item.album || item.title) || "unknown";
+    const file = item.filename.toLowerCase().trim();
+    return `${item.libraryType}:${author}:${title}:${file}`;
   }
 
-  // 5. General / Movies / Adult: title + year (or title)
+  // 4. Standalone media (Movies / Adult): Matched online metadata identifier (Cinemeta / TMDb / ThePornDB)
+  if (item.metadataId && item.metadataSource) {
+    return `${item.libraryType}:meta:${item.metadataSource}:${item.metadataId}`;
+  }
+
+  // 5. Fallback for Movies / Adult / Unmatched: title + year (or title)
   const normTitle = normalizeKeyStr(item.title);
   if (normTitle) {
     const yearStr = item.year ? `:${item.year}` : "";
     return `${item.libraryType}:title:${normTitle}${yearStr}`;
   }
 
-  // Fallback to filename
+  // 6. Absolute Fallback to filename
   return `${item.libraryType}:file:${item.filename.toLowerCase().trim()}`;
 }
 
@@ -906,10 +915,10 @@ export function selectTvShows(items: Record<string, MediaItem>, libraryId?: stri
   const showMap: Record<string, TvShow> = {};
 
   for (const ep of episodes) {
-    const showKey = ep.showId ?? ep.showTitle ?? ep.title;
+    const showKey = normalizeKeyStr(ep.showTitle) || ep.showId || ep.title;
     if (!showMap[showKey]) {
       showMap[showKey] = {
-        showId: showKey,
+        showId: ep.showId ?? showKey,
         title: ep.showTitle ?? ep.title,
         posterUrl: ep.showPosterUrl ?? ep.posterUrl,
         backdropUrl: ep.showBackdropUrl ?? ep.backdropUrl,
@@ -920,6 +929,24 @@ export function selectTvShows(items: Record<string, MediaItem>, libraryId?: stri
         seasons: {},
         episodeCount: 0,
       };
+    } else {
+      const show = showMap[showKey];
+      if (!show.posterUrl && (ep.showPosterUrl || ep.posterUrl)) {
+        show.posterUrl = ep.showPosterUrl || ep.posterUrl;
+      }
+      if (!show.backdropUrl && (ep.showBackdropUrl || ep.backdropUrl)) {
+        show.backdropUrl = ep.showBackdropUrl || ep.backdropUrl;
+      }
+      if (!show.overview && (ep.showOverview || ep.overview)) {
+        show.overview = ep.showOverview || ep.overview;
+      }
+      if (!show.year && ep.year) show.year = ep.year;
+      if (ep.showId && (!show.showId || show.showId === showKey)) {
+        show.showId = ep.showId;
+      }
+      if (ep.showTitle && show.title !== ep.showTitle) {
+        show.title = ep.showTitle;
+      }
     }
     const show = showMap[showKey];
     const seasonNum = ep.season ?? 1;

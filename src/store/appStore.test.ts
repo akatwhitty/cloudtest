@@ -202,6 +202,53 @@ describe("deduplicateMediaItems & defer to local", () => {
     expect(shows[0].seasons[1].episodes[0].remotePath).toBe("/home/user/TV/Breaking Bad/Season 1/S01E01.mkv");
   });
 
+  it("keeps multiple distinct TV episodes of the same show with shared show metadataId", () => {
+    const ep1 = item({
+      id: "ep1",
+      libraryType: "tv",
+      remotePath: "gdrive:TV/Homeland/Season 1/Homeland - S01E01 - Pilot.mp4",
+      showTitle: "Homeland",
+      season: 1,
+      episode: 1,
+      title: "Pilot",
+      metadataId: "tt1796960",
+      metadataSource: "cinemeta",
+    });
+    const ep2 = item({
+      id: "ep2",
+      libraryType: "tv",
+      remotePath: "gdrive:TV/Homeland/Season 1/Homeland - S01E02 - Grace.mp4",
+      showTitle: "Homeland",
+      season: 1,
+      episode: 2,
+      title: "Grace",
+      metadataId: "tt1796960",
+      metadataSource: "cinemeta",
+    });
+    const ep3 = item({
+      id: "ep3",
+      libraryType: "tv",
+      remotePath: "gdrive:TV/Homeland/Season 2/Homeland - S02E01 - The Smile.mp4",
+      showTitle: "Homeland",
+      season: 2,
+      episode: 1,
+      title: "The Smile",
+      metadataId: "tt1796960",
+      metadataSource: "cinemeta",
+    });
+
+    const deduped = deduplicateMediaItems([ep1, ep2, ep3]);
+    expect(deduped).toHaveLength(3);
+
+    const shows = selectTvShows(asMap([ep1, ep2, ep3]));
+    expect(shows).toHaveLength(1);
+    expect(shows[0].title).toBe("Homeland");
+    expect(shows[0].episodeCount).toBe(3);
+    expect(Object.keys(shows[0].seasons)).toHaveLength(2);
+    expect(shows[0].seasons[1].episodes).toHaveLength(2);
+    expect(shows[0].seasons[2].episodes).toHaveLength(1);
+  });
+
   it("defers Music track duplicates to the local version in selectMusicArtists", () => {
     const remoteTrack = item({
       id: "rem-tr1",
