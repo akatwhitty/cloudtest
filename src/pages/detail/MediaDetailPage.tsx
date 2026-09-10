@@ -41,7 +41,20 @@ export function MediaDetailPage() {
     );
   }
 
-  const progress = watchProgress[item.id];
+  const progress = useMemo(() => {
+    if (!item) return undefined;
+    if (watchProgress[item.id]) return watchProgress[item.id];
+    if (rawItem && watchProgress[rawItem.id]) return watchProgress[rawItem.id];
+    const key = getMediaItemDeduplicationKey(item);
+    for (const p of Object.values(watchProgress)) {
+      const it = mediaItems[p.itemId];
+      if (it && getMediaItemDeduplicationKey(it) === key) {
+        return p;
+      }
+    }
+    return undefined;
+  }, [item, rawItem, watchProgress, mediaItems]);
+
   const pct = progress?.duration ? (progress.position / progress.duration) * 100 : 0;
 
   const handlePlay = () => {

@@ -326,11 +326,57 @@ export const useAppStore = create<AppStore>()(
         }),
 
       updateWatchProgress: (progress) =>
-        set((s) => ({ watchProgress: { ...s.watchProgress, [progress.itemId]: progress } })),
+        set((s) => {
+          const next = { ...s.watchProgress, [progress.itemId]: progress };
+          const item = s.mediaItems[progress.itemId];
+          if (item) {
+            const key = getMediaItemDeduplicationKey(item);
+            for (const other of Object.values(s.mediaItems)) {
+              if (other.id !== progress.itemId && getMediaItemDeduplicationKey(other) === key) {
+                next[other.id] = { ...progress, itemId: other.id };
+              }
+            }
+          }
+          return { watchProgress: next };
+        }),
       markCompleted: (itemId) =>
-        set((s) => ({ watchProgress: { ...s.watchProgress, [itemId]: { ...s.watchProgress[itemId], completed: true } } })),
+        set((s) => {
+          const next = { ...s.watchProgress };
+          const item = s.mediaItems[itemId];
+          const key = item ? getMediaItemDeduplicationKey(item) : null;
+          const matchingIds = [itemId];
+          if (key) {
+            for (const other of Object.values(s.mediaItems)) {
+              if (other.id !== itemId && getMediaItemDeduplicationKey(other) === key) {
+                matchingIds.push(other.id);
+              }
+            }
+          }
+          for (const id of matchingIds) {
+            if (next[id]) {
+              next[id] = { ...next[id], completed: true };
+            }
+          }
+          return { watchProgress: next };
+        }),
       clearProgress: (itemId) =>
-        set((s) => { const n = { ...s.watchProgress }; delete n[itemId]; return { watchProgress: n }; }),
+        set((s) => {
+          const next = { ...s.watchProgress };
+          const item = s.mediaItems[itemId];
+          const key = item ? getMediaItemDeduplicationKey(item) : null;
+          const matchingIds = [itemId];
+          if (key) {
+            for (const other of Object.values(s.mediaItems)) {
+              if (other.id !== itemId && getMediaItemDeduplicationKey(other) === key) {
+                matchingIds.push(other.id);
+              }
+            }
+          }
+          for (const id of matchingIds) {
+            delete next[id];
+          }
+          return { watchProgress: next };
+        }),
 
       createPlaylist: (name, type = "mixed", description, initialItemIds = []) => {
         const id = `pl-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
@@ -428,11 +474,28 @@ export const useAppStore = create<AppStore>()(
         let isFav = false;
         set((s) => {
           const next = { ...s.favorites };
-          if (next[itemId]) {
-            delete next[itemId];
+          const item = s.mediaItems[itemId];
+          const key = item ? getMediaItemDeduplicationKey(item) : null;
+          const matchingIds = [itemId];
+          if (key) {
+            for (const other of Object.values(s.mediaItems)) {
+              if (other.id !== itemId && getMediaItemDeduplicationKey(other) === key) {
+                matchingIds.push(other.id);
+              }
+            }
+          }
+
+          const currentlyFav = matchingIds.some((id) => Boolean(next[id]));
+          if (currentlyFav) {
+            for (const id of matchingIds) {
+              delete next[id];
+            }
             isFav = false;
           } else {
-            next[itemId] = Date.now();
+            const now = Date.now();
+            for (const id of matchingIds) {
+              next[id] = now;
+            }
             isFav = true;
           }
           return { favorites: next };
@@ -442,10 +505,24 @@ export const useAppStore = create<AppStore>()(
       setFavorite: (itemId, favoritedAt) =>
         set((s) => {
           const next = { ...s.favorites };
+          const item = s.mediaItems[itemId];
+          const key = item ? getMediaItemDeduplicationKey(item) : null;
+          const matchingIds = [itemId];
+          if (key) {
+            for (const other of Object.values(s.mediaItems)) {
+              if (other.id !== itemId && getMediaItemDeduplicationKey(other) === key) {
+                matchingIds.push(other.id);
+              }
+            }
+          }
           if (favoritedAt === null || favoritedAt === undefined) {
-            delete next[itemId];
+            for (const id of matchingIds) {
+              delete next[id];
+            }
           } else {
-            next[itemId] = favoritedAt;
+            for (const id of matchingIds) {
+              next[id] = favoritedAt;
+            }
           }
           return { favorites: next };
         }),
@@ -857,6 +934,23 @@ export function selectTvShows(items: Record<string, MediaItem>, libraryId?: stri
   return Object.values(showMap).sort((a, b) => a.title.localeCompare(b.title));
 }
 
+export function isItemFavorited(
+  item: MediaItem,
+  favorites: Record<string, number>,
+  allItems?: Record<string, MediaItem>
+): boolean {
+  if (favorites[item.id]) return true;
+  if (!allItems) return false;
+  const key = getMediaItemDeduplicationKey(item);
+  for (const favId of Object.keys(favorites)) {
+    const candidate = allItems[favId];
+    if (candidate && getMediaItemDeduplicationKey(candidate) === key) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function selectFavoriteItems(
   items: Record<string, MediaItem>,
   favorites: Record<string, number>
@@ -869,18 +963,23 @@ export function selectFavoriteItems(
 
   const result: MediaItem[] = [];
   const seenIds = new Set<string>();
+  const favTimestamps = new Map<string, number>();
 
-  for (const id of Object.keys(favorites)) {
+  for (const [id, time] of Object.entries(favorites)) {
     const raw = items[id];
     if (!raw) continue;
     const preferred = keyToPreferred.get(getMediaItemDeduplicationKey(raw)) ?? raw;
+    favTimestamps.set(
+      preferred.id,
+      Math.max(favTimestamps.get(preferred.id) ?? 0, time)
+    );
     if (!seenIds.has(preferred.id)) {
       seenIds.add(preferred.id);
       result.push(preferred);
     }
   }
 
-  return result.sort((a, b) => (favorites[b.id] ?? 0) - (favorites[a.id] ?? 0));
+  return result.sort((a, b) => (favTimestamps.get(b.id) ?? 0) - (favTimestamps.get(a.id) ?? 0));
 }
 
 export function selectPlaylistItems(
@@ -888,8 +987,18 @@ export function selectPlaylistItems(
   items: Record<string, MediaItem>
 ): MediaItem[] {
   if (!playlist) return [];
+  const deduped = deduplicateMediaItems(Object.values(items));
+  const keyToPreferred = new Map<string, MediaItem>();
+  for (const item of deduped) {
+    keyToPreferred.set(getMediaItemDeduplicationKey(item), item);
+  }
+
   return playlist.itemIds
-    .map((id) => items[id])
+    .map((id) => {
+      const raw = items[id];
+      if (!raw) return undefined;
+      return keyToPreferred.get(getMediaItemDeduplicationKey(raw)) ?? raw;
+    })
     .filter((item): item is MediaItem => Boolean(item));
 }
 

@@ -130,8 +130,9 @@ export async function startDownloadJob(
   title: string,
   items: DownloadItem[]
 ): Promise<string | null> {
+  const remoteItems = items.filter((i) => !isLocalPath(i.remote_path));
   const configPath = useAppStore.getState().rcloneConfigPath;
-  if (!configPath || items.length === 0) return null;
+  if (!configPath || remoteItems.length === 0) return null;
 
   initDownloadListener();
 
@@ -139,15 +140,15 @@ export async function startDownloadJob(
   useDownloadStore.getState().setDownload(downloadId, {
     id: downloadId,
     title,
-    totalFiles: items.length,
+    totalFiles: remoteItems.length,
     completedFiles: 0,
-    currentFile: items[0].filename,
+    currentFile: remoteItems[0].filename,
     status: "downloading",
     timestamp: Date.now(),
   });
 
   useToastStore.getState().addToast(
-    `Downloading "${title}" (${items.length} ${items.length === 1 ? "file" : "files"})…`,
+    `Downloading "${title}" (${remoteItems.length} ${remoteItems.length === 1 ? "file" : "files"})…`,
     "info",
     3500
   );
@@ -156,7 +157,7 @@ export async function startDownloadJob(
     const destDir = await invoke<string>("start_download", {
       configPath,
       downloadId,
-      items,
+      items: remoteItems,
       destinationDir: null,
     });
     useDownloadStore.getState().setDownload(downloadId, { destinationPath: destDir });

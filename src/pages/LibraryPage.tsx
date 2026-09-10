@@ -7,6 +7,7 @@ import {
   selectInProgress,
   selectAudiobooks,
   deduplicateMediaItems,
+  isItemFavorited,
   type LibraryType,
   type MediaItem,
 } from "../store/appStore";
@@ -119,7 +120,7 @@ export function LibraryPage({ libraryType }: Props) {
   const filtered = useMemo(() => {
     let items = [...allItems];
     if (onlyFavorites) {
-      items = items.filter((i) => Boolean(favorites[i.id]));
+      items = items.filter((i) => isItemFavorited(i, favorites, mediaItems));
     }
     if (search.trim()) {
       const q = search.toLowerCase();

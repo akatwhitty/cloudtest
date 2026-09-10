@@ -4,8 +4,12 @@ import {
   selectTvShows,
   selectMusicArtists,
   selectInProgress,
+  selectFavoriteItems,
+  selectPlaylistItems,
+  isItemFavorited,
   isLocalPath,
   deduplicateMediaItems,
+  useAppStore,
   type MediaItem,
   type WatchProgress,
 } from "./appStore";
@@ -228,5 +232,136 @@ describe("deduplicateMediaItems & defer to local", () => {
     expect(album.tracks[0].remotePath).toBe("/home/user/Music/Radiohead/Kid A/01 Everything in Its Right Place.mp3");
     // Inherited album art
     expect(album.tracks[0].posterUrl).toBe("https://art.jpg");
+  });
+
+  it("syncs favorite status across duplicate items with isItemFavorited", () => {
+    const remote = item({
+      id: "rem-fav",
+      remotePath: "gdrive:Movies/Matrix.mkv",
+      title: "The Matrix",
+      year: 1999,
+    });
+    const local = item({
+      id: "loc-fav",
+      remotePath: "/home/user/Movies/Matrix.mkv",
+      title: "The Matrix",
+      year: 1999,
+    });
+    const items = asMap([remote, local]);
+    const favorites = { "rem-fav": 12345 };
+
+    // Even though favorites only has the remote ID, local item is recognized as favorited
+    expect(isItemFavorited(local, favorites, items)).toBe(true);
+    expect(isItemFavorited(remote, favorites, items)).toBe(true);
+  });
+
+  it("selectFavoriteItems returns preferred local items and sorts by timestamp", () => {
+    const remote = item({
+      id: "rem-fav",
+      remotePath: "gdrive:Movies/Matrix.mkv",
+      title: "The Matrix",
+      year: 1999,
+    });
+    const local = item({
+      id: "loc-fav",
+      remotePath: "/home/user/Movies/Matrix.mkv",
+      title: "The Matrix",
+      year: 1999,
+    });
+    const items = asMap([remote, local]);
+    const favorites = { "rem-fav": 5000 };
+
+    const favItems = selectFavoriteItems(items, favorites);
+    expect(favItems).toHaveLength(1);
+    expect(favItems[0].id).toBe("loc-fav");
+  });
+
+  it("selectPlaylistItems resolves playlist items to local duplicates", () => {
+    const remote = item({
+      id: "rem-pl",
+      remotePath: "gdrive:Movies/Alien.mkv",
+      title: "Alien",
+      year: 1979,
+    });
+    const local = item({
+      id: "loc-pl",
+      remotePath: "/home/user/Movies/Alien.mkv",
+      title: "Alien",
+      year: 1979,
+    });
+    const items = asMap([remote, local]);
+    const playlist = {
+      id: "pl-1",
+      name: "Sci-Fi",
+      type: "video" as const,
+      itemIds: ["rem-pl"],
+      createdAt: 1,
+      updatedAt: 1,
+    };
+
+    const plItems = selectPlaylistItems(playlist, items);
+    expect(plItems).toHaveLength(1);
+    // Resolves to local duplicate
+    expect(plItems[0].id).toBe("loc-pl");
+  });
+
+  it("toggleFavorite toggles all duplicate items in the store together", () => {
+    const remote = item({
+      id: "rem-tog",
+      remotePath: "gdrive:Movies/Heat.mkv",
+      title: "Heat",
+      year: 1995,
+    });
+    const local = item({
+      id: "loc-tog",
+      remotePath: "/home/user/Movies/Heat.mkv",
+      title: "Heat",
+      year: 1995,
+    });
+    useAppStore.setState({
+      mediaItems: asMap([remote, local]),
+      favorites: {},
+    });
+
+    const isFav = useAppStore.getState().toggleFavorite("rem-tog");
+    expect(isFav).toBe(true);
+    expect(useAppStore.getState().favorites["rem-tog"]).toBeDefined();
+    expect(useAppStore.getState().favorites["loc-tog"]).toBeDefined();
+
+    const isFavAfter = useAppStore.getState().toggleFavorite("loc-tog");
+    expect(isFavAfter).toBe(false);
+    expect(useAppStore.getState().favorites["rem-tog"]).toBeUndefined();
+    expect(useAppStore.getState().favorites["loc-tog"]).toBeUndefined();
+  });
+
+  it("updateWatchProgress mirrors progress across duplicate items", () => {
+    const remote = item({
+      id: "rem-prog",
+      remotePath: "gdrive:Movies/Dune.mkv",
+      title: "Dune",
+      year: 2021,
+    });
+    const local = item({
+      id: "loc-prog",
+      remotePath: "/home/user/Movies/Dune.mkv",
+      title: "Dune",
+      year: 2021,
+    });
+    useAppStore.setState({
+      mediaItems: asMap([remote, local]),
+      watchProgress: {},
+    });
+
+    useAppStore.getState().updateWatchProgress({
+      itemId: "loc-prog",
+      position: 120,
+      duration: 300,
+      completed: false,
+      lastWatchedAt: 1000,
+    });
+
+    const progress = useAppStore.getState().watchProgress;
+    expect(progress["loc-prog"]?.position).toBe(120);
+    expect(progress["rem-prog"]?.position).toBe(120);
   });
 });

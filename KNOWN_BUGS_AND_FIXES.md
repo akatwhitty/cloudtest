@@ -493,6 +493,18 @@ switching, rclone bundling) that were never written, and the claims were believe
 * **Status:** `RESOLVED` (v0.5.4)
 
 ---
+
+### 49. Cross-Duplicate State Synchronization (Favorites, Progress & Playlists)
+* **Symptom:** When an item existed on both remote cloud and local disk, marking an item as favorite or watching an item on one copy did not reflect on the other copy if viewed independently or in detail views. Additionally, playlist batch download did not filter out local files, risking failed rclone copy operations on local paths.
+* **Fix:**
+  1. **Cross-Duplicate Favorite Synchronization (`store/appStore.ts`):** `toggleFavorite` and `setFavorite` find all duplicate items sharing the same deduplication key and synchronize favorite state across all instances simultaneously.
+  2. **`isItemFavorited` Helper (`store/appStore.ts`):** Checks favorite status across any duplicate item IDs so cards and buttons reflect favorite state accurately regardless of whether the local or remote copy was initially marked.
+  3. **Cross-Duplicate Watch Progress Mirroring (`store/appStore.ts`):** `updateWatchProgress`, `markCompleted`, and `clearProgress` mirror progress to all duplicate copies so progress stays preserved across both local files and remote backups.
+  4. **Multi-Source Progress Resolution (`MediaDetailPage.tsx`):** Looks up progress across local and remote copies matching the deduplication key.
+  5. **Deduplicated Playlist Playback & Local Filtered Batch Downloads (`PlaylistDetailPage.tsx` & `downloadManager.ts`):** `selectPlaylistItems` resolves playlist entries to the preferred local copy. `handleDownloadAll` and `startDownloadJob` filter out local files to ensure rclone only copies remote files.
+* **Status:** `RESOLVED` (v0.5.4)
+
+---
 *Document updated: 09 September 2026 — v0.5.4*
 
 

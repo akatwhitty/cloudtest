@@ -2,7 +2,7 @@ import { memo, useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { Play, MoreVertical, Wrench, CheckCircle2, Clock, Heart, ListPlus } from "lucide-react";
 import { useNavigate } from "react-router-dom";
-import { useAppStore, type MediaItem, type WatchProgress } from "../../store/appStore";
+import { useAppStore, isItemFavorited, type MediaItem, type WatchProgress } from "../../store/appStore";
 import { FixMatchModal } from "./FixMatchModal";
 import { AddToPlaylistModal } from "../playlist/AddToPlaylistModal";
 import { AUDIO_EXTENSIONS } from "../../lib/mediaTypes";
@@ -17,16 +17,18 @@ type Props = {
 };
 
 const PLACEHOLDER_COLORS = [
-  "from-blue-900 to-blue-800",
-  "from-purple-900 to-purple-800",
-  "from-green-900 to-green-800",
-  "from-orange-900 to-orange-800",
-  "from-pink-900 to-pink-800",
-  "from-teal-900 to-teal-800",
+  "from-violet-900 to-purple-900",
+  "from-blue-900 to-indigo-900",
+  "from-emerald-900 to-teal-900",
+  "from-amber-900 to-orange-900",
+  "from-rose-900 to-pink-900",
+  "from-cyan-900 to-blue-900",
 ];
 
 function ProgressBar({ progress }: { progress: WatchProgress }) {
-  const pct = Math.min(100, (progress.position / progress.duration) * 100);
+  if (!progress.duration || progress.duration === 0) return null;
+  const pct = Math.min(100, Math.round((progress.position / progress.duration) * 100));
+  if (pct <= 0) return null;
   return (
     <div className="absolute bottom-0 left-0 right-0 h-1 bg-black/60">
       <div
@@ -42,7 +44,7 @@ export const MediaCard = memo(function MediaCard({ item, progress, onPlay, onFix
   const [imgError, setImgError] = useState(false);
   const [showFixMatch, setShowFixMatch] = useState(false);
   const [showPlaylistModal, setShowPlaylistModal] = useState(false);
-  const isFavorite = useAppStore((s) => Boolean(s.favorites[item.id]));
+  const isFavorite = useAppStore((s) => isItemFavorited(item, s.favorites, s.mediaItems));
   const toggleFavorite = useAppStore((s) => s.toggleFavorite);
   const colorClass = PLACEHOLDER_COLORS[index % PLACEHOLDER_COLORS.length];
   const isLowConfidence = item.metadataConfidence === "low";

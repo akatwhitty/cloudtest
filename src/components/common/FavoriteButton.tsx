@@ -1,6 +1,6 @@
 import React from "react";
 import { Heart } from "lucide-react";
-import { useAppStore } from "../../store/appStore";
+import { useAppStore, isItemFavorited } from "../../store/appStore";
 
 interface FavoriteButtonProps {
   itemId: string;
@@ -17,7 +17,11 @@ export function FavoriteButton({
   showLabel = false,
   label = "Favorite",
 }: FavoriteButtonProps) {
-  const isFavorite = useAppStore((s) => Boolean(s.favorites[itemId]));
+  const isFavorite = useAppStore((s) => {
+    const item = s.mediaItems[itemId];
+    if (item) return isItemFavorited(item, s.favorites, s.mediaItems);
+    return Boolean(s.favorites[itemId]);
+  });
   const toggleFavorite = useAppStore((s) => s.toggleFavorite);
 
   const sizeClasses = {

@@ -17,7 +17,7 @@ import {
   Layers,
   X,
 } from "lucide-react";
-import { useAppStore, selectPlaylistItems, type MediaItem } from "../../store/appStore";
+import { useAppStore, selectPlaylistItems, isLocalPath, type MediaItem } from "../../store/appStore";
 import { useArtwork } from "../../lib/artwork";
 import { useToastStore } from "../../store/toastStore";
 import { downloadSingleItem, startDownloadJob, getMediaSubfolder } from "../../lib/downloadManager";
@@ -114,9 +114,14 @@ export function PlaylistDetailPage() {
 
   const handleDownloadAll = () => {
     if (items.length === 0) return;
+    const remoteItems = items.filter((i) => !isLocalPath(i.remotePath));
+    if (remoteItems.length === 0) {
+      addToast("All items in this playlist are already stored locally", "info", 3000);
+      return;
+    }
     startDownloadJob(
       playlist.name,
-      items.map((i) => ({
+      remoteItems.map((i) => ({
         remote_path: i.remotePath,
         filename: i.filename,
         subfolder: getMediaSubfolder(i),
