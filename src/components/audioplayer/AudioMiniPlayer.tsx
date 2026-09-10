@@ -175,8 +175,9 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, onClose
     };
     const onError = (e: Event) => {
       if (!mounted) return;
-      const err = (e.target as HTMLAudioElement)?.error;
-      console.error("Audio playback error:", err);
+      const audioEl = e.target as HTMLAudioElement;
+      const err = audioEl?.error;
+      console.error("Audio playback error:", err ? { code: err.code, message: err.message } : null, "src:", audioEl?.src);
       setError(`Playback error: ${err?.message || "Unsupported format"}`);
       setLoading(false);
       setPlaying(false);

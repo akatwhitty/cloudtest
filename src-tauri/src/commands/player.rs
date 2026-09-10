@@ -655,7 +655,7 @@ pub async fn player_get_tracks(vlc: State<'_, VlcManager>) -> Result<VlcTrackLis
         .map_err(|_| "Timed out querying VLC tracks".to_string())
 }
 
-/// Start an rclone HTTP server for an epub/pdf file and return its URL.
+/// Start an rclone HTTP server for media streaming and return its URL.
 #[tauri::command]
 pub async fn start_stream_session(
     app: AppHandle,
@@ -665,20 +665,6 @@ pub async fn start_stream_session(
     file_path: String,
     _session_id: String,
 ) -> Result<serde_json::Value, String> {
-    let (remote_name, root_sub_path) = parse_remote_root(&remote_root);
-    let full_relative = format!(
-        "{}/{}",
-        root_sub_path.trim_matches('/'),
-        file_path.trim_start_matches('/')
-    );
-    let full_relative = full_relative.trim_start_matches('/').to_string();
-
-    // Prefer FUSE mount
-    if let Some(local_path) = find_fuse_local_path(remote_name, &full_relative) {
-        let url = format!("file://{}", local_path.to_string_lossy());
-        return Ok(serde_json::json!({ "file_url": url }));
-    }
-
     // Reuse or start rclone serve http daemon from shared pool
     let port = vlc.get_or_start_serve(&app, &config_path, &remote_root).await?;
     let encoded = percent_encode_path(file_path.trim_start_matches('/'));
