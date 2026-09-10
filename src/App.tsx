@@ -17,6 +17,8 @@ import { SettingsPage } from "./pages/SettingsPage";
 import { VideoPlayerPage } from "./pages/player/VideoPlayerPage";
 import { EpubReaderPage } from "./pages/player/EpubReaderPage";
 import { PdfReaderPage } from "./pages/player/PdfReaderPage";
+import { PlaylistsPage } from "./pages/playlist/PlaylistsPage";
+import { PlaylistDetailPage } from "./pages/playlist/PlaylistDetailPage";
 
 /** How stale the library may get before a launch triggers a rescan. */
 const AUTO_SCAN_INTERVAL_MS = 6 * 60 * 60 * 1000;
@@ -92,6 +94,8 @@ export default function App() {
         <Route path="/books" element={<LibraryPage libraryType="books" />} />
         <Route path="/adult" element={<LibraryPage libraryType="adult" />} />
         <Route path="/detail" element={<MediaDetailPage />} />
+        <Route path="/playlists" element={<PlaylistsPage />} />
+        <Route path="/playlist/:playlistId" element={<PlaylistDetailPage />} />
         <Route path="/settings" element={<SettingsPage />} />
       </Route>
     </Routes>

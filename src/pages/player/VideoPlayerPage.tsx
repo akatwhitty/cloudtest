@@ -5,10 +5,12 @@ import {
   Play, Pause, Volume2, VolumeX, Maximize, Minimize,
   SkipBack, SkipForward, ChevronLeft, Loader2, Headphones, Languages, X, Download,
 } from "lucide-react";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useAppStore, type MediaItem } from "../../store/appStore";
-import { downloadSingleItem } from "../../lib/downloadManager";
+import { downloadSingleItem, getDownloadedFilePath } from "../../lib/downloadManager";
+import { FavoriteButton } from "../../components/common/FavoriteButton";
+import { AddToPlaylistButton } from "../../components/playlist/AddToPlaylistButton";
 
 type PlayerState = {
   playing: boolean;
@@ -124,7 +126,9 @@ export function VideoPlayerPage() {
   // Where this item lives, kept so the <video> onError fallback can hand off to
   // VLC without recomputing it.
   const sourceRef = useRef<{ remoteRoot: string; relPath: string; startMs: number } | null>(null);
+  const localPathRef = useRef<string | null>(null);
   const vlcStartedRef = useRef(false);
+  const [isLocalPlayback, setIsLocalPlayback] = useState(false);
 
   /**
    * Pick the track whose name matches the user's preferred language.
@@ -178,19 +182,27 @@ export function VideoPlayerPage() {
     }
   }, [findPreferredTrack, playback.preferredAudioLanguage, playback.preferredSubtitleLanguage]);
 
-  const startVlcPlayback = useCallback(async () => {
+  const startVlcPlayback = useCallback(async (customLocalPath?: string) => {
     const src = sourceRef.current;
-    if (!src || vlcStartedRef.current) return;
+    const localFile = customLocalPath ?? localPathRef.current;
+    if ((!src && !localFile) || vlcStartedRef.current) return;
     vlcStartedRef.current = true;
     try {
       const currentSec = currentTimeRef.current;
-      const startMs = currentSec > 5 ? Math.round(currentSec * 1000) : src.startMs;
-      await invoke("open_media", {
-        configPath: rcloneConfigPath,
-        remoteRoot: src.remoteRoot,
-        filePath: src.relPath,
-        startMs,
-      });
+      const startMs = currentSec > 5 ? Math.round(currentSec * 1000) : (src?.startMs ?? 0);
+      if (localFile) {
+        await invoke("open_local_media", {
+          filePath: localFile,
+          startMs,
+        });
+      } else if (src) {
+        await invoke("open_media", {
+          configPath: rcloneConfigPath,
+          remoteRoot: src.remoteRoot,
+          filePath: src.relPath,
+          startMs,
+        });
+      }
       setUseHtml5Video(false);
       setStreamUrl(null);
       setLoading(false);
@@ -236,39 +248,67 @@ export function VideoPlayerPage() {
     sourceRef.current = { remoteRoot: matchingRoot, relPath, startMs };
     vlcStartedRef.current = false;
 
-    if (playback.videoEngine === "vlc") {
-      void startVlcPlayback();
-      return () => {
-        invoke("player_stop").catch(() => {});
-      };
-    }
+    // Check if downloaded locally first (< 0.2ms)
+    getDownloadedFilePath(item).then(async (localPath) => {
+      if (localPath) {
+        localPathRef.current = localPath;
+        setIsLocalPlayback(true);
 
-    // Get HTTP stream session URL for flicker-free HTML5 video playback
-    invoke<{ file_url: string }>("start_stream_session", {
-      configPath: rcloneConfigPath,
-      remoteRoot: matchingRoot,
-      filePath: relPath,
-      sessionId: `player-${item.id}`,
-    })
-      .then(async (res) => {
-        // WebKitGTK's <video> cannot switch audio tracks, so anything with more
-        // than one has to go through VLC or the track menu would be a lie.
+        if (playback.videoEngine === "vlc") {
+          void startVlcPlayback(localPath);
+          return;
+        }
+
+        const assetUrl = convertFileSrc(localPath);
         if (playback.videoEngine === "auto") {
           setProbing(true);
-          const audioCount = await countAudioStreams(res.file_url);
+          const audioCount = await countAudioStreams(assetUrl);
           setProbing(false);
           if (audioCount > 1) {
-            await startVlcPlayback();
+            await startVlcPlayback(localPath);
             return;
           }
         }
-        setStreamUrl(res.file_url);
+        setStreamUrl(assetUrl);
         setLoading(false);
-      })
-      .catch(() => {
-        // HTTP stream unavailable — hand straight off to native VLC.
+        return;
+      }
+
+      localPathRef.current = null;
+      setIsLocalPlayback(false);
+
+      if (playback.videoEngine === "vlc") {
         void startVlcPlayback();
-      });
+        return;
+      }
+
+      // Get HTTP stream session URL for flicker-free HTML5 video playback
+      invoke<{ file_url: string }>("start_stream_session", {
+        configPath: rcloneConfigPath,
+        remoteRoot: matchingRoot,
+        filePath: relPath,
+        sessionId: `player-${item.id}`,
+      })
+        .then(async (res) => {
+          // WebKitGTK's <video> cannot switch audio tracks, so anything with more
+          // than one has to go through VLC or the track menu would be a lie.
+          if (playback.videoEngine === "auto") {
+            setProbing(true);
+            const audioCount = await countAudioStreams(res.file_url);
+            setProbing(false);
+            if (audioCount > 1) {
+              await startVlcPlayback();
+              return;
+            }
+          }
+          setStreamUrl(res.file_url);
+          setLoading(false);
+        })
+        .catch(() => {
+          // HTTP stream unavailable — hand straight off to native VLC.
+          void startVlcPlayback();
+        });
+    });
 
     return () => {
       invoke("player_stop").catch(() => {});
@@ -649,9 +689,16 @@ export function VideoPlayerPage() {
                   <ChevronLeft size={26} />
                 </button>
                 <div>
-                  <p className="text-white font-body font-semibold text-base">
-                    {item.showTitle ?? item.title}
-                  </p>
+                  <div className="flex items-center gap-2">
+                    <p className="text-white font-body font-semibold text-base">
+                      {item.showTitle ?? item.title}
+                    </p>
+                    {isLocalPlayback && (
+                      <span className="text-[10px] uppercase font-bold tracking-wider px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">
+                        Local File
+                      </span>
+                    )}
+                  </div>
                   {item.season && item.episode && (
                     <p className="text-white/60 font-body text-xs">
                       S{String(item.season).padStart(2, "0")}E
@@ -823,15 +870,19 @@ export function VideoPlayerPage() {
                   />
                 </div>
 
-                <button
-                  onClick={() => {
-                    if (item) downloadSingleItem(item);
-                  }}
-                  title="Download media"
-                  className="text-white/70 hover:text-white transition-colors ml-2"
-                >
-                  <Download size={20} />
-                </button>
+                {item && (
+                  <div className="flex items-center gap-1.5 ml-2">
+                    <FavoriteButton itemId={item.id} size="sm" />
+                    <AddToPlaylistButton items={item} size="sm" />
+                    <button
+                      onClick={() => downloadSingleItem(item)}
+                      title="Download media"
+                      className="p-1.5 rounded-lg border border-white/10 hover:bg-white/10 text-white/70 hover:text-white transition-colors"
+                    >
+                      <Download size={16} />
+                    </button>
+                  </div>
+                )}
 
                 <button
                   onClick={toggleFullscreen}

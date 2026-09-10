@@ -87,6 +87,10 @@ pub fn run() {
             commands::library_db::library_clear_library,
             commands::library_db::library_set_progress,
             commands::library_db::library_remove_progress,
+            commands::library_db::library_upsert_playlists,
+            commands::library_db::library_remove_playlists,
+            commands::library_db::library_set_favorites,
+            commands::library_db::library_remove_favorites,
             commands::library_db::library_migration_done,
             commands::library_db::library_mark_migrated,
             commands::library_db::library_count,
@@ -98,6 +102,7 @@ pub fn run() {
             commands::scan::parse_media_filename,
             commands::scan::hash_remote_path,
             commands::player::open_media,
+            commands::player::open_local_media,
             commands::player::start_stream_session,
             commands::player::player_play,
             commands::player::player_pause,
@@ -119,6 +124,7 @@ pub fn run() {
             commands::download::start_download,
             commands::download::get_default_download_dir,
             commands::download::open_download_folder,
+            commands::download::find_downloaded_file,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -6,6 +6,8 @@ import { useAppStore, type MediaItem } from "../../store/appStore";
 import { FixMatchModal } from "../../components/library/FixMatchModal";
 import { AUDIO_EXTENSIONS } from "../../lib/mediaTypes";
 import { downloadSingleItem } from "../../lib/downloadManager";
+import { FavoriteButton } from "../../components/common/FavoriteButton";
+import { AddToPlaylistButton } from "../../components/playlist/AddToPlaylistButton";
 
 export function MediaDetailPage() {
   const location = useLocation();
@@ -141,7 +143,7 @@ export function MediaDetailPage() {
         )}
 
         {/* Action buttons */}
-        <div className="flex gap-3 mb-8">
+        <div className="flex flex-wrap items-center gap-3 mb-8">
           <motion.button
             onClick={handlePlay}
             whileHover={{ scale: 1.02 }}
@@ -151,6 +153,9 @@ export function MediaDetailPage() {
             <Play size={18} fill="currentColor" />
             {progress && !progress.completed && pct > 5 ? "Resume" : "Play"}
           </motion.button>
+
+          <FavoriteButton itemId={item.id} size="lg" showLabel />
+          <AddToPlaylistButton items={item} size="lg" showLabel />
 
           <button
             onClick={() => downloadSingleItem(item)}

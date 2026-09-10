@@ -130,6 +130,18 @@ export type SyncState = {
   error?: string;
 };
 
+// ─── Playlists & Favorites ───────────────────────────────────────────────────
+
+export type Playlist = {
+  id: string;
+  name: string;
+  description?: string;
+  type: "music" | "video" | "mixed";
+  itemIds: string[];
+  createdAt: number;
+  updatedAt: number;
+};
+
 // ─── App Config ───────────────────────────────────────────────────────────────
 
 /** ISO 639-2/B code (e.g. "eng") or plain name used to auto-pick an audio track. */
@@ -156,6 +168,8 @@ export type AppConfig = {
 type AppStore = AppConfig & {
   mediaItems: Record<string, MediaItem>;
   watchProgress: Record<string, WatchProgress>;
+  playlists: Record<string, Playlist>;
+  favorites: Record<string, number>; // itemId -> favoritedAt timestamp
   scanState: ScanState;
   adultSettings: AdultSettings;
   syncState: SyncState;
@@ -175,7 +189,12 @@ type AppStore = AppConfig & {
   setGoogleAccount: (account: GoogleAccount | null) => void;
   setPlaybackSettings: (updates: Partial<PlaybackSettings>) => void;
   resetConfig: () => void;
-  importConfig: (config: Partial<AppConfig> & { mediaItems?: Record<string, MediaItem>; watchProgress?: Record<string, WatchProgress> }) => void;
+  importConfig: (config: Partial<AppConfig> & {
+    mediaItems?: Record<string, MediaItem>;
+    watchProgress?: Record<string, WatchProgress>;
+    playlists?: Record<string, Playlist>;
+    favorites?: Record<string, number>;
+  }) => void;
 
   // Media
   upsertMediaItem: (item: MediaItem) => void;
@@ -188,6 +207,24 @@ type AppStore = AppConfig & {
   updateWatchProgress: (progress: WatchProgress) => void;
   markCompleted: (itemId: string) => void;
   clearProgress: (itemId: string) => void;
+
+  // Playlists
+  createPlaylist: (
+    name: string,
+    type?: "music" | "video" | "mixed",
+    description?: string,
+    initialItemIds?: string[]
+  ) => string;
+  updatePlaylist: (id: string, updates: Partial<Omit<Playlist, "id" | "createdAt">>) => void;
+  setPlaylist: (playlist: Playlist) => void;
+  deletePlaylist: (id: string) => void;
+  addToPlaylist: (playlistId: string, itemIds: string | string[]) => void;
+  removeFromPlaylist: (playlistId: string, itemId: string) => void;
+  reorderPlaylist: (playlistId: string, itemIds: string[]) => void;
+
+  // Favorites
+  toggleFavorite: (itemId: string) => boolean;
+  setFavorite: (itemId: string, favoritedAt?: number | null) => void;
 
   // Scan
   setScanState: (state: Partial<ScanState>) => void;
@@ -229,6 +266,8 @@ export const useAppStore = create<AppStore>()(
       ...defaultConfig,
       mediaItems: {},
       watchProgress: {},
+      playlists: {},
+      favorites: {},
       scanState: defaultScanState,
       adultSettings: defaultAdultSettings,
       syncState: { syncing: false },
@@ -248,12 +287,23 @@ export const useAppStore = create<AppStore>()(
       setGoogleAccount: (account) => set({ googleAccount: account }),
       setPlaybackSettings: (updates) =>
         set((s) => ({ playback: { ...s.playback, ...updates } })),
-      resetConfig: () => set({ ...defaultConfig, mediaItems: {}, watchProgress: {}, scanState: defaultScanState, adultSettings: defaultAdultSettings, syncState: { syncing: false } }),
+      resetConfig: () => set({
+        ...defaultConfig,
+        mediaItems: {},
+        watchProgress: {},
+        playlists: {},
+        favorites: {},
+        scanState: defaultScanState,
+        adultSettings: defaultAdultSettings,
+        syncState: { syncing: false },
+      }),
       importConfig: (config) => set((s) => ({
         ...s,
         ...config,
         mediaItems: config.mediaItems ?? s.mediaItems,
         watchProgress: config.watchProgress ?? s.watchProgress,
+        playlists: config.playlists ?? s.playlists,
+        favorites: config.favorites ?? s.favorites,
       })),
 
       upsertMediaItem: (item) =>
@@ -281,6 +331,124 @@ export const useAppStore = create<AppStore>()(
         set((s) => ({ watchProgress: { ...s.watchProgress, [itemId]: { ...s.watchProgress[itemId], completed: true } } })),
       clearProgress: (itemId) =>
         set((s) => { const n = { ...s.watchProgress }; delete n[itemId]; return { watchProgress: n }; }),
+
+      createPlaylist: (name, type = "mixed", description, initialItemIds = []) => {
+        const id = `pl-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+        const now = Date.now();
+        const playlist: Playlist = {
+          id,
+          name: name.trim() || "Untitled Playlist",
+          description,
+          type,
+          itemIds: [...initialItemIds],
+          createdAt: now,
+          updatedAt: now,
+        };
+        set((s) => ({
+          playlists: { ...s.playlists, [id]: playlist },
+        }));
+        return id;
+      },
+      updatePlaylist: (id, updates) =>
+        set((s) => {
+          const existing = s.playlists[id];
+          if (!existing) return s;
+          return {
+            playlists: {
+              ...s.playlists,
+              [id]: {
+                ...existing,
+                ...updates,
+                updatedAt: Date.now(),
+              },
+            },
+          };
+        }),
+      setPlaylist: (playlist) =>
+        set((s) => ({
+          playlists: { ...s.playlists, [playlist.id]: playlist },
+        })),
+      deletePlaylist: (id) =>
+        set((s) => {
+          const next = { ...s.playlists };
+          delete next[id];
+          return { playlists: next };
+        }),
+      addToPlaylist: (playlistId, itemIds) =>
+        set((s) => {
+          const existing = s.playlists[playlistId];
+          if (!existing) return s;
+          const idsToAdd = Array.isArray(itemIds) ? itemIds : [itemIds];
+          const existingSet = new Set(existing.itemIds);
+          const newIds = idsToAdd.filter((id) => !existingSet.has(id));
+          if (newIds.length === 0) return s;
+          return {
+            playlists: {
+              ...s.playlists,
+              [playlistId]: {
+                ...existing,
+                itemIds: [...existing.itemIds, ...newIds],
+                updatedAt: Date.now(),
+              },
+            },
+          };
+        }),
+      removeFromPlaylist: (playlistId, itemId) =>
+        set((s) => {
+          const existing = s.playlists[playlistId];
+          if (!existing) return s;
+          return {
+            playlists: {
+              ...s.playlists,
+              [playlistId]: {
+                ...existing,
+                itemIds: existing.itemIds.filter((id) => id !== itemId),
+                updatedAt: Date.now(),
+              },
+            },
+          };
+        }),
+      reorderPlaylist: (playlistId, itemIds) =>
+        set((s) => {
+          const existing = s.playlists[playlistId];
+          if (!existing) return s;
+          return {
+            playlists: {
+              ...s.playlists,
+              [playlistId]: {
+                ...existing,
+                itemIds,
+                updatedAt: Date.now(),
+              },
+            },
+          };
+        }),
+
+      toggleFavorite: (itemId) => {
+        let isFav = false;
+        set((s) => {
+          const next = { ...s.favorites };
+          if (next[itemId]) {
+            delete next[itemId];
+            isFav = false;
+          } else {
+            next[itemId] = Date.now();
+            isFav = true;
+          }
+          return { favorites: next };
+        });
+        return isFav;
+      },
+      setFavorite: (itemId, favoritedAt) =>
+        set((s) => {
+          const next = { ...s.favorites };
+          if (favoritedAt === null || favoritedAt === undefined) {
+            delete next[itemId];
+          } else {
+            next[itemId] = favoritedAt;
+          }
+          return { favorites: next };
+        }),
 
       setScanState: (state) => set((s) => ({ scanState: { ...s.scanState, ...state } })),
       resetScanState: () => set({ scanState: defaultScanState }),
@@ -325,11 +493,13 @@ export const useAppStore = create<AppStore>()(
           thePornDbApiKey: _porn,
           googleAccount: _google,
           rcloneConfigContent: _conf,
-          // mediaItems / watchProgress live in SQLite (lib/libraryDb.ts).
+          // mediaItems / watchProgress / playlists / favorites live in SQLite (lib/libraryDb.ts).
           // Persisting them here is what put the library against WebKit's
           // localStorage quota in the first place.
           mediaItems: _items,
           watchProgress: _progress,
+          playlists: _playlists,
+          favorites: _favorites,
           ...rest
         } = s;
         // Cast: persist() types partialize as returning the full state, but
@@ -503,3 +673,24 @@ export function selectTvShows(items: Record<string, MediaItem>, libraryId: strin
 
   return Object.values(showMap).sort((a, b) => a.title.localeCompare(b.title));
 }
+
+export function selectFavoriteItems(
+  items: Record<string, MediaItem>,
+  favorites: Record<string, number>
+): MediaItem[] {
+  return Object.keys(favorites)
+    .filter((id) => Boolean(items[id]))
+    .map((id) => items[id])
+    .sort((a, b) => (favorites[b.id] ?? 0) - (favorites[a.id] ?? 0));
+}
+
+export function selectPlaylistItems(
+  playlist: Playlist | undefined,
+  items: Record<string, MediaItem>
+): MediaItem[] {
+  if (!playlist) return [];
+  return playlist.itemIds
+    .map((id) => items[id])
+    .filter((item): item is MediaItem => Boolean(item));
+}
+

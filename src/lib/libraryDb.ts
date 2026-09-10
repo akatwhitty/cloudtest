@@ -12,11 +12,18 @@
  */
 
 import { invoke } from "@tauri-apps/api/core";
-import { useAppStore, type MediaItem, type WatchProgress } from "../store/appStore";
+import {
+  useAppStore,
+  type MediaItem,
+  type WatchProgress,
+  type Playlist,
+} from "../store/appStore";
 import { log } from "./log";
 import { legacyState, legacyBlobSize } from "./legacyStore";
 
 type StoredItem = { id: string; libraryId: string; data: string };
+type StoredPlaylist = { id: string; data: string };
+type StoredFavorite = { itemId: string; favoritedAt: number };
 
 function toStored(item: MediaItem): StoredItem {
   return { id: item.id, libraryId: item.libraryId, data: JSON.stringify(item) };
@@ -65,6 +72,48 @@ export async function deleteProgress(itemId: string): Promise<void> {
     await invoke("library_remove_progress", { itemId });
   } catch (e) {
     log.error("library-db", `progress delete failed: ${e}`);
+  }
+}
+
+export async function persistPlaylists(playlists: Playlist[]): Promise<void> {
+  if (playlists.length === 0) return;
+  try {
+    await invoke("library_upsert_playlists", {
+      playlists: playlists.map((p) => ({ id: p.id, data: JSON.stringify(p) })),
+    });
+  } catch (e) {
+    log.error("library-db", `upsert of ${playlists.length} playlists failed: ${e}`);
+  }
+}
+
+export async function deletePlaylists(ids: string[]): Promise<void> {
+  if (ids.length === 0) return;
+  try {
+    await invoke("library_remove_playlists", { ids });
+  } catch (e) {
+    log.error("library-db", `delete playlists failed: ${e}`);
+  }
+}
+
+export async function persistFavorites(
+  favs: Array<{ itemId: string; favoritedAt: number }>
+): Promise<void> {
+  if (favs.length === 0) return;
+  try {
+    await invoke("library_set_favorites", {
+      favorites: favs,
+    });
+  } catch (e) {
+    log.error("library-db", `set ${favs.length} favorites failed: ${e}`);
+  }
+}
+
+export async function deleteFavorites(itemIds: string[]): Promise<void> {
+  if (itemIds.length === 0) return;
+  try {
+    await invoke("library_remove_favorites", { itemIds });
+  } catch (e) {
+    log.error("library-db", `remove favorites failed: ${e}`);
   }
 }
 
@@ -122,7 +171,12 @@ export async function loadLibrary(): Promise<void> {
   await migrateFromLocalStorage();
 
   try {
-    const snapshot = await invoke<{ items: string[]; progress: string[] }>("library_load_all");
+    const snapshot = await invoke<{
+      items: string[];
+      progress: string[];
+      playlists?: string[];
+      favorites?: Array<{ itemId: string; favoritedAt: number }>;
+    }>("library_load_all");
 
     const mediaItems: Record<string, MediaItem> = {};
     for (const json of snapshot.items) {
@@ -144,10 +198,25 @@ export async function loadLibrary(): Promise<void> {
       }
     }
 
-    useAppStore.setState({ mediaItems, watchProgress });
+    const playlists: Record<string, Playlist> = {};
+    for (const json of snapshot.playlists ?? []) {
+      try {
+        const p = JSON.parse(json) as Playlist;
+        playlists[p.id] = p;
+      } catch {
+        /* ignore */
+      }
+    }
+
+    const favorites: Record<string, number> = {};
+    for (const f of snapshot.favorites ?? []) {
+      favorites[f.itemId] = f.favoritedAt;
+    }
+
+    useAppStore.setState({ mediaItems, watchProgress, playlists, favorites });
     log.info(
       "library-db",
-      `loaded ${Object.keys(mediaItems).length} items, ${Object.keys(watchProgress).length} progress rows`
+      `loaded ${Object.keys(mediaItems).length} items, ${Object.keys(watchProgress).length} progress rows, ${Object.keys(playlists).length} playlists, ${Object.keys(favorites).length} favorites`
     );
   } catch (e) {
     log.error("library-db", `load failed: ${e}`);
@@ -193,6 +262,8 @@ export async function pruneLegacyLocalStorage(): Promise<void> {
 export function startLibrarySync(): () => void {
   let prevItems = useAppStore.getState().mediaItems;
   let prevProgress = useAppStore.getState().watchProgress;
+  let prevPlaylists = useAppStore.getState().playlists;
+  let prevFavorites = useAppStore.getState().favorites;
 
   return useAppStore.subscribe((s) => {
     if (s.mediaItems !== prevItems) {
@@ -224,6 +295,42 @@ export function startLibrarySync(): () => void {
       for (const id in before) {
         if (!(id in after)) void deleteProgress(id);
       }
+    }
+
+    if (s.playlists !== prevPlaylists) {
+      const before = prevPlaylists;
+      const after = s.playlists;
+      prevPlaylists = after;
+
+      const changed: Playlist[] = [];
+      for (const id in after) {
+        if (before[id] !== after[id]) changed.push(after[id]);
+      }
+      const removed: string[] = [];
+      for (const id in before) {
+        if (!(id in after)) removed.push(id);
+      }
+
+      if (changed.length) void persistPlaylists(changed).catch(() => {});
+      if (removed.length) void deletePlaylists(removed);
+    }
+
+    if (s.favorites !== prevFavorites) {
+      const before = prevFavorites;
+      const after = s.favorites;
+      prevFavorites = after;
+
+      const changed: Array<{ itemId: string; favoritedAt: number }> = [];
+      for (const id in after) {
+        if (before[id] !== after[id]) changed.push({ itemId: id, favoritedAt: after[id] });
+      }
+      const removed: string[] = [];
+      for (const id in before) {
+        if (!(id in after)) removed.push(id);
+      }
+
+      if (changed.length) void persistFavorites(changed).catch(() => {});
+      if (removed.length) void deleteFavorites(removed);
     }
   });
 }

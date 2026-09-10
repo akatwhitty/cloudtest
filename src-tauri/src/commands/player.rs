@@ -562,6 +562,34 @@ pub async fn open_media(
     Ok(())
 }
 
+/// Open a local file directly in VLC without setting up an rclone HTTP stream.
+#[tauri::command]
+pub async fn open_local_media(
+    app: AppHandle,
+    vlc: State<'_, VlcManager>,
+    file_path: String,
+    start_ms: i64,
+) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    let xid = get_window_xid(&app);
+
+    #[cfg(target_os = "linux")]
+    if let Some(xid) = xid {
+        let _ = vlc.send(VlcCmd::SetWindow(xid));
+    }
+
+    if !vlc.send(VlcCmd::Open {
+        url: file_path,
+        start_ms,
+    }) {
+        return Err(
+            "VLC is not available. Make sure libvlc5 is installed (sudo apt install libvlc5)."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn player_play(vlc: State<'_, VlcManager>) -> Result<(), String> {
     let _ = vlc.send(VlcCmd::Play);

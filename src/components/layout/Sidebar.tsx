@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { NavLink, useNavigate } from "react-router-dom";
 import {
   Home, Film, Tv, Music, BookOpen, Headphones,
-  Shield, Settings, RefreshCw, Cloud, CloudOff, Lock,
+  Shield, Settings, RefreshCw, Cloud, CloudOff, Lock, ListMusic,
 } from "lucide-react";
 import { getVersion } from "@tauri-apps/api/app";
 import { useAppStore } from "../../store/appStore";
@@ -16,6 +16,7 @@ const NAV_ITEMS = [
   { path: "/audiobooks", label: "Audiobooks",  icon: Headphones, type: "audiobooks" },
   { path: "/books",      label: "Books",       icon: BookOpen,   type: "books" },
   { path: "/adult",      label: "Adult",       icon: Shield,     type: "adult" },
+  { path: "/playlists",  label: "Playlists",   icon: ListMusic,  type: null },
 ];
 
 export function Sidebar() {

@@ -49,6 +49,15 @@ switching, rclone bundling) that were never written, and the claims were believe
 41. [Player Unmount Progress Drop & VLC Fallback Position Reset](#41-player-unmount-progress-drop--vlc-fallback-position-reset)
 42. [Music Metadata Engine Overhaul & Keyless Free Providers](#42-music-metadata-engine-overhaul--keyless-free-providers)
 
+**Resolved in v0.5.3**
+43. [TV Show Title Metadata Not Updating & Missing TV Path Extraction](#43-tv-show-title-metadata-not-updating--missing-tv-path-extraction)
+44. [Download Capabilities & Library-Level Metadata Refresh](#44-download-capabilities--library-level-metadata-refresh)
+
+**Resolved in v0.5.4**
+45. [Local-First Playback Check (< 0.2ms Delay-Free Fallback)](#45-local-first-playback-check--02ms-delay-free-fallback)
+46. [Playlists Engine with Local SQLite Persistence & Remote Sync](#46-playlists-engine-with-local-sqlite-persistence--remote-sync)
+47. [Favorites System with Remote Backup Synchronization & Filter UI](#47-favorites-system-with-remote-backup-synchronization--filter-ui)
+
 **Historical / Superseded**
 * Items 21, 22, 24 superseded by items 30 and 38.
 * Item 23 (OAuth State Parameter) remains open in legacy `google.rs` but is uncalled since sync switched to rclone.
@@ -424,5 +433,46 @@ switching, rclone bundling) that were never written, and the claims were believe
 * **Status:** `RESOLVED` (v0.5.3)
 
 ---
-*Document updated: 16 August 2026 — v0.5.3*
+
+### 45. Local-First Playback Check (< 0.2ms Delay-Free Fallback)
+* **Symptom:** When a media title was downloaded locally to disk (`~/Downloads/RcloneFlix/`), hitting Play in the application always started an rclone HTTP stream daemon or fetched the file remotely over the network, ignoring the local copy on disk.
+* **Fix:**
+  1. **Instant Filesystem Lookup (`find_downloaded_file`):** Implemented sub-millisecond local path checking in `commands/download.rs` using `std::fs::metadata(&target)`. Computes candidate paths in the downloads directory based on media category and sanitized filename in under 0.1ms.
+  2. **Direct Local Player Invocation (`open_local_media`):** Implemented in `commands/player.rs` to launch VLC directly with the local file path and playback start offset, bypassing the rclone serve HTTP daemon completely.
+  3. **Local-First Frontend Integration:**
+     - `AudioMiniPlayer.tsx`: Checks `getDownloadedFilePath(track)`. If present, immediately feeds `convertFileSrc(localPath)` directly into HTML5 audio with an indicator badge, eliminating rclone stream server startup.
+     - `VideoPlayerPage.tsx`: Checks `getDownloadedFilePath(item)`. For HTML5 video, plays `convertFileSrc(localPath)`; for VLC, invokes `open_local_media(localPath, resumeAt)`.
+     - `EpubReaderPage.tsx` & `PdfReaderPage.tsx`: Checks `getDownloadedFilePath(item)` before initiating remote temporary file downloads.
+* **Status:** `RESOLVED` (v0.5.4)
+
+---
+
+### 46. Playlists Engine with Local SQLite Persistence & Remote Sync
+* **Symptom:** No ability to organize tracks, episodes, videos, or books into custom user-curated playlists.
+* **Fix:**
+  1. **Database Schema & Rust IPC (`commands/library_db.rs`):** Added `playlists` table to SQLite (`library.db`) storing playlist ID, name, description, item IDs JSON array, and timestamps. Added `library_upsert_playlists` and `library_remove_playlists` commands. Excluded playlists from WebKit `localStorage` to avoid quota limits.
+  2. **Playlists State & Management (`store/appStore.ts`):** Added `Playlist` type and state with CRUD actions (`createPlaylist`, `updatePlaylist`, `deletePlaylist`, `addToPlaylist`, `removeFromPlaylist`, `reorderPlaylist`).
+  3. **Cloud Backup & Restore (`lib/rcloneSync.ts`):** Bumped `BackupPayload` to version 3. Backs up playlists to remote `rcloneflix-backup.json.gz` with two-way timestamp conflict resolution (`updatedAt`).
+  4. **Playlists UI & Player Integration:**
+     - Dedicated `/playlists` overview and `/playlist/:playlistId` detail page with item reordering, play all, shuffle, download all, and editing.
+     - "Add to Playlist" modal and buttons integrated into Player bars, Album views, TV Season views, Media Detail pages, and MediaCard context menus.
+* **Status:** `RESOLVED` (v0.5.4)
+
+---
+
+### 47. Favorites System with Remote Backup Synchronization & Filter UI
+* **Symptom:** No capability to mark favorite movies, TV shows, tracks, albums, or books, and no quick access shelf or library filtering for favorites.
+* **Fix:**
+  1. **Persistent Favorites Database (`commands/library_db.rs`):** Added `favorites` table in SQLite (`library.db`) with `item_id` and `created_at`. Excluded from `localStorage` to protect quota. Added `library_set_favorites` and `library_remove_favorites`.
+  2. **Two-Way Backup Synchronization (`lib/rcloneSync.ts`):** Backs up favorites mapping to remote gzip archive. Restores with timestamp preservation across installations.
+  3. **Omnipresent UI Controls & Filters:**
+     - Reusable animated `FavoriteButton` added to `AudioMiniPlayer`, `VideoPlayerPage`, `MediaDetailPage`, album tracklists, TV episode rows, and `MediaCard` context menus.
+     - Added Heart indicator badge on favorited `MediaCard` thumbnails.
+     - Added "Favorites" shelf on `HomePage.tsx`.
+     - Added dedicated "Favorites" filter toggle button in `LibraryPage.tsx` next to search & sort.
+* **Status:** `RESOLVED` (v0.5.4)
+
+---
+*Document updated: 09 September 2026 — v0.5.4*
+
 

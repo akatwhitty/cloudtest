@@ -5,6 +5,7 @@ import { ChevronLeft, ChevronRight, ArrowLeft, Type, BookOpen, Loader2 } from "l
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import type { MediaItem } from "../../store/appStore";
 import { useAppStore } from "../../store/appStore";
+import { getDownloadedFilePath } from "../../lib/downloadManager";
 import ePub from "epubjs";
 
 interface EpubRendition {
@@ -58,12 +59,16 @@ export function EpubReaderPage() {
 
     let mounted = true;
 
-    invoke<string>("download_book_to_temp", {
-      configPath: rcloneConfigPath,
-      remotePath: item.remotePath,
-      sessionId: sessionId.current,
-    })
-      .then(async (localPath) => {
+    (async () => {
+      try {
+        let localPath = await getDownloadedFilePath(item);
+        if (!localPath) {
+          localPath = await invoke<string>("download_book_to_temp", {
+            configPath: rcloneConfigPath,
+            remotePath: item.remotePath,
+            sessionId: sessionId.current,
+          });
+        }
         if (!mounted) return;
         setDownloading(false);
 
@@ -113,14 +118,14 @@ export function EpubReaderPage() {
             });
           }
         });
-      })
-      .catch((e) => {
+      } catch (e) {
         if (!mounted) return;
         console.error("EPUB load error:", e);
         setError(`Failed to load EPUB: ${e instanceof Error ? e.message : String(e)}`);
         setDownloading(false);
         setLoading(false);
-      });
+      }
+    })();
 
     return () => {
       mounted = false;

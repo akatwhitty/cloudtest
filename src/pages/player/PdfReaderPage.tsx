@@ -4,6 +4,7 @@ import { ArrowLeft, ChevronLeft, ChevronRight, ZoomIn, ZoomOut, Loader2 } from "
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import type { MediaItem } from "../../store/appStore";
 import { useAppStore } from "../../store/appStore";
+import { getDownloadedFilePath } from "../../lib/downloadManager";
 import * as pdfjsLib from "pdfjs-dist";
 import type { PDFDocumentProxy, PDFPageProxy } from "pdfjs-dist";
 
@@ -35,27 +36,29 @@ export function PdfReaderPage() {
   const [scale, setScale] = useState(1.2);
   const [rendering, setRendering] = useState(false);
 
-  // Download the PDF to a temp file and get a file:// URL.
+  // Check local copy first, otherwise download the PDF to a temp file
   useEffect(() => {
     if (!item) return;
 
-    invoke<string>("download_book_to_temp", {
-      configPath: rcloneConfigPath,
-      remotePath: item.remotePath,
-      sessionId: sessionId.current,
-    })
-      .then((localPath) => { 
-        console.log("PDF downloaded to:", localPath);
+    (async () => {
+      try {
+        let localPath = await getDownloadedFilePath(item);
+        if (!localPath) {
+          localPath = await invoke<string>("download_book_to_temp", {
+            configPath: rcloneConfigPath,
+            remotePath: item.remotePath,
+            sessionId: sessionId.current,
+          });
+        }
         const assetUrl = convertFileSrc(localPath);
-        console.log("Asset URL:", assetUrl);
-        setStreamUrl(assetUrl); 
-        setDownloading(false); 
-      })
-      .catch((e) => { 
-        console.error("Failed to download PDF:", e);
-        setError(String(e)); 
-        setDownloading(false); 
-      });
+        setStreamUrl(assetUrl);
+        setDownloading(false);
+      } catch (e) {
+        console.error("Failed to load PDF:", e);
+        setError(String(e));
+        setDownloading(false);
+      }
+    })();
 
     return () => {
       invoke("cleanup_book_temp", { sessionId: sessionId.current }).catch(() => {});

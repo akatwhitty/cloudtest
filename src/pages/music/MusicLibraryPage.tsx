@@ -14,6 +14,8 @@ import { scanLibrary, refreshLibraryMetadata } from "../../lib/scanner";
 import { useArtwork } from "../../lib/artwork";
 import { FixMatchModal } from "../../components/library/FixMatchModal";
 import { downloadSingleItem, downloadAlbum } from "../../lib/downloadManager";
+import { FavoriteButton } from "../../components/common/FavoriteButton";
+import { AddToPlaylistButton } from "../../components/playlist/AddToPlaylistButton";
 
 type View = "artists" | "albums" | "tracks";
 
@@ -340,6 +342,12 @@ export function MusicLibraryPage() {
                         <Download size={13} />
                         Download Album
                       </button>
+                      <AddToPlaylistButton
+                        items={selectedAlbum.tracks}
+                        size="sm"
+                        showLabel
+                        label="Add to Playlist"
+                      />
                       {selectedAlbum.tracks[0] && (
                         <button
                           onClick={() => setFixMatchTarget(selectedAlbum.tracks[0])}
@@ -524,6 +532,8 @@ function TrackRow({
         )}
       </div>
       <div className="opacity-0 group-hover:opacity-100 transition-opacity flex items-center gap-1">
+        <FavoriteButton itemId={track.id} size="sm" />
+        <AddToPlaylistButton items={track} size="sm" />
         <button
           onClick={(e) => {
             e.stopPropagation();

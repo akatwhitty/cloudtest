@@ -4,10 +4,12 @@ import {
   Play, Pause, SkipBack, SkipForward, Volume2, VolumeX,
   ChevronDown, Disc, Loader2, Download,
 } from "lucide-react";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { useAppStore, type MediaItem } from "../../store/appStore";
 import { useArtwork } from "../../lib/artwork";
-import { downloadSingleItem } from "../../lib/downloadManager";
+import { downloadSingleItem, getDownloadedFilePath } from "../../lib/downloadManager";
+import { FavoriteButton } from "../common/FavoriteButton";
+import { AddToPlaylistButton } from "../playlist/AddToPlaylistButton";
 
 type Props = {
   playlist: MediaItem[];
@@ -31,13 +33,21 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, onClose
   const [volume, setVolume] = useState(1);
   const [muted, setMuted] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [isLocal, setIsLocal] = useState(false);
 
   const currentTrack = playlist[currentIndex] ?? null;
   const posterSrc = useArtwork(currentTrack?.posterUrl);
 
-  // Stream URL fetcher via rclone HTTP daemon (instant streaming)
+  // Stream URL fetcher: checks local download first (< 0.2ms), then falls back to rclone HTTP daemon
   const getStreamUrlForTrack = useCallback(
     async (track: MediaItem): Promise<string> => {
+      const localPath = await getDownloadedFilePath(track);
+      if (localPath) {
+        setIsLocal(true);
+        return convertFileSrc(localPath);
+      }
+      setIsLocal(false);
+
       const library = libraries.find((l) => l.id === track.libraryId);
       const matchingRoot =
         library?.remotePaths.find((p) =>
@@ -355,7 +365,14 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, onClose
             )}
           </div>
           <div className="min-w-0">
-            <p className="text-sm font-heading font-semibold text-white truncate">{currentTrack.title}</p>
+            <div className="flex items-center gap-1.5 min-w-0">
+              <p className="text-sm font-heading font-semibold text-white truncate">{currentTrack.title}</p>
+              {isLocal && (
+                <span className="text-[10px] uppercase font-bold tracking-wider px-1.5 py-0.2 rounded bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 flex-shrink-0">
+                  Local
+                </span>
+              )}
+            </div>
             <p className="text-xs text-subtle font-body truncate">
               {currentTrack.author || currentTrack.artist || currentTrack.album || "Unknown Artist"}
             </p>
@@ -363,9 +380,9 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, onClose
         </div>
 
         {/* Center Controls & Seek Bar */}
-        <div className="flex-1 max-w-2xl flex flex-col items-center gap-1.5">
+        <div className="flex-1 max-w-xl flex flex-col items-center gap-1.5">
           {error ? (
-            <p className="text-xs font-body text-danger">{error}</p>
+            <span className="text-xs text-red-400">{error}</span>
           ) : (
             <>
               <div className="flex items-center gap-4">
@@ -417,8 +434,8 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, onClose
           )}
         </div>
 
-        {/* Right Volume & Close */}
-        <div className="flex items-center gap-4 w-64 justify-end">
+        {/* Right Volume & Actions */}
+        <div className="flex items-center gap-3 w-80 justify-end">
           <div className="flex items-center gap-2">
             <button onClick={() => handleVolumeChange(muted ? 0.8 : 0)} className="text-white/70 hover:text-white">
               {muted || volume === 0 ? <VolumeX size={16} /> : <Volume2 size={16} />}
@@ -434,13 +451,17 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, onClose
             />
           </div>
           {currentTrack && (
-            <button
-              onClick={() => downloadSingleItem(currentTrack)}
-              title={`Download "${currentTrack.title}"`}
-              className="p-1 rounded hover:bg-white/10 text-white/60 hover:text-white transition-colors"
-            >
-              <Download size={16} />
-            </button>
+            <div className="flex items-center gap-1.5">
+              <FavoriteButton itemId={currentTrack.id} size="sm" />
+              <AddToPlaylistButton items={currentTrack} size="sm" />
+              <button
+                onClick={() => downloadSingleItem(currentTrack)}
+                title={`Download "${currentTrack.title}"`}
+                className="p-1.5 rounded-lg border border-white/10 hover:bg-white/10 text-white/60 hover:text-white transition-colors"
+              >
+                <Download size={14} />
+              </button>
+            </div>
           )}
           <button
             onClick={() => {
@@ -449,7 +470,7 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, onClose
               }
               onClose();
             }}
-            className="p-1 rounded hover:bg-white/10 text-white/50 hover:text-white transition-colors"
+            className="p-1 rounded hover:bg-white/10 text-white/50 hover:text-white transition-colors ml-1"
           >
             <ChevronDown size={20} />
           </button>

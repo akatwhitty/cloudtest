@@ -1,5 +1,10 @@
 import { motion } from "framer-motion";
-import { useAppStore, selectInProgress, selectRecentlyAdded } from "../store/appStore";
+import {
+  useAppStore,
+  selectInProgress,
+  selectRecentlyAdded,
+  selectFavoriteItems,
+} from "../store/appStore";
 import { MediaShelf } from "../components/library/MediaShelf";
 import { ScanBar } from "../components/common/ScanBar";
 import { scanAllLibraries } from "../lib/scanner";
@@ -18,15 +23,13 @@ export function HomePage() {
     libraries,
     mediaItems,
     watchProgress,
+    favorites,
     scanState,
-    tmdbApiKey,
-    thePornDbApiKey,
     adultSettings,
   } = useAppStore();
 
-  // Startup scanning is owned by App.tsx — see the auto-scan effect there.
-
   const inProgress = selectInProgress(mediaItems, watchProgress);
+  const favoriteItems = selectFavoriteItems(mediaItems, favorites);
 
   // Filter out adult if hidden
   const visibleLibraries = libraries.filter(
@@ -92,6 +95,23 @@ export function HomePage() {
             <MediaShelf
               title="Continue Watching"
               items={inProgress}
+              progressMap={watchProgress}
+              showProgress
+            />
+          </motion.div>
+        )}
+
+        {/* Favorites */}
+        {favoriteItems.length > 0 && (
+          <motion.div
+            initial={{ opacity: 0, y: 12 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ delay: 0.12 }}
+            className="mb-8"
+          >
+            <MediaShelf
+              title="Favorites"
+              items={favoriteItems}
               progressMap={watchProgress}
               showProgress
             />

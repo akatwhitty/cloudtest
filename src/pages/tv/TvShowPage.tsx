@@ -4,6 +4,8 @@ import { motion, AnimatePresence } from "framer-motion";
 import { ArrowLeft, Star, Play, ChevronDown, ChevronUp, Download } from "lucide-react";
 import { useAppStore, type TvShow, type TvEpisode } from "../../store/appStore";
 import { downloadSingleItem, downloadSeason } from "../../lib/downloadManager";
+import { FavoriteButton } from "../../components/common/FavoriteButton";
+import { AddToPlaylistButton } from "../../components/playlist/AddToPlaylistButton";
 
 export function TvShowPage() {
   const location = useLocation();
@@ -101,6 +103,12 @@ export function TvShowPage() {
                 </span>
               </div>
               <div className="flex items-center gap-3">
+                <AddToPlaylistButton
+                  items={season.episodes}
+                  size="sm"
+                  showLabel
+                  label="Add Season"
+                />
                 <button
                   onClick={(e) => {
                     e.stopPropagation();
@@ -210,7 +218,9 @@ function EpisodeRow({
       </div>
 
       {/* Episode actions */}
-      <div className="flex items-center self-center pl-2 opacity-0 group-hover:opacity-100 transition-opacity">
+      <div className="flex items-center gap-1.5 self-center pl-2 opacity-0 group-hover:opacity-100 transition-opacity">
+        <FavoriteButton itemId={episode.id} size="sm" />
+        <AddToPlaylistButton items={episode} size="sm" />
         <button
           onClick={(e) => {
             e.stopPropagation();

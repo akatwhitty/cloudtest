@@ -1,6 +1,6 @@
 import { useState, useMemo, useCallback, useRef } from "react";
 import { useNavigate } from "react-router-dom";
-import { Search, SortAsc, BookOpen, Sparkles, RefreshCw } from "lucide-react";
+import { Search, SortAsc, BookOpen, Sparkles, RefreshCw, Heart } from "lucide-react";
 import {
   useAppStore,
   selectItemsByLibrary,
@@ -32,11 +32,13 @@ export function LibraryPage({ libraryType }: Props) {
     tmdbApiKey,
     thePornDbApiKey,
     scanState,
+    favorites,
   } = useAppStore();
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const [search, setSearch] = useState("");
   const [sort, setSort] = useState<SortKey>("addedAt");
+  const [onlyFavorites, setOnlyFavorites] = useState(false);
 
   const matchingLibraries = useMemo(
     () => libraries.filter((l) => l.type === libraryType),
@@ -115,6 +117,9 @@ export function LibraryPage({ libraryType }: Props) {
 
   const filtered = useMemo(() => {
     let items = [...allItems];
+    if (onlyFavorites) {
+      items = items.filter((i) => Boolean(favorites[i.id]));
+    }
     if (search.trim()) {
       const q = search.toLowerCase();
       items = items.filter(
@@ -136,7 +141,7 @@ export function LibraryPage({ libraryType }: Props) {
       }
     });
     return items;
-  }, [allItems, search, sort]);
+  }, [allItems, search, sort, onlyFavorites, favorites]);
 
   const handleItemClick = (item: MediaItem) => {
     navigate("/detail", { state: { item } });
@@ -282,6 +287,19 @@ export function LibraryPage({ libraryType }: Props) {
                   <option value="rating">Rating</option>
                 </select>
               </div>
+              <button
+                type="button"
+                onClick={() => setOnlyFavorites((prev) => !prev)}
+                className={`flex items-center gap-1.5 px-3 py-2 text-sm rounded transition-colors ${
+                  onlyFavorites
+                    ? "bg-red-500/20 text-red-400 border border-red-500/30"
+                    : "btn-secondary text-subtle hover:text-bright"
+                }`}
+                title={onlyFavorites ? "Showing favorites only" : "Filter by favorites"}
+              >
+                <Heart size={14} className={onlyFavorites ? "fill-red-400" : ""} />
+                <span>Favorites</span>
+              </button>
             </div>
 
             {/* Grid */}

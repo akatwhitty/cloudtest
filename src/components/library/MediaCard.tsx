@@ -1,9 +1,10 @@
 import { memo, useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { Play, MoreVertical, Wrench, CheckCircle2, Clock } from "lucide-react";
+import { Play, MoreVertical, Wrench, CheckCircle2, Clock, Heart, ListPlus } from "lucide-react";
 import { useNavigate } from "react-router-dom";
-import { type MediaItem, type WatchProgress } from "../../store/appStore";
+import { useAppStore, type MediaItem, type WatchProgress } from "../../store/appStore";
 import { FixMatchModal } from "./FixMatchModal";
+import { AddToPlaylistModal } from "../playlist/AddToPlaylistModal";
 import { AUDIO_EXTENSIONS } from "../../lib/mediaTypes";
 import { useArtwork } from "../../lib/artwork";
 
@@ -40,6 +41,9 @@ export const MediaCard = memo(function MediaCard({ item, progress, onPlay, onFix
   const [menuOpen, setMenuOpen] = useState(false);
   const [imgError, setImgError] = useState(false);
   const [showFixMatch, setShowFixMatch] = useState(false);
+  const [showPlaylistModal, setShowPlaylistModal] = useState(false);
+  const isFavorite = useAppStore((s) => Boolean(s.favorites[item.id]));
+  const toggleFavorite = useAppStore((s) => s.toggleFavorite);
   const colorClass = PLACEHOLDER_COLORS[index % PLACEHOLDER_COLORS.length];
   const isLowConfidence = item.metadataConfidence === "low";
   const navigate = useNavigate();
@@ -121,9 +125,16 @@ export const MediaCard = memo(function MediaCard({ item, progress, onPlay, onFix
         )}
 
         {/* Low confidence badge */}
-        {isLowConfidence && (
+        {isLowConfidence && !isFavorite && (
           <div className="absolute top-2 left-2 bg-black/70 rounded px-1.5 py-0.5">
             <span className="text-yellow-400 text-xs font-body">?</span>
+          </div>
+        )}
+
+        {/* Favorite indicator badge */}
+        {isFavorite && (
+          <div className="absolute top-2 left-2 z-10 w-6 h-6 rounded-full bg-black/60 backdrop-blur-sm flex items-center justify-center text-rose-500 border border-rose-500/30">
+            <Heart size={12} className="fill-rose-500" />
           </div>
         )}
 
@@ -147,12 +158,12 @@ export const MediaCard = memo(function MediaCard({ item, progress, onPlay, onFix
                 initial={{ opacity: 0, scale: 0.9, y: -4 }}
                 animate={{ opacity: 1, scale: 1, y: 0 }}
                 exit={{ opacity: 0, scale: 0.9, y: -4 }}
-                className="absolute top-10 right-2 z-20 bg-panel border border-border rounded-xl shadow-card-hover overflow-hidden min-w-[160px]"
+                className="absolute top-10 right-2 z-20 bg-panel border border-border rounded-xl shadow-card-hover overflow-hidden min-w-[170px]"
                 onClick={(e) => e.stopPropagation()}
               >
                 <button
                   onClick={() => { handlePlay(item); setMenuOpen(false); }}
-                  className="flex items-center gap-2.5 w-full px-4 py-3 text-text hover:bg-muted text-sm font-body transition-colors"
+                  className="flex items-center gap-2.5 w-full px-4 py-2.5 text-text hover:bg-muted text-sm font-body transition-colors"
                 >
                   <Play size={14} />
                   Play
@@ -160,7 +171,7 @@ export const MediaCard = memo(function MediaCard({ item, progress, onPlay, onFix
                 {progress && !progress.completed && (
                   <button
                     onClick={() => { handlePlay(item); setMenuOpen(false); }}
-                    className="flex items-center gap-2.5 w-full px-4 py-3 text-text hover:bg-muted text-sm font-body transition-colors"
+                    className="flex items-center gap-2.5 w-full px-4 py-2.5 text-text hover:bg-muted text-sm font-body transition-colors"
                   >
                     <Clock size={14} />
                     Resume ({formatTime(progress.position)})
@@ -168,8 +179,32 @@ export const MediaCard = memo(function MediaCard({ item, progress, onPlay, onFix
                 )}
                 <div className="border-t border-border" />
                 <button
+                  onClick={() => {
+                    toggleFavorite(item.id);
+                    setMenuOpen(false);
+                  }}
+                  className="flex items-center gap-2.5 w-full px-4 py-2.5 text-text hover:bg-muted text-sm font-body transition-colors"
+                >
+                  <Heart
+                    size={14}
+                    className={isFavorite ? "fill-rose-500 text-rose-500" : "text-subtle"}
+                  />
+                  {isFavorite ? "Remove Favorite" : "Favorite"}
+                </button>
+                <button
+                  onClick={() => {
+                    setMenuOpen(false);
+                    setShowPlaylistModal(true);
+                  }}
+                  className="flex items-center gap-2.5 w-full px-4 py-2.5 text-text hover:bg-muted text-sm font-body transition-colors"
+                >
+                  <ListPlus size={14} className="text-subtle" />
+                  Add to Playlist
+                </button>
+                <div className="border-t border-border" />
+                <button
                   onClick={() => { setMenuOpen(false); openFixMatch(item); }}
-                  className="flex items-center gap-2.5 w-full px-4 py-3 text-subtle hover:text-text hover:bg-muted text-sm font-body transition-colors"
+                  className="flex items-center gap-2.5 w-full px-4 py-2.5 text-subtle hover:text-text hover:bg-muted text-sm font-body transition-colors"
                 >
                   <Wrench size={14} />
                   Fix incorrect match
@@ -179,6 +214,12 @@ export const MediaCard = memo(function MediaCard({ item, progress, onPlay, onFix
           )}
         </AnimatePresence>
       </div>
+
+      <AddToPlaylistModal
+        isOpen={showPlaylistModal}
+        onClose={() => setShowPlaylistModal(false)}
+        items={[item]}
+      />
 
       {/* Title + meta */}
       <div className="px-0.5">

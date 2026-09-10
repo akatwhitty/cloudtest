@@ -17,15 +17,21 @@ import {
   type MediaItem,
   type PlaybackSettings,
   type WatchProgress,
+  type Playlist,
 } from "../store/appStore";
 import { log } from "./log";
-import { persistItems, persistProgress } from "./libraryDb";
+import {
+  persistItems,
+  persistProgress,
+  persistPlaylists,
+  persistFavorites,
+} from "./libraryDb";
 
 export const BACKUP_DIR = "RcloneFlix";
 export const BACKUP_FILE = "rcloneflix-backup.json.gz";
 
 export type BackupPayload = {
-  version: 2;
+  version: 2 | 3;
   exportedAt: number;
   deviceName: string;
   settings: {
@@ -37,6 +43,8 @@ export type BackupPayload = {
   };
   mediaItems: Record<string, MediaItem>;
   watchProgress: Record<string, WatchProgress>;
+  playlists?: Record<string, Playlist>;
+  favorites?: Record<string, number>;
 };
 
 export function backupPathFor(remoteFolder: string): string {
@@ -61,7 +69,7 @@ export async function backupToRemote(remoteFolder: string): Promise<number> {
   if (!s.rcloneConfigPath) throw new Error("No rclone config loaded");
 
   const payload: BackupPayload = {
-    version: 2,
+    version: 3,
     exportedAt: Date.now(),
     deviceName: deviceName(),
     settings: {
@@ -73,6 +81,8 @@ export async function backupToRemote(remoteFolder: string): Promise<number> {
     },
     mediaItems: s.mediaItems,
     watchProgress: s.watchProgress,
+    playlists: s.playlists,
+    favorites: s.favorites,
   };
 
   s.setSyncState({ syncing: true, error: undefined });
@@ -105,6 +115,8 @@ export type RestoreSummary = {
   itemsAdded: number;
   progressUpdated: number;
   librariesRestored: number;
+  playlistsUpdated: number;
+  favoritesUpdated: number;
 };
 
 /**
@@ -177,6 +189,38 @@ export async function restoreFromRemote(
       }
     }
 
+    // Playlists: merge based on updatedAt timestamp
+    const localPlaylists = useAppStore.getState().playlists;
+    let playlistsUpdated = 0;
+    const playlistsToPersist: Playlist[] = [];
+    for (const remote of Object.values(backup.playlists ?? {})) {
+      const local = localPlaylists[remote.id];
+      if (!local || (remote.updatedAt ?? 0) > (local.updatedAt ?? 0)) {
+        useAppStore.getState().setPlaylist(remote);
+        playlistsToPersist.push(remote);
+        playlistsUpdated++;
+      }
+    }
+    if (playlistsToPersist.length) {
+      await persistPlaylists(playlistsToPersist).catch(() => {});
+    }
+
+    // Favorites: merge timestamps (take newer or existing)
+    const localFavorites = useAppStore.getState().favorites;
+    let favoritesUpdated = 0;
+    const favsToPersist: Array<{ itemId: string; favoritedAt: number }> = [];
+    for (const [itemId, remoteFavoritedAt] of Object.entries(backup.favorites ?? {})) {
+      const localFavoritedAt = localFavorites[itemId];
+      if (!localFavoritedAt || remoteFavoritedAt > localFavoritedAt) {
+        useAppStore.getState().setFavorite(itemId, remoteFavoritedAt);
+        favsToPersist.push({ itemId, favoritedAt: remoteFavoritedAt });
+        favoritesUpdated++;
+      }
+    }
+    if (favsToPersist.length) {
+      await persistFavorites(favsToPersist).catch(() => {});
+    }
+
     useAppStore.getState().setSyncState({ syncing: false, lastSyncAt: Date.now() });
     const summary: RestoreSummary = {
       deviceName: backup.deviceName ?? "unknown",
@@ -184,6 +228,8 @@ export async function restoreFromRemote(
       itemsAdded: additions.length,
       progressUpdated,
       librariesRestored,
+      playlistsUpdated,
+      favoritesUpdated,
     };
     log.info("sync", `restored from ${remotePath}: ${JSON.stringify(summary)}`);
     return summary;

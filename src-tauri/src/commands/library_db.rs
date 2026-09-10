@@ -29,10 +29,26 @@ pub struct StoredItem {
     pub data: String,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredPlaylist {
+    pub id: String,
+    pub data: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredFavorite {
+    pub item_id: String,
+    pub favorited_at: i64,
+}
+
 #[derive(Debug, Serialize, Deserialize, Default)]
 pub struct LibrarySnapshot {
     pub items: Vec<String>,
     pub progress: Vec<String>,
+    pub playlists: Vec<String>,
+    pub favorites: Vec<StoredFavorite>,
 }
 
 impl LibraryDb {
@@ -61,6 +77,16 @@ impl LibraryDb {
              CREATE TABLE IF NOT EXISTS watch_progress (
                  item_id     TEXT PRIMARY KEY,
                  data        TEXT NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS playlists (
+                 id          TEXT PRIMARY KEY,
+                 data        TEXT NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS favorites (
+                 item_id      TEXT PRIMARY KEY,
+                 favorited_at INTEGER NOT NULL
              );
 
              CREATE TABLE IF NOT EXISTS meta (
@@ -101,7 +127,35 @@ pub async fn library_load_all(db: State<'_, LibraryDb>) -> Result<LibrarySnapsho
         .filter_map(Result::ok)
         .collect();
 
-    Ok(LibrarySnapshot { items, progress })
+    let mut stmt = conn
+        .prepare("SELECT data FROM playlists")
+        .map_err(|e| e.to_string())?;
+    let playlists: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|e| e.to_string())?
+        .filter_map(Result::ok)
+        .collect();
+
+    let mut stmt = conn
+        .prepare("SELECT item_id, favorited_at FROM favorites")
+        .map_err(|e| e.to_string())?;
+    let favorites: Vec<StoredFavorite> = stmt
+        .query_map([], |row| {
+            Ok(StoredFavorite {
+                item_id: row.get(0)?,
+                favorited_at: row.get(1)?,
+            })
+        })
+        .map_err(|e| e.to_string())?
+        .filter_map(Result::ok)
+        .collect();
+
+    Ok(LibrarySnapshot {
+        items,
+        progress,
+        playlists,
+        favorites,
+    })
 }
 
 /// Insert or replace a batch of items in a single transaction.
@@ -178,6 +232,84 @@ pub async fn library_remove_progress(
     conn.execute("DELETE FROM watch_progress WHERE item_id = ?1", params![item_id])
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[tauri::command]
+pub async fn library_upsert_playlists(
+    db: State<'_, LibraryDb>,
+    playlists: Vec<StoredPlaylist>,
+) -> Result<usize, String> {
+    let mut conn = db.conn.lock().unwrap();
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    {
+        let mut stmt = tx
+            .prepare("INSERT OR REPLACE INTO playlists (id, data) VALUES (?1, ?2)")
+            .map_err(|e| e.to_string())?;
+        for p in &playlists {
+            stmt.execute(params![p.id, p.data])
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(playlists.len())
+}
+
+#[tauri::command]
+pub async fn library_remove_playlists(
+    db: State<'_, LibraryDb>,
+    ids: Vec<String>,
+) -> Result<usize, String> {
+    let mut conn = db.conn.lock().unwrap();
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    {
+        let mut stmt = tx
+            .prepare("DELETE FROM playlists WHERE id = ?1")
+            .map_err(|e| e.to_string())?;
+        for id in &ids {
+            stmt.execute(params![id]).map_err(|e| e.to_string())?;
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(ids.len())
+}
+
+#[tauri::command]
+pub async fn library_set_favorites(
+    db: State<'_, LibraryDb>,
+    favorites: Vec<StoredFavorite>,
+) -> Result<usize, String> {
+    let mut conn = db.conn.lock().unwrap();
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    {
+        let mut stmt = tx
+            .prepare("INSERT OR REPLACE INTO favorites (item_id, favorited_at) VALUES (?1, ?2)")
+            .map_err(|e| e.to_string())?;
+        for f in &favorites {
+            stmt.execute(params![f.item_id, f.favorited_at])
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(favorites.len())
+}
+
+#[tauri::command]
+pub async fn library_remove_favorites(
+    db: State<'_, LibraryDb>,
+    item_ids: Vec<String>,
+) -> Result<usize, String> {
+    let mut conn = db.conn.lock().unwrap();
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    {
+        let mut stmt = tx
+            .prepare("DELETE FROM favorites WHERE item_id = ?1")
+            .map_err(|e| e.to_string())?;
+        for id in &item_ids {
+            stmt.execute(params![id]).map_err(|e| e.to_string())?;
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(item_ids.len())
 }
 
 /// Has the one-time localStorage import already run?

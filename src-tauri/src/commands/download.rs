@@ -291,6 +291,27 @@ pub fn open_download_folder(app: AppHandle, path: Option<String>) -> Result<(), 
     Ok(())
 }
 
+/// Quickly check if a downloaded copy of the file already exists locally.
+/// Returns Some(absolute_path) if the file exists and has size > 0.
+#[tauri::command]
+pub fn find_downloaded_file(
+    app: AppHandle,
+    subfolder: Option<String>,
+    filename: String,
+) -> Result<Option<String>, String> {
+    let dest_dir = resolve_destination(&app, None, subfolder.as_deref());
+    let clean_filename = sanitize_path_segment(&filename);
+    let target = dest_dir.join(&clean_filename);
+    if target.is_file() {
+        if let Ok(meta) = std::fs::metadata(&target) {
+            if meta.len() > 0 {
+                return Ok(Some(target.to_string_lossy().into_owned()));
+            }
+        }
+    }
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
