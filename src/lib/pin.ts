@@ -11,3 +11,21 @@ export async function verifyPin(pin: string, storedHash: string): Promise<boolea
   const hash = await hashPin(pin);
   return hash === storedHash;
 }
+
+// In-memory session PIN cached after successful PIN entry
+let activeSessionPin = "";
+
+export function setSessionPin(pin: string): void {
+  activeSessionPin = pin;
+}
+
+export function getSessionPin(): string {
+  return activeSessionPin;
+}
+
+export function clearSessionPin(): void {
+  activeSessionPin = "";
+}
+
+/** Standard public vault encryption key for universal on-chain AES-256-GCM protection */
+export const PUBLIC_VAULT_KEY = "rcloneflix-public-vault-2026";

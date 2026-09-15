@@ -1,7 +1,44 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 
-export type LibraryType = "movies" | "tv" | "music" | "audiobooks" | "books" | "adult";
+export type LibraryType = "movies" | "tv" | "music" | "audiobooks" | "books" | "adult" | "photos";
+
+// ─── Photo Vault ─────────────────────────────────────────────────────────────
+
+export type PhotoStorageMode = "compressed" | "original" | "both";
+
+export type GalleryPhoto = {
+  id: string;
+  arweaveId?: string;
+  arweaveUrl?: string;
+  remotePath?: string;
+  remoteOriginalPath?: string;
+  remotePreviewPath?: string;
+  storageMode?: PhotoStorageMode;
+  filename: string;
+  sizeBytes: number;
+  originalSizeBytes?: number;
+  width?: number;
+  height?: number;
+  caption?: string;
+  isAdult: boolean;
+  uploadedAt: number;
+};
+
+export type PhotoGallery = {
+  id: string;
+  title: string;
+  description?: string;
+  coverPhotoId?: string;
+  isAdult: boolean;
+  photos: GalleryPhoto[];
+  storageMode?: PhotoStorageMode;
+  remoteBackupType?: "none" | "original" | "compressed";
+  remoteName?: string;
+  remotePath?: string;
+  createdAt: number;
+  updatedAt: number;
+};
 
 export type Library = {
   id: string;
@@ -52,6 +89,10 @@ export type MediaItem = {
   trackNumber?: number;
   // Books
   author?: string;
+  // Web Stream Bookmarking (Feature 1)
+  isSourceBookmark?: boolean;
+  sourceUrl?: string;
+  sourceProvider?: string;
 };
 
 // ─── TV Show grouping ─────────────────────────────────────────────────────────
@@ -163,6 +204,8 @@ export type AppConfig = {
   setupComplete: boolean;
   googleAccount: GoogleAccount | null;
   playback: PlaybackSettings;
+  localStorageCapMb: number; // local cache cap in MB, defaults to 200 MB
+  artworkRemoteMirrorEnabled: boolean; // mirror covers to remote
 };
 
 type AppStore = AppConfig & {
@@ -170,6 +213,7 @@ type AppStore = AppConfig & {
   watchProgress: Record<string, WatchProgress>;
   playlists: Record<string, Playlist>;
   favorites: Record<string, number>; // itemId -> favoritedAt timestamp
+  galleries: Record<string, PhotoGallery>;
   scanState: ScanState;
   adultSettings: AdultSettings;
   syncState: SyncState;
@@ -188,13 +232,22 @@ type AppStore = AppConfig & {
   completeSetup: () => void;
   setGoogleAccount: (account: GoogleAccount | null) => void;
   setPlaybackSettings: (updates: Partial<PlaybackSettings>) => void;
+  setLocalStorageCapMb: (mb: number) => void;
+  setArtworkRemoteMirrorEnabled: (enabled: boolean) => void;
   resetConfig: () => void;
   importConfig: (config: Partial<AppConfig> & {
     mediaItems?: Record<string, MediaItem>;
     watchProgress?: Record<string, WatchProgress>;
     playlists?: Record<string, Playlist>;
     favorites?: Record<string, number>;
+    galleries?: Record<string, PhotoGallery>;
   }) => void;
+
+  // Photo Galleries
+  upsertGallery: (gallery: PhotoGallery) => void;
+  removeGallery: (id: string) => void;
+  addPhotoToGallery: (galleryId: string, photo: GalleryPhoto) => void;
+  removePhotoFromGallery: (galleryId: string, photoId: string) => void;
 
   // Media
   upsertMediaItem: (item: MediaItem) => void;
@@ -258,6 +311,8 @@ const defaultConfig: AppConfig = {
   rcloneConfigContent: "", remotes: [], libraries: [],
   setupComplete: false, googleAccount: null,
   playback: defaultPlayback,
+  localStorageCapMb: 200,
+  artworkRemoteMirrorEnabled: true,
 };
 
 export const useAppStore = create<AppStore>()(
@@ -268,6 +323,7 @@ export const useAppStore = create<AppStore>()(
       watchProgress: {},
       playlists: {},
       favorites: {},
+      galleries: {},
       scanState: defaultScanState,
       adultSettings: defaultAdultSettings,
       syncState: { syncing: false },
@@ -287,12 +343,15 @@ export const useAppStore = create<AppStore>()(
       setGoogleAccount: (account) => set({ googleAccount: account }),
       setPlaybackSettings: (updates) =>
         set((s) => ({ playback: { ...s.playback, ...updates } })),
+      setLocalStorageCapMb: (localStorageCapMb) => set({ localStorageCapMb }),
+      setArtworkRemoteMirrorEnabled: (artworkRemoteMirrorEnabled) => set({ artworkRemoteMirrorEnabled }),
       resetConfig: () => set({
         ...defaultConfig,
         mediaItems: {},
         watchProgress: {},
         playlists: {},
         favorites: {},
+        galleries: {},
         scanState: defaultScanState,
         adultSettings: defaultAdultSettings,
         syncState: { syncing: false },
@@ -304,7 +363,59 @@ export const useAppStore = create<AppStore>()(
         watchProgress: config.watchProgress ?? s.watchProgress,
         playlists: config.playlists ?? s.playlists,
         favorites: config.favorites ?? s.favorites,
+        galleries: config.galleries ?? s.galleries,
       })),
+
+      upsertGallery: (gallery) =>
+        set((s) => ({
+          galleries: { ...s.galleries, [gallery.id]: gallery },
+        })),
+      removeGallery: (id) =>
+        set((s) => {
+          const next = { ...s.galleries };
+          delete next[id];
+          return { galleries: next };
+        }),
+      addPhotoToGallery: (galleryId, photo) =>
+        set((s) => {
+          const gallery = s.galleries[galleryId];
+          if (!gallery) return s;
+          const exists = gallery.photos.some((p) => p.id === photo.id);
+          const updatedPhotos = exists
+            ? gallery.photos.map((p) => (p.id === photo.id ? photo : p))
+            : [...gallery.photos, photo];
+          return {
+            galleries: {
+              ...s.galleries,
+              [galleryId]: {
+                ...gallery,
+                coverPhotoId: gallery.coverPhotoId || photo.id,
+                photos: updatedPhotos,
+                updatedAt: Date.now(),
+              },
+            },
+          };
+        }),
+      removePhotoFromGallery: (galleryId, photoId) =>
+        set((s) => {
+          const gallery = s.galleries[galleryId];
+          if (!gallery) return s;
+          const updatedPhotos = gallery.photos.filter((p) => p.id !== photoId);
+          return {
+            galleries: {
+              ...s.galleries,
+              [galleryId]: {
+                ...gallery,
+                coverPhotoId:
+                  gallery.coverPhotoId === photoId
+                    ? updatedPhotos[0]?.id
+                    : gallery.coverPhotoId,
+                photos: updatedPhotos,
+                updatedAt: Date.now(),
+              },
+            },
+          };
+        }),
 
       upsertMediaItem: (item) =>
         set((s) => ({ mediaItems: { ...s.mediaItems, [item.id]: item } })),

@@ -246,6 +246,137 @@ pub async fn start_download(
     Ok(dest_dir_str)
 }
 
+/// Starts an asynchronous download of an entire remote folder using `rclone copy`.
+/// Emits "download-progress" events on the Tauri app handle.
+#[tauri::command]
+pub async fn start_folder_download(
+    app: AppHandle,
+    config_path: String,
+    download_id: String,
+    remote_folder_path: String,
+    folder_name: String,
+    destination_dir: Option<String>,
+) -> Result<String, String> {
+    let clean_name = sanitize_path_segment(&folder_name);
+    let dest_dir = resolve_destination(&app, destination_dir, Some(&clean_name));
+    let dest_dir_str = dest_dir.to_string_lossy().into_owned();
+
+    crate::log_info!(
+        &app,
+        "download",
+        "Starting folder download {} for {} into {}",
+        download_id,
+        remote_folder_path,
+        dest_dir_str
+    );
+
+    let app_clone = app.clone();
+    let download_id_clone = download_id.clone();
+    let dest_dir_clone = dest_dir_str.clone();
+
+    tokio::spawn(async move {
+        if let Err(e) = tokio::fs::create_dir_all(&dest_dir).await {
+            let err_msg = format!("Failed to create destination directory: {}", e);
+            crate::log_error!(&app_clone, "download", "{}", err_msg);
+            let _ = app_clone.emit(
+                "download-progress",
+                DownloadProgressEvent {
+                    download_id: download_id_clone,
+                    total_files: 1,
+                    completed_files: 0,
+                    current_file: folder_name,
+                    destination_path: dest_dir_clone,
+                    status: "error".to_string(),
+                    error: Some(err_msg),
+                },
+            );
+            return;
+        }
+
+        let _ = app_clone.emit(
+            "download-progress",
+            DownloadProgressEvent {
+                download_id: download_id_clone.clone(),
+                total_files: 1,
+                completed_files: 0,
+                current_file: folder_name.clone(),
+                destination_path: dest_dir_clone.clone(),
+                status: "downloading".to_string(),
+                error: None,
+            },
+        );
+
+        let rclone = rclone_binary(&app_clone);
+        let output = TokioCommand::new(&rclone)
+            .args([
+                "copy",
+                "--config",
+                &config_path,
+                &remote_folder_path,
+                &dest_dir_clone,
+                "--transfers",
+                "4",
+                "--checkers",
+                "8",
+            ])
+            .output()
+            .await;
+
+        match output {
+            Ok(out) if out.status.success() => {
+                crate::log_info!(&app_clone, "download", "Completed folder download {}", folder_name);
+                let _ = app_clone.emit(
+                    "download-progress",
+                    DownloadProgressEvent {
+                        download_id: download_id_clone,
+                        total_files: 1,
+                        completed_files: 1,
+                        current_file: folder_name,
+                        destination_path: dest_dir_clone,
+                        status: "completed".to_string(),
+                        error: None,
+                    },
+                );
+            }
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let err_msg = format!("rclone error downloading folder {}: {}", folder_name, stderr.trim());
+                crate::log_error!(&app_clone, "download", "{}", err_msg);
+                let _ = app_clone.emit(
+                    "download-progress",
+                    DownloadProgressEvent {
+                        download_id: download_id_clone,
+                        total_files: 1,
+                        completed_files: 0,
+                        current_file: folder_name,
+                        destination_path: dest_dir_clone,
+                        status: "error".to_string(),
+                        error: Some(err_msg),
+                    },
+                );
+            }
+            Err(e) => {
+                let err_msg = format!("Failed running rclone copy for folder: {}", e);
+                crate::log_error!(&app_clone, "download", "{}", err_msg);
+                let _ = app_clone.emit(
+                    "download-progress",
+                    DownloadProgressEvent {
+                        download_id: download_id_clone,
+                        total_files: 1,
+                        completed_files: 0,
+                        current_file: folder_name,
+                        destination_path: dest_dir_clone,
+                        status: "error".to_string(),
+                        error: Some(err_msg),
+                    },
+                );
+            }
+        }
+    });
+
+    Ok(dest_dir_str)
+}
+
 /// Open the download folder in the system file manager.
 #[tauri::command]
 pub fn open_download_folder(app: AppHandle, path: Option<String>) -> Result<(), String> {

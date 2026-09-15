@@ -3,14 +3,15 @@ import { useLocation, useNavigate } from "react-router-dom";
 import { motion, AnimatePresence } from "framer-motion";
 import {
   Play, Pause, Volume2, VolumeX, Maximize, Minimize,
-  SkipBack, SkipForward, ChevronLeft, Loader2, Headphones, Languages, X, Download,
+  SkipBack, SkipForward, ChevronLeft, Loader2, Headphones, Languages, X, Download, Check,
 } from "lucide-react";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useAppStore, type MediaItem } from "../../store/appStore";
-import { downloadSingleItem, getDownloadedFilePath } from "../../lib/downloadManager";
+import { downloadSingleItem, getDownloadedFilePath, useDownloadStore } from "../../lib/downloadManager";
 import { FavoriteButton } from "../../components/common/FavoriteButton";
 import { AddToPlaylistButton } from "../../components/playlist/AddToPlaylistButton";
+import { resolveWebStreamUrl } from "../../lib/streamResolver";
 
 type PlayerState = {
   playing: boolean;
@@ -47,17 +48,80 @@ const LANGUAGE_ALIASES: Record<string, string[]> = {
   de: ["german", "ger", "deu", "[de]"],
 };
 
-/** Count audio streams via ffprobe. Returns 1 on failure so we never block playback. */
-async function countAudioStreams(fileUrl: string): Promise<number> {
+/** Detects if a filename indicates codecs or containers requiring native VLC */
+function shouldForceVlc(filename?: string): boolean {
+  if (!filename) return false;
+  const lower = filename.toLowerCase();
+  // Containers incompatible or unstable in Linux WebKitGTK
+  if (
+    lower.endsWith(".mkv") ||
+    lower.endsWith(".avi") ||
+    lower.endsWith(".ts") ||
+    lower.endsWith(".m2ts") ||
+    lower.endsWith(".vob") ||
+    lower.endsWith(".flv") ||
+    lower.endsWith(".wmv")
+  ) {
+    return true;
+  }
+  // Codecs requiring native VLC's dav1d / libavcodec decoders
+  if (
+    lower.includes("av1") ||
+    lower.includes(".av1") ||
+    lower.includes("_av1") ||
+    lower.includes("hevc") ||
+    lower.includes("h265") ||
+    lower.includes("h.265") ||
+    lower.includes("x265") ||
+    lower.includes("10bit")
+  ) {
+    return true;
+  }
+  // Audio codecs that fail in WebKitGTK
+  if (
+    lower.includes("truehd") ||
+    lower.includes("atmos") ||
+    lower.includes("dts") ||
+    lower.includes("ddp") ||
+    lower.includes("eac3") ||
+    lower.includes("ac3")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/** Check media streams via fast ffprobe with max 1.8s timeout in Rust */
+async function checkMediaRequiresVlc(fileUrl: string): Promise<boolean> {
   try {
-    const info = await invoke<{ streams?: Array<{ codec_type?: string }> }>(
-      "get_media_info",
-      { fileUrl }
-    );
-    const n = (info?.streams ?? []).filter((s) => s.codec_type === "audio").length;
-    return n === 0 ? 1 : n;
+    const info = await invoke<{
+      streams?: Array<{ codec_type?: string; codec_name?: string }>;
+      timed_out?: boolean;
+    }>("get_media_info", { fileUrl });
+
+    if (info?.timed_out) {
+      // If remote probe took > 1.8s, don't stall — hand off to VLC
+      return true;
+    }
+
+    const streams = info?.streams ?? [];
+    const audioStreams = streams.filter((s) => s.codec_type === "audio");
+    if (audioStreams.length > 1) return true;
+
+    // Audio codecs unsupported by WebKitGTK
+    if (audioStreams.some((s) => ["ac3", "eac3", "dts", "truehd", "flac"].includes(s.codec_name?.toLowerCase() || ""))) {
+      return true;
+    }
+
+    // Video codecs unsupported by WebKitGTK
+    const videoStream = streams.find((s) => s.codec_type === "video");
+    if (videoStream && ["av1", "hevc", "h265", "vp9"].includes(videoStream.codec_name?.toLowerCase() || "")) {
+      return true;
+    }
+
+    return false;
   } catch {
-    return 1;
+    return false;
   }
 }
 
@@ -120,6 +184,15 @@ export function VideoPlayerPage() {
   const [activeAudioIndex, setActiveAudioIndex] = useState<number | null>(null);
   const [activeSubtitleIndex, setActiveSubtitleIndex] = useState<number | null>(null);
   const [showTrackMenu, setShowTrackMenu] = useState(false);
+  const [downloadSuccess, setDownloadSuccess] = useState(false);
+  const html5TimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const downloads = useDownloadStore((s) => s.downloads);
+  const isDownloading = Object.values(downloads).some(
+    (d) =>
+      d.status === "downloading" &&
+      (d.currentFile === item?.filename || d.title === (item?.showTitle ?? item?.title))
+  );
 
   // ── Start playback & resolve stream URL ────────────────────────────────────
 
@@ -156,10 +229,14 @@ export function VideoPlayerPage() {
 
       // Honour the preferred audio language so dual-audio releases don't
       // default to whatever track the muxer happened to put first.
+      const validAudio = tracks.audio.filter((t) => t.id > 0);
       const preferred = findPreferredTrack(tracks.audio, playback.preferredAudioLanguage);
-      if (preferred && preferred.id !== tracks.current_audio) {
-        await invoke("player_set_audio_track", { trackId: preferred.id }).catch(() => {});
-        setActiveAudioIndex(preferred.id);
+      const chosenAudio =
+        preferred ?? (tracks.current_audio <= 0 && validAudio.length > 0 ? validAudio[0] : null);
+
+      if (chosenAudio && chosenAudio.id !== tracks.current_audio) {
+        await invoke("player_set_audio_track", { trackId: chosenAudio.id }).catch(() => {});
+        setActiveAudioIndex(chosenAudio.id);
       } else {
         setActiveAudioIndex(tracks.current_audio);
       }
@@ -203,6 +280,9 @@ export function VideoPlayerPage() {
           startMs,
         });
       }
+      const initialVol = psRef.current.muted ? 0 : Math.round((psRef.current.volume ?? 1) * 100);
+      await invoke("player_set_volume", { vol: initialVol }).catch(() => {});
+
       setUseHtml5Video(false);
       setStreamUrl(null);
       setLoading(false);
@@ -224,6 +304,36 @@ export function VideoPlayerPage() {
 
   useEffect(() => {
     if (!item) return;
+
+    // 0. Handle Web Stream Bookmarks (DirectPlay 0 MB storage)
+    if (item.isSourceBookmark) {
+      const existing = watchProgress[item.id];
+      const startMs = Math.round((resumeAt ?? existing?.position ?? 0) * 1000);
+      const rawUrl = item.sourceUrl || item.remotePath;
+      vlcStartedRef.current = false;
+      sourceRef.current = null;
+      setIsLocalPlayback(false);
+
+      resolveWebStreamUrl(rawUrl).then(async (resolvedStream) => {
+        localPathRef.current = resolvedStream;
+
+        if (playback.videoEngine === "vlc" || shouldForceVlc(item.filename)) {
+          void startVlcPlayback(resolvedStream);
+          return;
+        }
+
+        // Try HTML5 video first
+        setStreamUrl(resolvedStream);
+        setLoading(false);
+      }).catch((err) => {
+        console.error("Failed resolving stream bookmark:", err);
+        void startVlcPlayback(rawUrl);
+      });
+
+      return () => {
+        invoke("player_stop").catch(() => {});
+      };
+    }
 
     const library = libraries.find((l) => l.id === item.libraryId);
     if (!library) {
@@ -248,22 +358,22 @@ export function VideoPlayerPage() {
     sourceRef.current = { remoteRoot: matchingRoot, relPath, startMs };
     vlcStartedRef.current = false;
 
-    // Check if downloaded locally first (< 0.2ms)
+    // 1. Check if downloaded locally first (< 0.2ms)
     getDownloadedFilePath(item).then(async (localPath) => {
       if (localPath) {
         localPathRef.current = localPath;
         setIsLocalPlayback(true);
 
-        if (playback.videoEngine === "vlc") {
+        if (playback.videoEngine === "vlc" || shouldForceVlc(item.filename)) {
           void startVlcPlayback(localPath);
           return;
         }
 
         if (playback.videoEngine === "auto") {
           setProbing(true);
-          const audioCount = await countAudioStreams(localPath);
+          const requiresVlc = await checkMediaRequiresVlc(localPath);
           setProbing(false);
-          if (audioCount > 1) {
+          if (requiresVlc) {
             await startVlcPlayback(localPath);
             return;
           }
@@ -281,30 +391,71 @@ export function VideoPlayerPage() {
         return;
       }
 
+      // 2. Check if directly accessible through an active local FUSE mount (< 0.5ms)
+      const fusePath = await invoke<string | null>("check_fuse_path", {
+        remoteRoot: matchingRoot,
+        filePath: relPath,
+      }).catch(() => null);
+
+      if (fusePath) {
+        localPathRef.current = fusePath;
+        setIsLocalPlayback(true);
+
+        if (playback.videoEngine === "vlc" || shouldForceVlc(item.filename)) {
+          void startVlcPlayback(fusePath);
+          return;
+        }
+
+        if (playback.videoEngine === "auto") {
+          setProbing(true);
+          const requiresVlc = await checkMediaRequiresVlc(fusePath);
+          setProbing(false);
+          if (requiresVlc) {
+            await startVlcPlayback(fusePath);
+            return;
+          }
+        }
+
+        try {
+          const res = await invoke<{ file_url: string }>("start_local_file_stream", {
+            filePath: fusePath,
+          });
+          setStreamUrl(res.file_url);
+        } catch {
+          await startVlcPlayback(fusePath);
+        }
+        setLoading(false);
+        return;
+      }
+
+      // 3. Fallback to remote cloud stream
       localPathRef.current = null;
       setIsLocalPlayback(false);
 
-      if (playback.videoEngine === "vlc") {
+      if (playback.videoEngine === "vlc" || shouldForceVlc(item.filename)) {
         void startVlcPlayback();
         return;
       }
 
       // Get HTTP stream session URL for flicker-free HTML5 video playback
-      invoke<{ file_url: string }>("start_stream_session", {
+      invoke<{ file_url: string; local_path?: string | null }>("start_stream_session", {
         configPath: rcloneConfigPath,
         remoteRoot: matchingRoot,
         filePath: relPath,
         sessionId: `player-${item.id}`,
       })
         .then(async (res) => {
-          // WebKitGTK's <video> cannot switch audio tracks, so anything with more
-          // than one has to go through VLC or the track menu would be a lie.
+          if (res.local_path) {
+            localPathRef.current = res.local_path;
+            setIsLocalPlayback(true);
+          }
+
           if (playback.videoEngine === "auto") {
             setProbing(true);
-            const audioCount = await countAudioStreams(res.file_url);
+            const requiresVlc = await checkMediaRequiresVlc(res.file_url);
             setProbing(false);
-            if (audioCount > 1) {
-              await startVlcPlayback();
+            if (requiresVlc) {
+              await startVlcPlayback(res.local_path ?? undefined);
               return;
             }
           }
@@ -357,7 +508,28 @@ export function VideoPlayerPage() {
 
   // ── HTML5 Video Handlers ───────────────────────────────────────────────────
 
+  // HTML5 stall watchdog: if metadata doesn't load in 6s, switch to native VLC
+  useEffect(() => {
+    if (useHtml5Video && streamUrl) {
+      if (html5TimeoutRef.current) clearTimeout(html5TimeoutRef.current);
+      html5TimeoutRef.current = setTimeout(() => {
+        if (loading || psRef.current.buffering) {
+          console.warn("HTML5 video stream stalled after 6s — falling back to native VLC");
+          setStreamUrl(null);
+          void startVlcPlayback();
+        }
+      }, 6000);
+    }
+    return () => {
+      if (html5TimeoutRef.current) clearTimeout(html5TimeoutRef.current);
+    };
+  }, [useHtml5Video, streamUrl, loading, startVlcPlayback]);
+
   const handleVideoLoadedMetadata = () => {
+    if (html5TimeoutRef.current) {
+      clearTimeout(html5TimeoutRef.current);
+      html5TimeoutRef.current = null;
+    }
     const video = videoRef.current;
     if (!video) return;
     durationRef.current = video.duration;
@@ -882,11 +1054,38 @@ export function VideoPlayerPage() {
                     <FavoriteButton itemId={item.id} size="sm" />
                     <AddToPlaylistButton items={item} size="sm" />
                     <button
-                      onClick={() => downloadSingleItem(item)}
-                      title="Download media"
-                      className="p-1.5 rounded-lg border border-white/10 hover:bg-white/10 text-white/70 hover:text-white transition-colors"
+                      onClick={async () => {
+                        if (!item || isDownloading) return;
+                        await downloadSingleItem(item);
+                        setDownloadSuccess(true);
+                        setTimeout(() => setDownloadSuccess(false), 4000);
+                      }}
+                      title={
+                        isLocalPlayback
+                          ? "Stored locally on your device"
+                          : isDownloading
+                          ? "Downloading to device…"
+                          : downloadSuccess
+                          ? "Download started!"
+                          : "Download media"
+                      }
+                      className={`p-1.5 rounded-lg border transition-colors ${
+                        isLocalPlayback
+                          ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-400"
+                          : isDownloading
+                          ? "border-accent/40 bg-accent/10 text-accent"
+                          : downloadSuccess
+                          ? "border-emerald-500/40 bg-emerald-500/20 text-emerald-300"
+                          : "border-white/10 hover:bg-white/10 text-white/70 hover:text-white"
+                      }`}
                     >
-                      <Download size={16} />
+                      {isDownloading ? (
+                        <Loader2 size={16} className="animate-spin" />
+                      ) : isLocalPlayback || downloadSuccess ? (
+                        <Check size={16} />
+                      ) : (
+                        <Download size={16} />
+                      )}
                     </button>
                   </div>
                 )}

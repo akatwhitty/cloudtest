@@ -1,6 +1,7 @@
 import { useState, useMemo, useCallback, useRef } from "react";
 import { useNavigate } from "react-router-dom";
-import { Search, SortAsc, BookOpen, Sparkles, RefreshCw, Heart } from "lucide-react";
+import { Search, SortAsc, BookOpen, Sparkles, RefreshCw, Heart, Globe, Plus } from "lucide-react";
+import { AddStreamBookmarkModal } from "../components/library/AddStreamBookmarkModal";
 import {
   useAppStore,
   selectItemsByLibrary,
@@ -41,6 +42,7 @@ export function LibraryPage({ libraryType }: Props) {
   const [search, setSearch] = useState("");
   const [sort, setSort] = useState<SortKey>("addedAt");
   const [onlyFavorites, setOnlyFavorites] = useState(false);
+  const [showAddBookmarkModal, setShowAddBookmarkModal] = useState(false);
 
   const matchingLibraries = useMemo(
     () => libraries.filter((l) => l.type === libraryType),
@@ -199,33 +201,43 @@ export function LibraryPage({ libraryType }: Props) {
               )}
             </p>
           </div>
-          {matchingLibraries.length > 0 && (
-            <div className="flex items-center gap-2">
-              <button
-                onClick={handleRefreshAllMetadata}
-                disabled={scanState.status === "scanning"}
-                title="Re-fetch metadata and artwork for all items"
-                className="btn-secondary text-xs py-2 px-3 flex items-center gap-1.5 disabled:opacity-50"
-              >
-                <Sparkles
-                  size={13}
-                  className={scanState.status === "scanning" ? "animate-spin text-accent" : "text-accent"}
-                />
-                Refresh Metadata
-              </button>
-              <button
-                onClick={handleScanAllTypeLibraries}
-                disabled={scanState.status === "scanning"}
-                className="btn-secondary text-xs py-2 px-3 flex items-center gap-1.5 disabled:opacity-50"
-              >
-                <RefreshCw
-                  size={13}
-                  className={scanState.status === "scanning" ? "animate-spin" : ""}
-                />
-                {scanState.status === "scanning" ? "Scanning…" : "Scan Libraries"}
-              </button>
-            </div>
-          )}
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => setShowAddBookmarkModal(true)}
+              className="btn-accent text-xs py-2 px-3 flex items-center gap-1.5 shadow-lg shadow-accent/20"
+              title="Add Web Stream or Source Bookmark (0 MB Cloud Storage)"
+            >
+              <Globe size={13} />
+              + Add Web Stream
+            </button>
+            {matchingLibraries.length > 0 && (
+              <>
+                <button
+                  onClick={handleRefreshAllMetadata}
+                  disabled={scanState.status === "scanning"}
+                  title="Re-fetch metadata and artwork for all items"
+                  className="btn-secondary text-xs py-2 px-3 flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  <Sparkles
+                    size={13}
+                    className={scanState.status === "scanning" ? "animate-spin text-accent" : "text-accent"}
+                  />
+                  Refresh Metadata
+                </button>
+                <button
+                  onClick={handleScanAllTypeLibraries}
+                  disabled={scanState.status === "scanning"}
+                  className="btn-secondary text-xs py-2 px-3 flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  <RefreshCw
+                    size={13}
+                    className={scanState.status === "scanning" ? "animate-spin" : ""}
+                  />
+                  {scanState.status === "scanning" ? "Scanning…" : "Scan Libraries"}
+                </button>
+              </>
+            )}
+          </div>
         </div>
 
         {/* No library configured */}
@@ -234,12 +246,21 @@ export function LibraryPage({ libraryType }: Props) {
             <p className="text-subtle font-body text-sm mb-3">
               No {libraryType} library configured yet.
             </p>
-            <button
-              onClick={() => navigate("/settings")}
-              className="btn-secondary text-sm"
-            >
-              Add in Settings →
-            </button>
+            <div className="flex items-center justify-center gap-3">
+              <button
+                onClick={() => setShowAddBookmarkModal(true)}
+                className="btn-accent text-sm flex items-center gap-1.5"
+              >
+                <Globe size={14} />
+                + Add Web Stream (0 MB)
+              </button>
+              <button
+                onClick={() => navigate("/settings")}
+                className="btn-secondary text-sm"
+              >
+                Configure Cloud Library →
+              </button>
+            </div>
           </div>
         )}
 
@@ -322,6 +343,12 @@ export function LibraryPage({ libraryType }: Props) {
           </>
         )}
       </div>
+      <AddStreamBookmarkModal
+        isOpen={showAddBookmarkModal}
+        onClose={() => setShowAddBookmarkModal(false)}
+        defaultLibraryType={libraryType}
+        defaultLibraryId={matchingLibraries[0]?.id}
+      />
     </div>
   );
 }

@@ -17,7 +17,7 @@ import { getLogPath, readLogTail } from "../lib/log";
 import { backupToRemote, restoreFromRemote, BACKUP_FILE } from "../lib/rcloneSync";
 import { artworkCacheStats, clearArtworkCache } from "../lib/artwork";
 import { RemoteBrowser } from "../components/common/RemoteBrowser";
-import { pickLocalFolder } from "../lib/tauri";
+import { pickLocalFolder, vaultPhotoCacheStats, clearVaultPhotoCache } from "../lib/tauri";
 
 type SettingsSection = "libraries" | "apikeys" | "playback" | "adult" | "sync" | "diagnostics";
 
@@ -41,6 +41,10 @@ export function SettingsPage() {
     syncState,
     adultSettings,
     playback,
+    localStorageCapMb,
+    setLocalStorageCapMb,
+    artworkRemoteMirrorEnabled,
+    setArtworkRemoteMirrorEnabled,
     setPlaybackSettings,
     setTmdbApiKey,
     setThePornDbApiKey,
@@ -98,9 +102,13 @@ export function SettingsPage() {
   );
   const [showBackupBrowser, setShowBackupBrowser] = useState<"folder" | "file" | null>(null);
   const [artStats, setArtStats] = useState<{ files: number; bytes: number } | null>(null);
+  const [photoStats, setPhotoStats] = useState<{ files: number; bytes: number } | null>(null);
 
   useEffect(() => {
-    if (section === "sync") artworkCacheStats().then(setArtStats).catch(() => {});
+    if (section === "sync") {
+      artworkCacheStats().then(setArtStats).catch(() => {});
+      vaultPhotoCacheStats().then(setPhotoStats).catch(() => {});
+    }
   }, [section]);
 
   useEffect(() => {
@@ -920,26 +928,99 @@ export function SettingsPage() {
               </span>
             </div>
 
-            <div className="pt-4 border-t border-border">
-              <p className="text-subtle font-body text-[10px] uppercase tracking-wider mb-2">
-                Poster cache
-              </p>
-              <div className="flex items-center justify-between">
-                <p className="text-text font-body text-xs">
-                  {artStats
-                    ? `${artStats.files} images · ${(artStats.bytes / 1024 / 1024).toFixed(1)} MB`
-                    : "…"}
+            <div className="pt-4 border-t border-border space-y-4">
+              <div>
+                <p className="text-subtle font-body text-[10px] uppercase tracking-wider mb-1.5">
+                  Local Storage Cache Cap
                 </p>
-                <button
-                  onClick={async () => {
-                    await clearArtworkCache();
-                    setArtStats(await artworkCacheStats());
-                    useToastStore.getState().addToast("Poster cache cleared", "info");
-                  }}
-                  className="btn-secondary text-xs py-1.5 px-3"
-                >
-                  Clear
-                </button>
+                <div className="flex items-center justify-between">
+                  <p className="text-text font-body text-xs">
+                    Limit local disk usage for cached covers and photo previews.
+                  </p>
+                  <select
+                    value={localStorageCapMb || 200}
+                    onChange={(e) => setLocalStorageCapMb(Number(e.target.value))}
+                    className="px-2.5 py-1.5 rounded-lg bg-panel border border-border text-bright text-xs font-mono focus:outline-none focus:border-accent"
+                  >
+                    <option value={100}>100 MB</option>
+                    <option value={200}>200 MB (Default)</option>
+                    <option value={500}>500 MB</option>
+                    <option value={1000}>1,000 MB (1 GB)</option>
+                    <option value={2000}>2,000 MB (2 GB)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="pt-3 border-t border-border/40">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <p className="text-text font-body text-xs font-medium">
+                      Remote Cover Art Mirroring
+                    </p>
+                    <p className="text-subtle font-body text-[11px] mt-0.5">
+                      Mirror covers to {remotes[0]?.name ? `${remotes[0].name}:.artwork/` : "cloud remote"} to survive CDN 404s.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setArtworkRemoteMirrorEnabled(!artworkRemoteMirrorEnabled)}
+                    className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors ${
+                      artworkRemoteMirrorEnabled ? "bg-accent" : "bg-panel border border-border"
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-3.5 w-3.5 transform rounded-full bg-bright transition-transform ${
+                        artworkRemoteMirrorEnabled ? "translate-x-4" : "translate-x-1"
+                      }`}
+                    />
+                  </button>
+                </div>
+              </div>
+
+              <div className="pt-3 border-t border-border/40">
+                <p className="text-subtle font-body text-[10px] uppercase tracking-wider mb-2">
+                  Poster cache
+                </p>
+                <div className="flex items-center justify-between">
+                  <p className="text-text font-body text-xs">
+                    {artStats
+                      ? `${artStats.files} images · ${(artStats.bytes / 1024 / 1024).toFixed(1)} MB`
+                      : "…"}
+                  </p>
+                  <button
+                    onClick={async () => {
+                      await clearArtworkCache();
+                      setArtStats(await artworkCacheStats());
+                      useToastStore.getState().addToast("Poster cache cleared", "info");
+                    }}
+                    className="btn-secondary text-xs py-1 px-3"
+                  >
+                    Clear
+                  </button>
+                </div>
+              </div>
+
+              <div className="pt-3 border-t border-border/40">
+                <p className="text-subtle font-body text-[10px] uppercase tracking-wider mb-2">
+                  Photo Vault disk cache
+                </p>
+                <div className="flex items-center justify-between">
+                  <p className="text-text font-body text-xs">
+                    {photoStats
+                      ? `${photoStats.files} items · ${(photoStats.bytes / 1024 / 1024).toFixed(1)} MB`
+                      : "…"}
+                  </p>
+                  <button
+                    onClick={async () => {
+                      await clearVaultPhotoCache();
+                      setPhotoStats(await vaultPhotoCacheStats());
+                      useToastStore.getState().addToast("Photo Vault cache cleared", "info");
+                    }}
+                    className="btn-secondary text-xs py-1 px-3"
+                  >
+                    Clear
+                  </button>
+                </div>
               </div>
             </div>
           </div>

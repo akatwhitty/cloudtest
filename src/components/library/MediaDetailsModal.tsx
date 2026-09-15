@@ -1,0 +1,466 @@
+import { useState, useEffect } from "react";
+import { motion, AnimatePresence } from "framer-motion";
+import {
+  X,
+  Play,
+  Clock,
+  Heart,
+  ListPlus,
+  Wrench,
+  Download,
+  Check,
+  Loader2,
+  Film,
+  Star,
+  ExternalLink,
+  Info,
+} from "lucide-react";
+import {
+  useAppStore,
+  isItemFavorited,
+  type MediaItem,
+  type WatchProgress,
+} from "../../store/appStore";
+import { useArtwork } from "../../lib/artwork";
+import { resolveTrailer } from "../../lib/trailer";
+import { invoke } from "@tauri-apps/api/core";
+import {
+  downloadSingleItem,
+  getDownloadedFilePath,
+  useDownloadStore,
+} from "../../lib/downloadManager";
+import { FixMatchModal } from "./FixMatchModal";
+import { AddToPlaylistModal } from "../playlist/AddToPlaylistModal";
+
+type Props = {
+  item: MediaItem;
+  isOpen: boolean;
+  onClose: () => void;
+  onPlay: (item: MediaItem, resume?: boolean) => void;
+  progress?: WatchProgress;
+};
+
+function formatDuration(seconds?: number): string | null {
+  if (!seconds || seconds <= 0) return null;
+  const h = Math.floor(seconds / 3600);
+  const m = Math.floor((seconds % 3600) / 60);
+  if (h > 0) return `${h}h ${m}m`;
+  return `${m}m`;
+}
+
+function formatTime(seconds: number): string {
+  const h = Math.floor(seconds / 3600);
+  const m = Math.floor((seconds % 3600) / 60);
+  const s = Math.floor(seconds % 60);
+  if (h > 0) return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+export function MediaDetailsModal({
+  item,
+  isOpen,
+  onClose,
+  onPlay,
+  progress,
+}: Props) {
+  const [trailerId, setTrailerId] = useState<string | null>(null);
+  const [loadingTrailer, setLoadingTrailer] = useState(false);
+  const [showTrailerPlayer, setShowTrailerPlayer] = useState(false);
+  const [trailerSearched, setTrailerSearched] = useState(false);
+  const [showFixMatch, setShowFixMatch] = useState(false);
+  const [showPlaylistModal, setShowPlaylistModal] = useState(false);
+  const [isDownloaded, setIsDownloaded] = useState(false);
+
+  const posterSrc = useArtwork(item.posterUrl);
+  const backdropSrc = useArtwork(item.backdropUrl || item.showBackdropUrl || item.posterUrl);
+
+  const isFavorite = useAppStore((s) => isItemFavorited(item, s.favorites, s.mediaItems));
+  const toggleFavorite = useAppStore((s) => s.toggleFavorite);
+
+  const downloads = useDownloadStore((s) => s.downloads);
+  const isDownloading = Object.values(downloads).some(
+    (d) =>
+      d.status === "downloading" &&
+      (d.currentFile === item?.filename || d.title === (item?.showTitle ?? item?.title))
+  );
+
+  useEffect(() => {
+    let active = true;
+    getDownloadedFilePath(item).then((path) => {
+      if (active) setIsDownloaded(!!path);
+    });
+    return () => {
+      active = false;
+    };
+  }, [item, downloads]);
+
+  // Preload trailer when modal opens
+  useEffect(() => {
+    if (!isOpen) {
+      setShowTrailerPlayer(false);
+      return;
+    }
+
+    let active = true;
+    setLoadingTrailer(true);
+    setTrailerSearched(false);
+
+    resolveTrailer(item)
+      .then((id) => {
+        if (active) {
+          setTrailerId(id);
+          setLoadingTrailer(false);
+          setTrailerSearched(true);
+        }
+      })
+      .catch(() => {
+        if (active) {
+          setLoadingTrailer(false);
+          setTrailerSearched(true);
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [isOpen, item.id, item.metadataId]);
+
+  if (!isOpen) return null;
+
+  const description = item.overview || item.showOverview;
+  const ratingScore = item.rating
+    ? item.rating > 10
+      ? (item.rating / 10).toFixed(1)
+      : item.rating.toFixed(1)
+    : null;
+
+  const handleLaunchTrailer = async () => {
+    let targetUrl: string;
+    if (trailerId) {
+      targetUrl = `https://www.youtube.com/watch?v=${trailerId}`;
+    } else {
+      const query = encodeURIComponent(`${item.title} ${item.year ?? ""} official trailer`);
+      targetUrl = `https://www.youtube.com/results?search_query=${query}`;
+    }
+
+    try {
+      await invoke("open_external_url", { url: targetUrl });
+    } catch {
+      window.open(targetUrl, "_blank");
+    }
+  };
+
+  const hasResume = progress && !progress.completed && progress.position > 15;
+
+  return (
+    <AnimatePresence>
+      <div className="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6 overflow-y-auto">
+        {/* Backdrop overlay */}
+        <motion.div
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+          className="fixed inset-0 bg-black/85 backdrop-blur-md"
+          onClick={onClose}
+        />
+
+        {/* Modal Window */}
+        <motion.div
+          initial={{ opacity: 0, scale: 0.95, y: 15 }}
+          animate={{ opacity: 1, scale: 1, y: 0 }}
+          exit={{ opacity: 0, scale: 0.95, y: 15 }}
+          transition={{ type: "spring", duration: 0.4, bounce: 0.1 }}
+          className="relative w-full max-w-4xl max-h-[90vh] bg-surface border border-border/80 rounded-2xl shadow-2xl overflow-hidden z-10 flex flex-col my-auto"
+          onClick={(e) => e.stopPropagation()}
+        >
+          {/* Close button */}
+          <button
+            onClick={onClose}
+            className="absolute top-4 right-4 z-30 w-9 h-9 rounded-full bg-black/70 hover:bg-black/90 text-white flex items-center justify-center transition-colors border border-white/10"
+          >
+            <X size={18} />
+          </button>
+
+          {/* Hero Banner with Backdrop and Quick Trailer Launcher */}
+          <div className="relative w-full h-64 sm:h-80 md:h-96 bg-panel overflow-hidden flex-shrink-0">
+            {backdropSrc ? (
+              <img
+                src={backdropSrc}
+                alt={item.title}
+                className="w-full h-full object-cover object-top opacity-50 filter saturate-125"
+              />
+            ) : (
+              <div className="w-full h-full bg-gradient-to-tr from-violet-950/80 via-panel to-slate-900/60" />
+            )}
+            {/* Gradients to blend into modal surface */}
+            <div className="absolute inset-0 bg-gradient-to-t from-surface via-surface/60 to-transparent" />
+            <div className="absolute inset-0 bg-gradient-to-r from-surface/90 via-surface/30 to-transparent" />
+
+            {/* Quick trailer badge on hero */}
+            <div className="absolute bottom-4 right-4 z-20">
+              <button
+                onClick={handleLaunchTrailer}
+                disabled={loadingTrailer}
+                className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-black/80 hover:bg-red-600 text-white text-xs font-semibold backdrop-blur-md border border-white/20 transition-all shadow-lg group active:scale-95 disabled:opacity-50"
+                title="Open official trailer in default browser"
+              >
+                {loadingTrailer ? (
+                  <Loader2 size={15} className="animate-spin text-white" />
+                ) : (
+                  <Film size={15} className="text-red-500 group-hover:text-white" />
+                )}
+                <span>{trailerId ? "Watch Official Trailer" : "Search Trailer"}</span>
+                <ExternalLink size={13} className="text-white/70 group-hover:text-white" />
+              </button>
+            </div>
+          </div>
+
+          {/* Details Content (Scrollable) */}
+          <div className="p-6 sm:p-8 -mt-20 sm:-mt-28 relative z-20 flex flex-col gap-6 overflow-y-auto max-h-[calc(90vh-16rem)]">
+            {/* Top row: Poster + Title and Badges */}
+            <div className="flex flex-col sm:flex-row gap-6 items-start">
+              {/* Poster */}
+              <div className="w-32 sm:w-44 flex-shrink-0 aspect-[2/3] rounded-xl overflow-hidden bg-panel border-2 border-border shadow-2xl">
+                {posterSrc ? (
+                  <img
+                    src={posterSrc}
+                    alt={item.title}
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  <div className="w-full h-full bg-panel flex items-center justify-center p-3 text-center text-xs text-subtle">
+                    {item.title}
+                  </div>
+                )}
+              </div>
+
+              {/* Title & Metadata */}
+              <div className="flex-1 flex flex-col gap-3 min-w-0">
+                {item.showTitle && (
+                  <p className="text-accent text-sm font-semibold tracking-wide uppercase">
+                    {item.showTitle}
+                  </p>
+                )}
+                <h1 className="text-2xl sm:text-3xl font-display font-bold text-text leading-tight">
+                  {item.title}
+                </h1>
+
+                {/* Badges Row */}
+                <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-subtle">
+                  {ratingScore && (
+                    <span className="flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/10 text-amber-400 border border-amber-500/20">
+                      <Star size={12} fill="currentColor" />
+                      {ratingScore}
+                    </span>
+                  )}
+                  {item.year && (
+                    <span className="px-2 py-0.5 rounded-md bg-white/5 border border-border">
+                      {item.year}
+                    </span>
+                  )}
+                  {formatDuration(item.duration) && (
+                    <span className="px-2 py-0.5 rounded-md bg-white/5 border border-border flex items-center gap-1">
+                      <Clock size={11} />
+                      {formatDuration(item.duration)}
+                    </span>
+                  )}
+                  {item.season && item.episode && (
+                    <span className="px-2 py-0.5 rounded-md bg-purple-500/10 text-purple-400 border border-purple-500/20">
+                      Season {item.season}, Ep {item.episode}
+                    </span>
+                  )}
+                  {item.libraryType && (
+                    <span className="px-2 py-0.5 rounded-md bg-white/5 border border-border capitalize">
+                      {item.libraryType}
+                    </span>
+                  )}
+                  {item.artist && (
+                    <span className="px-2 py-0.5 rounded-md bg-blue-500/10 text-blue-400 border border-blue-500/20">
+                      {item.artist}
+                    </span>
+                  )}
+                  {item.author && (
+                    <span className="px-2 py-0.5 rounded-md bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                      By {item.author}
+                    </span>
+                  )}
+                </div>
+
+                {/* Genres */}
+                {item.genres && item.genres.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5 mt-1">
+                    {item.genres.map((g) => (
+                      <span
+                        key={g}
+                        className="px-2.5 py-0.5 rounded-full text-xs font-body bg-panel text-subtle border border-border"
+                      >
+                        {g}
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                {/* Primary Action Buttons */}
+                <div className="flex flex-wrap items-center gap-3 mt-3">
+                  <button
+                    onClick={() => {
+                      onClose();
+                      onPlay(item, hasResume);
+                    }}
+                    className="flex items-center gap-2 px-5 py-2.5 rounded-xl bg-accent hover:bg-accent/90 text-void font-semibold text-sm transition-all shadow-md hover:shadow-accent/25 hover:scale-[1.02]"
+                  >
+                    <Play size={16} fill="currentColor" />
+                    {hasResume ? `Resume (${formatTime(progress.position)})` : "Play Now"}
+                  </button>
+
+                  {hasResume && (
+                    <button
+                      onClick={() => {
+                        onClose();
+                        onPlay(item, false);
+                      }}
+                      className="flex items-center gap-1.5 px-3 py-2.5 rounded-xl bg-panel hover:bg-muted text-subtle hover:text-text text-sm transition-colors border border-border"
+                    >
+                      Start from Beginning
+                    </button>
+                  )}
+
+                  {/* Trailer Button */}
+                  <button
+                    onClick={handleLaunchTrailer}
+                    disabled={loadingTrailer}
+                    className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-panel hover:bg-muted text-text text-sm font-medium transition-colors border border-border group"
+                    title={trailerId ? "Watch official trailer in default browser" : "Search YouTube for trailer"}
+                  >
+                    {loadingTrailer ? (
+                      <Loader2 size={15} className="animate-spin text-accent" />
+                    ) : (
+                      <Film size={15} className="text-red-500 group-hover:scale-110 transition-transform" />
+                    )}
+                    <span>{trailerId ? "Watch Trailer" : "Find Trailer"}</span>
+                    <ExternalLink size={12} className="text-subtle group-hover:text-text" />
+                  </button>
+
+                  {/* Favorite Button */}
+                  <button
+                    onClick={() => toggleFavorite(item.id)}
+                    className={`flex items-center justify-center w-10 h-10 rounded-xl border transition-colors ${
+                      isFavorite
+                        ? "bg-rose-500/10 border-rose-500/30 text-rose-500 hover:bg-rose-500/20"
+                        : "bg-panel border-border text-subtle hover:text-text hover:bg-muted"
+                    }`}
+                    title={isFavorite ? "Remove from Favorites" : "Add to Favorites"}
+                  >
+                    <Heart size={16} className={isFavorite ? "fill-rose-500" : ""} />
+                  </button>
+
+                  {/* Add to Playlist */}
+                  <button
+                    onClick={() => setShowPlaylistModal(true)}
+                    className="flex items-center justify-center w-10 h-10 rounded-xl bg-panel border border-border text-subtle hover:text-text hover:bg-muted transition-colors"
+                    title="Add to Playlist"
+                  >
+                    <ListPlus size={16} />
+                  </button>
+
+                  {/* Download */}
+                  <button
+                    onClick={() => downloadSingleItem(item)}
+                    disabled={isDownloading || isDownloaded}
+                    className="flex items-center justify-center w-10 h-10 rounded-xl bg-panel border border-border text-subtle hover:text-text hover:bg-muted transition-colors"
+                    title={
+                      isDownloaded
+                        ? "Downloaded Locally"
+                        : isDownloading
+                        ? "Downloading..."
+                        : "Download for Offline Playback"
+                    }
+                  >
+                    {isDownloaded ? (
+                      <Check size={16} className="text-emerald-400" />
+                    ) : isDownloading ? (
+                      <Loader2 size={16} className="animate-spin text-accent" />
+                    ) : (
+                      <Download size={16} />
+                    )}
+                  </button>
+
+                  {/* Fix Match */}
+                  <button
+                    onClick={() => setShowFixMatch(true)}
+                    className="flex items-center justify-center w-10 h-10 rounded-xl bg-panel border border-border text-subtle hover:text-text hover:bg-muted transition-colors"
+                    title="Fix Incorrect Metadata Match"
+                  >
+                    <Wrench size={15} />
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Synopsis / Description */}
+            <div className="flex flex-col gap-2 pt-2 border-t border-border/60">
+              <h2 className="text-sm font-semibold text-text uppercase tracking-wider">
+                Synopsis
+              </h2>
+              {description ? (
+                <p className="text-subtle font-body text-sm sm:text-base leading-relaxed whitespace-pre-line">
+                  {description}
+                </p>
+              ) : (
+                <p className="text-subtle/60 text-sm italic">
+                  No overview available for this title.
+                </p>
+              )}
+            </div>
+
+            {/* File & Technical Details */}
+            <div className="p-4 rounded-xl bg-panel/60 border border-border/50 flex flex-col gap-2 text-xs text-subtle">
+              <div className="flex items-center gap-1.5 font-semibold text-text">
+                <Info size={13} className="text-accent" />
+                Technical Details
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mt-1">
+                <div>
+                  <span className="text-subtle/70">Filename: </span>
+                  <span className="text-text font-mono truncate inline-block max-w-full align-bottom">
+                    {item.filename}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-subtle/70">Remote Path: </span>
+                  <span className="text-text font-mono truncate inline-block max-w-full align-bottom">
+                    {item.remotePath}
+                  </span>
+                </div>
+                {item.metadataSource && (
+                  <div>
+                    <span className="text-subtle/70">Metadata Source: </span>
+                    <span className="text-text uppercase font-semibold">
+                      {item.metadataSource} ({item.metadataConfidence || "auto"})
+                    </span>
+                  </div>
+                )}
+                {item.metadataId && (
+                  <div>
+                    <span className="text-subtle/70">ID: </span>
+                    <span className="text-text font-mono">{item.metadataId}</span>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </motion.div>
+
+        {/* Sub-modals */}
+        {showFixMatch && (
+          <FixMatchModal item={item} onClose={() => setShowFixMatch(false)} />
+        )}
+        <AddToPlaylistModal
+          isOpen={showPlaylistModal}
+          onClose={() => setShowPlaylistModal(false)}
+          items={[item]}
+        />
+      </div>
+    </AnimatePresence>
+  );
+}

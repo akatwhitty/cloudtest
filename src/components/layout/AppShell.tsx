@@ -3,7 +3,6 @@ import { Outlet } from "react-router-dom";
 import { AnimatePresence } from "framer-motion";
 import { Sidebar } from "./Sidebar";
 import { AudioMiniPlayer } from "../audioplayer/AudioMiniPlayer";
-import { ToastContainer } from "../ToastContainer";
 import type { MediaItem } from "../../store/appStore";
 
 type AudioState = {
@@ -44,7 +43,6 @@ export function AppShell() {
           )}
         </AnimatePresence>
       </main>
-      <ToastContainer />
     </div>
   );
 }

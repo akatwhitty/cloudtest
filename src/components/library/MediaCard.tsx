@@ -1,10 +1,11 @@
 import { memo, useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { Play, MoreVertical, Wrench, CheckCircle2, Clock, Heart, ListPlus } from "lucide-react";
+import { Play, MoreVertical, Wrench, CheckCircle2, Clock, Heart, ListPlus, Info, Star, Film, Globe } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import { useAppStore, isItemFavorited, type MediaItem, type WatchProgress } from "../../store/appStore";
 import { FixMatchModal } from "./FixMatchModal";
 import { AddToPlaylistModal } from "../playlist/AddToPlaylistModal";
+import { MediaDetailsModal } from "./MediaDetailsModal";
 import { AUDIO_EXTENSIONS } from "../../lib/mediaTypes";
 import { useArtwork } from "../../lib/artwork";
 
@@ -44,12 +45,19 @@ export const MediaCard = memo(function MediaCard({ item, progress, onPlay, onFix
   const [imgError, setImgError] = useState(false);
   const [showFixMatch, setShowFixMatch] = useState(false);
   const [showPlaylistModal, setShowPlaylistModal] = useState(false);
+  const [showDetails, setShowDetails] = useState(false);
   const isFavorite = useAppStore((s) => isItemFavorited(item, s.favorites, s.mediaItems));
   const toggleFavorite = useAppStore((s) => s.toggleFavorite);
   const colorClass = PLACEHOLDER_COLORS[index % PLACEHOLDER_COLORS.length];
   const isLowConfidence = item.metadataConfidence === "low";
   const navigate = useNavigate();
   const posterSrc = useArtwork(item.posterUrl);
+
+  const ratingScore = item.rating
+    ? item.rating > 10
+      ? (item.rating / 10).toFixed(1)
+      : item.rating.toFixed(1)
+    : null;
 
   // Callers may supply their own handler; otherwise the card owns the modal so
   // the menu entry is never a dead end.
@@ -59,7 +67,7 @@ export const MediaCard = memo(function MediaCard({ item, progress, onPlay, onFix
   };
 
   // Determine play route based on file extension and library type
-  const handlePlay = (mediaItem: MediaItem) => {
+  const handlePlay = (mediaItem: MediaItem, resume: boolean = true) => {
     if (onPlay) { onPlay(mediaItem); return; }
 
     const ext = mediaItem.filename.split(".").pop()?.toLowerCase() ?? "";
@@ -73,7 +81,12 @@ export const MediaCard = memo(function MediaCard({ item, progress, onPlay, onFix
         detail: { playlist: [mediaItem], playlistIndex: 0 },
       }));
     } else {
-      navigate("/play/video", { state: { item: mediaItem, resumeAt: progress?.position } });
+      navigate("/play/video", {
+        state: {
+          item: mediaItem,
+          resumeAt: resume ? progress?.position : 0,
+        },
+      });
     }
   };
 
@@ -87,7 +100,7 @@ export const MediaCard = memo(function MediaCard({ item, progress, onPlay, onFix
       {/* Poster */}
       <div
         className="relative rounded-xl overflow-hidden aspect-[2/3] cursor-pointer bg-panel border border-border hover:border-muted transition-all duration-300 hover:shadow-card-hover hover:scale-[1.03]"
-        onClick={() => handlePlay(item)}
+        onClick={() => setShowDetails(true)}
       >
         {posterSrc && !imgError ? (
           <img
@@ -111,16 +124,43 @@ export const MediaCard = memo(function MediaCard({ item, progress, onPlay, onFix
           </div>
         )}
 
-        {/* Hover overlay */}
-        <div className="absolute inset-0 bg-black/0 group-hover:bg-black/40 transition-all duration-300 flex items-center justify-center">
+        {/* Hover overlay with Quick Play and Details buttons */}
+        <div className="absolute inset-0 bg-black/0 group-hover:bg-black/45 transition-all duration-300 flex items-center justify-center">
+          {/* Quick Play in center */}
           <motion.div
             initial={{ opacity: 0, scale: 0.8 }}
-            whileHover={{ opacity: 1, scale: 1 }}
-            className="w-12 h-12 rounded-full bg-accent/90 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-all duration-200"
+            whileHover={{ opacity: 1, scale: 1.08 }}
+            onClick={(e) => {
+              e.stopPropagation();
+              handlePlay(item);
+            }}
+            className="w-12 h-12 rounded-full bg-accent/90 hover:bg-accent flex items-center justify-center opacity-0 group-hover:opacity-100 transition-all duration-200 shadow-xl cursor-pointer"
+            title="Quick Play"
           >
             <Play size={20} className="text-void ml-1" fill="currentColor" />
           </motion.div>
+
+          {/* Quick Info button at bottom-right on hover */}
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              setShowDetails(true);
+            }}
+            className="absolute bottom-3 right-3 px-2 py-1 rounded-lg bg-black/80 hover:bg-black text-white/90 text-xs font-medium flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity backdrop-blur-sm border border-white/10"
+            title="Details & Trailer"
+          >
+            <Info size={13} className="text-accent" />
+            <span>Details</span>
+          </button>
         </div>
+
+        {/* Rating badge */}
+        {ratingScore && (
+          <div className="absolute bottom-2 left-2 z-10 px-1.5 py-0.5 rounded-md bg-black/75 backdrop-blur-sm flex items-center gap-1 text-amber-400 text-[11px] font-semibold border border-amber-500/20">
+            <Star size={10} fill="currentColor" />
+            <span>{ratingScore}</span>
+          </div>
+        )}
 
         {/* Progress bar */}
         {progress && !progress.completed && <ProgressBar progress={progress} />}
@@ -132,8 +172,16 @@ export const MediaCard = memo(function MediaCard({ item, progress, onPlay, onFix
           </div>
         )}
 
+        {/* Web Stream Bookmark badge */}
+        {item.isSourceBookmark && (
+          <div className="absolute top-2 left-2 z-10 px-1.5 py-0.5 rounded-md bg-blue-600/90 backdrop-blur-sm border border-blue-400/30 flex items-center gap-1 text-white text-[10px] font-bold tracking-wider uppercase shadow-md">
+            <Globe size={10} className="text-blue-200" />
+            <span>STREAM</span>
+          </div>
+        )}
+
         {/* Low confidence badge */}
-        {isLowConfidence && !isFavorite && (
+        {isLowConfidence && !isFavorite && !item.isSourceBookmark && (
           <div className="absolute top-2 left-2 bg-black/70 rounded px-1.5 py-0.5">
             <span className="text-yellow-400 text-xs font-body">?</span>
           </div>
@@ -166,9 +214,16 @@ export const MediaCard = memo(function MediaCard({ item, progress, onPlay, onFix
                 initial={{ opacity: 0, scale: 0.9, y: -4 }}
                 animate={{ opacity: 1, scale: 1, y: 0 }}
                 exit={{ opacity: 0, scale: 0.9, y: -4 }}
-                className="absolute top-10 right-2 z-20 bg-panel border border-border rounded-xl shadow-card-hover overflow-hidden min-w-[170px]"
+                className="absolute top-10 right-2 z-20 bg-panel border border-border rounded-xl shadow-card-hover overflow-hidden min-w-[180px]"
                 onClick={(e) => e.stopPropagation()}
               >
+                <button
+                  onClick={() => { setShowDetails(true); setMenuOpen(false); }}
+                  className="flex items-center gap-2.5 w-full px-4 py-2.5 text-text hover:bg-muted text-sm font-body transition-colors"
+                >
+                  <Info size={14} className="text-accent" />
+                  Details & Trailer
+                </button>
                 <button
                   onClick={() => { handlePlay(item); setMenuOpen(false); }}
                   className="flex items-center gap-2.5 w-full px-4 py-2.5 text-text hover:bg-muted text-sm font-body transition-colors"
@@ -229,9 +284,21 @@ export const MediaCard = memo(function MediaCard({ item, progress, onPlay, onFix
         items={[item]}
       />
 
+      {/* Details & Trailer Modal */}
+      <MediaDetailsModal
+        item={item}
+        isOpen={showDetails}
+        onClose={() => setShowDetails(false)}
+        onPlay={(it, res) => handlePlay(it, res)}
+        progress={progress}
+      />
+
       {/* Title + meta */}
-      <div className="px-0.5">
-        <p className="text-text font-body text-sm font-medium truncate leading-tight">
+      <div
+        className="px-0.5 cursor-pointer"
+        onClick={() => setShowDetails(true)}
+      >
+        <p className="text-text font-body text-sm font-medium truncate leading-tight hover:text-accent transition-colors">
           {item.title}
         </p>
         <p className="text-subtle font-body text-xs mt-0.5">

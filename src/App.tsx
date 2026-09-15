@@ -19,6 +19,9 @@ import { EpubReaderPage } from "./pages/player/EpubReaderPage";
 import { PdfReaderPage } from "./pages/player/PdfReaderPage";
 import { PlaylistsPage } from "./pages/playlist/PlaylistsPage";
 import { PlaylistDetailPage } from "./pages/playlist/PlaylistDetailPage";
+import { PhotosPage } from "./pages/photos/PhotosPage";
+import { CloudExplorerPage } from "./pages/explorer/CloudExplorerPage";
+import { ToastContainer } from "./components/ToastContainer";
 
 /** How stale the library may get before a launch triggers a rescan. */
 const AUTO_SCAN_INTERVAL_MS = 6 * 60 * 60 * 1000;
@@ -74,30 +77,35 @@ export default function App() {
   }
 
   return (
-    <Routes>
-      <Route path="/setup" element={<SetupPage />} />
-      <Route path="/play/video" element={<VideoPlayerPage />} />
-      <Route path="/play/epub" element={<EpubReaderPage />} />
-      <Route path="/play/pdf" element={<PdfReaderPage />} />
+    <>
+      <Routes>
+        <Route path="/setup" element={<SetupPage />} />
+        <Route path="/play/video" element={<VideoPlayerPage />} />
+        <Route path="/play/epub" element={<EpubReaderPage />} />
+        <Route path="/play/pdf" element={<PdfReaderPage />} />
 
-      <Route path="/" element={
-        setupComplete ? <Navigate to="/home" replace /> : <Navigate to="/setup" replace />
-      } />
+        <Route path="/" element={
+          setupComplete ? <Navigate to="/home" replace /> : <Navigate to="/setup" replace />
+        } />
 
-      <Route element={<AppShell />}>
-        <Route path="/home" element={<HomePage />} />
-        <Route path="/movies" element={<LibraryPage libraryType="movies" />} />
-        <Route path="/tv" element={<TvLibraryPage />} />
-        <Route path="/tv/show/:showId" element={<TvShowPage />} />
-        <Route path="/music" element={<MusicLibraryPage />} />
-        <Route path="/audiobooks" element={<LibraryPage libraryType="audiobooks" />} />
-        <Route path="/books" element={<LibraryPage libraryType="books" />} />
-        <Route path="/adult" element={<LibraryPage libraryType="adult" />} />
-        <Route path="/detail" element={<MediaDetailPage />} />
-        <Route path="/playlists" element={<PlaylistsPage />} />
-        <Route path="/playlist/:playlistId" element={<PlaylistDetailPage />} />
-        <Route path="/settings" element={<SettingsPage />} />
-      </Route>
-    </Routes>
+        <Route element={<AppShell />}>
+          <Route path="/home" element={<HomePage />} />
+          <Route path="/movies" element={<LibraryPage libraryType="movies" />} />
+          <Route path="/tv" element={<TvLibraryPage />} />
+          <Route path="/tv/show/:showId" element={<TvShowPage />} />
+          <Route path="/music" element={<MusicLibraryPage />} />
+          <Route path="/audiobooks" element={<LibraryPage libraryType="audiobooks" />} />
+          <Route path="/books" element={<LibraryPage libraryType="books" />} />
+          <Route path="/photos" element={<PhotosPage />} />
+          <Route path="/explorer" element={<CloudExplorerPage />} />
+          <Route path="/adult" element={<LibraryPage libraryType="adult" />} />
+          <Route path="/detail" element={<MediaDetailPage />} />
+          <Route path="/playlists" element={<PlaylistsPage />} />
+          <Route path="/playlist/:playlistId" element={<PlaylistDetailPage />} />
+          <Route path="/settings" element={<SettingsPage />} />
+        </Route>
+      </Routes>
+      <ToastContainer />
+    </>
   );
 }

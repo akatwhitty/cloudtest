@@ -10,6 +10,7 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { convertFileSrc } from "@tauri-apps/api/core";
+import { useAppStore } from "../store/appStore";
 
 /** Resolved local paths, so repeat renders don't re-query the backend. */
 const resolved = new Map<string, string>();
@@ -25,7 +26,19 @@ function pump() {
   while (active < MAX_CONCURRENT && queue.length > 0) {
     const url = queue.shift()!;
     active++;
-    invoke<string | null>("cache_artwork", { url })
+    const state = useAppStore.getState();
+    const configPath = state.rcloneConfigPath;
+    const remoteMirror = state.artworkRemoteMirrorEnabled && state.remotes.length > 0
+      ? state.remotes[0].name
+      : null;
+    const maxCacheMb = state.localStorageCapMb || 200;
+
+    invoke<string | null>("cache_artwork", {
+      url,
+      remoteMirror,
+      configPath: remoteMirror ? configPath : null,
+      maxCacheMb,
+    })
       .then((path) => {
         if (path) {
           resolved.set(url, convertFileSrc(path));

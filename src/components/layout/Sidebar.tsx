@@ -2,21 +2,25 @@ import { useEffect, useState } from "react";
 import { NavLink, useNavigate } from "react-router-dom";
 import {
   Home, Film, Tv, Music, BookOpen, Headphones,
-  Shield, Settings, RefreshCw, Cloud, CloudOff, Lock, ListMusic,
+  Shield, Settings, RefreshCw, Cloud, CloudOff, Lock, ListMusic, Images,
+  CloudDownload, Globe,
 } from "lucide-react";
 import { getVersion } from "@tauri-apps/api/app";
 import { useAppStore } from "../../store/appStore";
 import { scanAllLibraries } from "../../lib/scanner";
+import { AddStreamBookmarkModal } from "../library/AddStreamBookmarkModal";
 
 const NAV_ITEMS = [
-  { path: "/home",       label: "Home",        icon: Home,       type: null },
-  { path: "/movies",     label: "Movies",      icon: Film,       type: "movies" },
-  { path: "/tv",         label: "TV Shows",    icon: Tv,         type: "tv" },
-  { path: "/music",      label: "Music",       icon: Music,      type: "music" },
-  { path: "/audiobooks", label: "Audiobooks",  icon: Headphones, type: "audiobooks" },
-  { path: "/books",      label: "Books",       icon: BookOpen,   type: "books" },
-  { path: "/adult",      label: "Adult",       icon: Shield,     type: "adult" },
-  { path: "/playlists",  label: "Playlists",   icon: ListMusic,  type: null },
+  { path: "/home",       label: "Home",           icon: Home,          type: null },
+  { path: "/movies",     label: "Movies",         icon: Film,          type: "movies" },
+  { path: "/tv",         label: "TV Shows",       icon: Tv,            type: "tv" },
+  { path: "/music",      label: "Music",          icon: Music,         type: "music" },
+  { path: "/audiobooks", label: "Audiobooks",     icon: Headphones,    type: "audiobooks" },
+  { path: "/books",      label: "Books",          icon: BookOpen,      type: "books" },
+  { path: "/photos",     label: "Photos",         icon: Images,        type: null },
+  { path: "/explorer",   label: "Cloud Explorer", icon: CloudDownload, type: null },
+  { path: "/adult",      label: "Adult",          icon: Shield,        type: "adult" },
+  { path: "/playlists",  label: "Playlists",      icon: ListMusic,     type: null },
 ];
 
 export function Sidebar() {
@@ -27,6 +31,7 @@ export function Sidebar() {
 
   // Read from tauri.conf.json so the badge can never drift from the real build.
   const [version, setVersion] = useState("");
+  const [showAddBookmarkModal, setShowAddBookmarkModal] = useState(false);
   useEffect(() => {
     getVersion().then(setVersion).catch(() => {});
   }, []);
@@ -84,6 +89,15 @@ export function Sidebar() {
       {/* Bottom actions */}
       <div className="px-3 pb-4 pt-2 border-t border-border space-y-1">
         <button
+          onClick={() => setShowAddBookmarkModal(true)}
+          className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg font-body text-xs font-semibold text-accent hover:bg-accent/15 transition-all border border-accent/25 bg-accent/5 mb-1.5"
+          title="Add Web Stream Bookmark (0 MB Cloud Storage)"
+        >
+          <Globe size={15} />
+          <span>+ Add Web Stream</span>
+        </button>
+
+        <button
           onClick={() => scanAllLibraries()}
           disabled={isScanning}
           className="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg font-body text-sm text-subtle hover:text-text hover:bg-panel/60 transition-all disabled:opacity-50"
@@ -122,6 +136,10 @@ export function Sidebar() {
           </span>
         </div>
       </div>
+      <AddStreamBookmarkModal
+        isOpen={showAddBookmarkModal}
+        onClose={() => setShowAddBookmarkModal(false)}
+      />
     </aside>
   );
 }

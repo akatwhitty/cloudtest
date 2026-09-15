@@ -1,14 +1,15 @@
 import { useState, useRef, useEffect } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { Lock, Delete, EyeOff } from "lucide-react";
+import { Lock, Delete, EyeOff, X } from "lucide-react";
 import { useAppStore } from "../../store/appStore";
-import { verifyPin } from "../../lib/pin";
+import { verifyPin, setSessionPin } from "../../lib/pin";
 
 type Props = {
   onUnlocked?: () => void;
+  onClose?: () => void;
 };
 
-export function AdultPinLock({ onUnlocked }: Props) {
+export function AdultPinLock({ onUnlocked, onClose }: Props) {
   const { adultSettings, setAdultUnlocked } = useAppStore();
   const [digits, setDigits] = useState<string[]>([]);
   const [error, setError] = useState(false);
@@ -25,6 +26,7 @@ export function AdultPinLock({ onUnlocked }: Props) {
       const pin = next.join("");
       const ok = await verifyPin(pin, adultSettings.pinHash);
       if (ok) {
+        setSessionPin(pin);
         setAdultUnlocked(true);
         onUnlocked?.();
       } else {
@@ -47,6 +49,14 @@ export function AdultPinLock({ onUnlocked }: Props) {
 
   return (
     <div className="fixed inset-0 bg-void/95 backdrop-blur-sm flex items-center justify-center z-50">
+      {onClose && (
+        <button
+          onClick={onClose}
+          className="absolute top-6 right-6 p-2 rounded-full bg-panel border border-border text-subtle hover:text-text hover:bg-panel/80 transition-all"
+        >
+          <X size={20} />
+        </button>
+      )}
       <motion.div
         initial={{ opacity: 0, scale: 0.9 }}
         animate={{ opacity: 1, scale: 1 }}

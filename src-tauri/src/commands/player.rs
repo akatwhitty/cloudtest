@@ -161,6 +161,24 @@ impl VlcManager {
             "--read-only",
             "--no-checksum",
             "--copy-links",
+            // Production VFS cache and read-ahead buffers for instant scrubbing & stutter-free cloud streaming
+            "--vfs-cache-mode",
+            "full",
+            "--vfs-read-chunk-size",
+            "8M",
+            "--vfs-read-chunk-size-limit",
+            "64M",
+            "--vfs-read-ahead",
+            "64M",
+            "--buffer-size",
+            "16M",
+            "--no-modtime",
+            "--dir-cache-time",
+            "72h",
+            "--vfs-cache-max-age",
+            "24h",
+            "--vfs-cache-max-size",
+            "10G",
             // No --allow-origin: the stream is only ever consumed by
             // <video>/<audio> src and by VLC, none of which need CORS.
             // A wildcard would let any site the user visits read the whole
@@ -247,6 +265,16 @@ fn vlc_thread(rx: mpsc::Receiver<VlcCmd>, app: AppHandle) {
         }
     };
 
+    // Explicitly configure audio output on Linux for PulseAudio / desktop audio
+    #[cfg(target_os = "linux")]
+    unsafe {
+        if let Ok(pulse_name) = std::ffi::CString::new("pulse") {
+            vlc::sys::libvlc_audio_output_set(player.raw(), pulse_name.as_ptr());
+        }
+    }
+    player.set_mute(false);
+    let _ = player.set_volume(100);
+
     // libVLC grabs keyboard and mouse on its video window by default. Because we
     // render into the Tauri window's own X11 drawable, that grab swallows every
     // click and keypress meant for the React overlay — the back button and
@@ -278,6 +306,14 @@ fn vlc_thread(rx: mpsc::Receiver<VlcCmd>, app: AppHandle) {
                 match media {
                     Some(m) => {
                         player.set_media(&m);
+                        #[cfg(target_os = "linux")]
+                        unsafe {
+                            if let Ok(pulse_name) = std::ffi::CString::new("pulse") {
+                                vlc::sys::libvlc_audio_output_set(player.raw(), pulse_name.as_ptr());
+                            }
+                        }
+                        player.set_mute(false);
+                        let _ = player.set_volume(100);
                         if let Err(_) = player.play() {
                             let _ = app.emit(
                                 "vlc:error",
@@ -323,15 +359,25 @@ fn vlc_thread(rx: mpsc::Receiver<VlcCmd>, app: AppHandle) {
                 unsafe { vlc::sys::libvlc_video_set_spu(player.raw(), id) };
             }
             Ok(VlcCmd::QueryTracks(reply)) => {
+                let mut current_audio = unsafe { vlc::sys::libvlc_audio_get_track(player.raw()) };
+                let audio = unsafe {
+                    collect_track_descriptions(
+                        vlc::sys::libvlc_audio_get_track_description(player.raw()),
+                    )
+                };
+                if current_audio <= 0 {
+                    if let Some(first) = audio.iter().find(|t| t.id > 0) {
+                        unsafe { vlc::sys::libvlc_audio_set_track(player.raw(), first.id) };
+                        current_audio = first.id;
+                    }
+                }
                 let tracks = unsafe {
                     VlcTrackList {
-                        audio: collect_track_descriptions(
-                            vlc::sys::libvlc_audio_get_track_description(player.raw()),
-                        ),
+                        audio,
                         subtitle: collect_track_descriptions(
                             vlc::sys::libvlc_video_get_spu_description(player.raw()),
                         ),
-                        current_audio: vlc::sys::libvlc_audio_get_track(player.raw()),
+                        current_audio,
                         current_subtitle: vlc::sys::libvlc_video_get_spu(player.raw()),
                     }
                 };
@@ -360,6 +406,23 @@ fn vlc_thread(rx: mpsc::Receiver<VlcCmd>, app: AppHandle) {
         let is_buffering = matches!(state, vlc::State::Opening | vlc::State::Buffering);
         let is_ended = state == vlc::State::Ended;
         let is_error = state == vlc::State::Error;
+
+        if is_playing && !last_emitted_playing {
+            player.set_mute(false);
+            if player.get_volume() <= 0 {
+                let _ = player.set_volume(100);
+            }
+            unsafe {
+                let current_audio = vlc::sys::libvlc_audio_get_track(player.raw());
+                if current_audio <= 0 {
+                    let desc = vlc::sys::libvlc_audio_get_track_description(player.raw());
+                    let tracks = collect_track_descriptions(desc);
+                    if let Some(first) = tracks.iter().find(|t| t.id > 0) {
+                        vlc::sys::libvlc_audio_set_track(player.raw(), first.id);
+                    }
+                }
+            }
+        }
 
         if is_error {
             let _ = app.emit(
@@ -655,7 +718,21 @@ pub async fn player_get_tracks(vlc: State<'_, VlcManager>) -> Result<VlcTrackLis
         .map_err(|_| "Timed out querying VLC tracks".to_string())
 }
 
+/// Check if a remote path is currently accessible via an existing local FUSE mount.
+#[tauri::command]
+pub fn check_fuse_path(remote_root: String, file_path: String) -> Option<String> {
+    let (remote_name, root_sub_path) = parse_remote_root(&remote_root);
+    let full_relative = format!(
+        "{}/{}",
+        root_sub_path.trim_matches('/'),
+        file_path.trim_start_matches('/')
+    );
+    let full_relative = full_relative.trim_start_matches('/').to_string();
+    find_fuse_local_path(remote_name, &full_relative).map(|p| p.to_string_lossy().into_owned())
+}
+
 /// Start an rclone HTTP server for media streaming and return its URL.
+/// Prioritizes local FUSE mount paths when available to avoid redundant cloud network overhead.
 #[tauri::command]
 pub async fn start_stream_session(
     app: AppHandle,
@@ -665,11 +742,39 @@ pub async fn start_stream_session(
     file_path: String,
     _session_id: String,
 ) -> Result<serde_json::Value, String> {
-    // Reuse or start rclone serve http daemon from shared pool
+    // 1. Check if the file is directly available via a local FUSE mount
+    let (remote_name, root_sub_path) = parse_remote_root(&remote_root);
+    let full_relative = format!(
+        "{}/{}",
+        root_sub_path.trim_matches('/'),
+        file_path.trim_start_matches('/')
+    );
+    let full_relative = full_relative.trim_start_matches('/').to_string();
+
+    if let Some(local_path) = find_fuse_local_path(remote_name, &full_relative) {
+        if let Some(parent) = local_path.parent() {
+            let parent_dir = parent.to_string_lossy().into_owned();
+            let filename = local_path
+                .file_name()
+                .map(|f| f.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if !filename.is_empty() {
+                let port = vlc.get_or_start_serve(&app, "", &parent_dir).await?;
+                let encoded = percent_encode_path(&filename);
+                let file_url = format!("http://127.0.0.1:{}/{}", port, encoded);
+                return Ok(serde_json::json!({
+                    "file_url": file_url,
+                    "local_path": local_path.to_string_lossy()
+                }));
+            }
+        }
+    }
+
+    // 2. Fallback to shared daemon pool for rclone serve http on remote
     let port = vlc.get_or_start_serve(&app, &config_path, &remote_root).await?;
     let encoded = percent_encode_path(file_path.trim_start_matches('/'));
     let file_url = format!("http://127.0.0.1:{}/{}", port, encoded);
-    Ok(serde_json::json!({ "file_url": file_url }))
+    Ok(serde_json::json!({ "file_url": file_url, "local_path": null }))
 }
 
 /// Start an HTTP stream server for a local file so WebKitGTK / HTML5 player
@@ -827,18 +932,30 @@ pub fn cleanup_book_temp(session_id: String) {
 
 #[tauri::command]
 pub async fn get_media_info(file_url: String) -> Result<serde_json::Value, String> {
-    // ffprobe against a remote stream can take seconds — keep it off the runtime.
-    let output = TokioCommand::new("ffprobe")
+    // ffprobe against a remote stream can stall indefinitely — cap probe window to 1800ms
+    // and limit analyzeduration/probesize to keep stream inspection instantaneous.
+    let probe_future = TokioCommand::new("ffprobe")
         .args([
             "-v",
-            "quiet",
+            "error",
             "-print_format",
             "json",
             "-show_streams",
+            "-probesize",
+            "5000000",
+            "-analyzeduration",
+            "3000000",
             &file_url,
         ])
-        .output()
-        .await;
+        .output();
+
+    let output = match tokio::time::timeout(Duration::from_millis(1800), probe_future).await {
+        Ok(res) => res,
+        Err(_) => {
+            // Probe timed out: immediately fallback to empty so playback never blocks
+            return Ok(serde_json::json!({ "streams": [], "timed_out": true }));
+        }
+    };
 
     match output {
         Ok(o) if o.status.success() => {
