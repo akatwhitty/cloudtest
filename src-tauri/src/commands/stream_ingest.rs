@@ -20,10 +20,32 @@ pub struct WebStreamInfo {
 fn build_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::limited(5))
+        .redirect(reqwest::redirect::Policy::limited(10))
         .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36")
         .build()
         .map_err(|e| format!("Failed to create HTTP client: {}", e))
+}
+
+/// Follow 302/301 redirects using HEAD requests without downloading multi-gigabyte video bodies.
+async fn resolve_redirect_head(url: &str, referer: Option<&str>) -> Option<String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::limited(10))
+        .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36")
+        .build()
+        .ok()?;
+
+    let mut req = client.head(url);
+    if let Some(r) = referer {
+        req = req.header("Referer", r);
+    }
+    if let Ok(resp) = req.send().await {
+        let final_url = resp.url().to_string();
+        if resp.status().is_success() || resp.status().is_redirection() {
+            return Some(final_url);
+        }
+    }
+    None
 }
 
 /// Clean up scraped title: remove bracketed tags, release scene codes, site watermarks.
@@ -111,13 +133,13 @@ fn detect_media_type(title: &str, url: &str, content_type: &str) -> String {
         return "music".to_string();
     }
 
-    let adult_tokens = ["adult", "xxx", "porn", "hentai", "jav", "erotic", "nsfw"];
+    let adult_tokens = ["adult", "xxx", "porn", "hentai", "jav", "erotic", "nsfw", "sxyprn"];
     if adult_tokens.iter().any(|&tok| lower_title.contains(tok) || lower_url.contains(tok)) {
         return "adult".to_string();
     }
 
     let tv_re = Regex::new(r"(?i)\b(s\d{1,2}e\d{1,2}|season\s*\d+|episode\s*\d+)\b").unwrap();
-    if tv_re.is_match(&lower_title) || tv_re.is_match(&lower_url) {
+    if tv_re.is_match(&lower_title) || tv_re.is_match(&lower_url) || lower_url.contains("/watch/tv/") {
         return "tv".to_string();
     }
 
@@ -141,6 +163,360 @@ fn is_direct_media_url(url: &str) -> bool {
         || clean.ends_with(".flac")
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Host Extractors Ported from DirectPlay Extension
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// MovieBite (`moviebite.org`): Extracts 1080p HLS playlists via verified internal API.
+async fn extract_moviebite(url: &str, client: &reqwest::Client) -> Result<WebStreamInfo, String> {
+    let movie_re = Regex::new(r"(?i)moviebite\.org/watch/(movie|tv)/(\d+)").unwrap();
+    let (media_type, tmdb_id) = if let Some(cap) = movie_re.captures(url) {
+        (cap[1].to_lowercase(), cap[2].to_string())
+    } else {
+        return Err("Not a supported MovieBite watch link".to_string());
+    };
+
+    let mut episode = "1".to_string();
+    if let Ok(parsed_url) = reqwest::Url::parse(url) {
+        for (k, v) in parsed_url.query_pairs() {
+            if k == "ep" || k == "episode" || k == "e" {
+                episode = v.to_string();
+            }
+        }
+    }
+
+    let api_url = format!(
+        "https://moviebite.org/api/watch?id={}&tmdbId={}&type={}&mediaType={}&ep={}&episode={}&mode=fast&expand=0",
+        tmdb_id, tmdb_id, media_type, media_type, episode, episode
+    );
+
+    let resp = client
+        .get(&api_url)
+        .header("Accept", "application/json")
+        .header("X-MovieBite-Client", "1")
+        .header("Referer", url)
+        .send()
+        .await
+        .map_err(|e| format!("MovieBite API request failed: {}", e))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("MovieBite API returned status {}", resp.status()));
+    }
+
+    let text = resp.text().await.map_err(|e| format!("Failed reading MovieBite response: {}", e))?;
+    let json: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("Failed parsing MovieBite JSON: {}", e))?;
+    let streams = json["results"]["streams"].as_array().ok_or("No streams found in MovieBite response")?;
+    if streams.is_empty() {
+        return Err("No playable streams available on MovieBite for this title".to_string());
+    }
+
+    let best_stream = &streams[0];
+    let stream_url_raw = best_stream["url"].as_str().unwrap_or("");
+    let direct_url = if stream_url_raw.starts_with("/stream-embed/") {
+        format!("https://moviebite.org{}", stream_url_raw)
+    } else {
+        stream_url_raw.to_string()
+    };
+
+    let quality = best_stream["quality"].as_str().unwrap_or("1080p HD");
+    let provider_name = format!("MovieBite ({})", quality);
+
+    let title_raw = json["results"]["source"].as_str()
+        .or_else(|| json["results"]["media"]["title"].as_str())
+        .unwrap_or("Movie");
+    let (clean_title, year) = clean_scraped_title(title_raw);
+
+    Ok(WebStreamInfo {
+        original_url: url.to_string(),
+        direct_stream_url: Some(direct_url),
+        raw_title: title_raw.to_string(),
+        clean_title,
+        description: None,
+        poster_url: None,
+        provider: provider_name,
+        is_direct_media: false,
+        media_type: if media_type == "tv" { "tv".into() } else { "movies".into() },
+        year,
+        format: Some("m3u8".into()),
+    })
+}
+
+/// Streamtape (`streamtape.com`, `streamtape.to`, `streamtape.net`, `streamtape.xyz`):
+/// Normalizes endpoint and captures 302 redirect via HEAD request to tapecontent.net.
+async fn extract_streamtape(url: &str, body: &str) -> Option<String> {
+    let mut normalized_url: Option<String> = None;
+
+    // 1. Look for robotlink or ideoolink innerHTML pattern
+    let robotlink_re = Regex::new(r#"document\.getElementById\(['"](?:robotlink|ideoolink|ideoooolink)['"]\)\.innerHTML\s*=\s*['"]([^'"]+)['"]\s*\+\s*\(['"]([^'"]+)['"]\)\.substring\((\d+)\)"#).ok()?;
+    if let Some(c) = robotlink_re.captures(body) {
+        if let (Some(base), Some(token), Some(sub)) = (c.get(1), c.get(2), c.get(3)) {
+            if let Ok(skip) = sub.as_str().parse::<usize>() {
+                let tok_str = token.as_str();
+                if tok_str.len() >= skip {
+                    let mut link = format!("https:{}{}", base.as_str(), &tok_str[skip..]);
+                    if !link.starts_with("http") {
+                        link = format!("https://{}", link.trim_start_matches('/'));
+                    }
+                    normalized_url = Some(link);
+                }
+            }
+        }
+    }
+
+    // 2. Regex for token parameters: id=...&expires=...&ip=...&token=...
+    if normalized_url.is_none() {
+        let token_re = Regex::new(r"id=([a-zA-Z0-9_-]+)&expires=(\d+)&ip=([a-zA-Z0-9_-]+)&token=([a-zA-Z0-9_-]+)").ok()?;
+        if let Some(m) = token_re.captures(body) {
+            normalized_url = Some(format!(
+                "https://streamtape.to/get_video?id={}&expires={}&ip={}&token={}",
+                &m[1], &m[2], &m[3], &m[4]
+            ));
+        }
+    }
+
+    // 3. Normalize endpoint
+    if let Some(mut stream_url) = normalized_url {
+        if let Ok(parsed) = reqwest::Url::parse(&stream_url) {
+            if let Some(qs) = parsed.query() {
+                if qs.contains("id=") && qs.contains("token=") {
+                    stream_url = format!("https://streamtape.to/get_video?{}", qs);
+                }
+            }
+        }
+        // Follow 302 redirect via HEAD request to capture direct tapecontent.net URL
+        if let Some(final_url) = resolve_redirect_head(&stream_url, Some(url)).await {
+            return Some(final_url);
+        }
+        return Some(stream_url);
+    }
+    None
+}
+
+/// Doodstream (`dood.watch`, `dood.to`, `doodstream.com`, `dooood.com`, etc.):
+/// Fetches /pass_md5/{hash} with Referer and appends data token + expiry.
+async fn extract_doodstream(url: &str, body: &str, client: &reqwest::Client) -> Option<String> {
+    let parsed_url = reqwest::Url::parse(url).ok()?;
+    let origin = format!("{}://{}", parsed_url.scheme(), parsed_url.host_str()?);
+
+    let hash_re = Regex::new(r"/pass_md5/([\w]+)").ok()?;
+    let hash = hash_re.captures(body)?.get(1)?.as_str().to_string();
+
+    let token_re = Regex::new(r#"data\s*\+\s*["']([a-zA-Z0-9]{10,20})["']"#).ok()?;
+    let token = token_re.captures(body)?.get(1)?.as_str().to_string();
+
+    let expiry_re = Regex::new(r#"expiry\s*[=:]\s*["']?(\d{10,13})["']?"#).ok()?;
+    let expiry = if let Some(m) = expiry_re.captures(body) {
+        m.get(1)?.as_str().to_string()
+    } else {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+        (now + 3600).to_string()
+    };
+
+    let pass_url = format!("{}/pass_md5/{}", origin, hash);
+    let resp = client
+        .get(&pass_url)
+        .header("Referer", format!("{}/", origin))
+        .send()
+        .await
+        .ok()?;
+
+    if let Ok(cdn_base) = resp.text().await {
+        let base = cdn_base.trim();
+        if base.starts_with("http") {
+            return Some(format!("{}{}?token={}&expiry={}", base, token, token, expiry));
+        }
+    }
+    None
+}
+
+/// Mixdrop (`mixdrop.ag`, `mixdrop.co`, `mixdrop.to`, `mixdrop.sx`, `mixdrop.bz`):
+/// Unpacks MDCore.wurl or (url|src) matching .mp4/.webm.
+fn extract_mixdrop(body: &str) -> Option<String> {
+    let wurl_re = Regex::new(r#"(?:MDCore\.)?wurl\s*=\s*["']([^"']+)["']"#).ok()?;
+    if let Some(c) = wurl_re.captures(body) {
+        let url = c.get(1)?.as_str();
+        return Some(if url.starts_with("//") { format!("https:{}", url) } else { url.to_string() });
+    }
+    let src_re = Regex::new(r#""(?:url|src)"\s*:\s*"(https?:[^"]+\.(?:mp4|webm)[^"]*)""#).ok()?;
+    if let Some(c) = src_re.captures(body) {
+        return Some(c.get(1)?.as_str().to_string());
+    }
+    None
+}
+
+/// Filemoon (`filemoon.sx`, `filemoon.in`, `filemoon.to`, `filemoon.pk`):
+/// Extracts JWPlayer config or master .m3u8 playlist.
+fn extract_filemoon(body: &str) -> Option<String> {
+    let m3u8_re = Regex::new(r#"["']file["']\s*:\s*["'](https?:[^"']+\.m3u8[^"']*)["']"#).ok()?;
+    if let Some(c) = m3u8_re.captures(body) {
+        return Some(c.get(1)?.as_str().to_string());
+    }
+    None
+}
+
+/// Bunkr (`bunkr.pk`, `bunkrr.su`, `bunkr.si`, etc.):
+/// Extracts jsCDN + signUrl and calls sign API for authenticated CDN stream.
+async fn extract_bunkr(_url: &str, body: &str, client: &reqwest::Client) -> Option<String> {
+    let cdn_re = Regex::new(r#"var\s+jsCDN\s*=\s*["']([^"']+)["']"#).ok()?;
+    let sign_re = Regex::new(r#"var\s+signUrl\s*=\s*["']([^"']+)["']"#).ok()?;
+
+    let js_cdn = cdn_re.captures(body)?.get(1)?.as_str().to_string();
+    let sign_url = sign_re.captures(body).and_then(|c| c.get(1)).map(|m| m.as_str().to_string())
+        .unwrap_or_else(|| "https://glb-apisign.cdn.cr/sign".to_string());
+
+    let mut cdn_url = reqwest::Url::parse(&js_cdn).ok()?;
+    let path = cdn_url.path().to_string();
+
+    let sign_req_url = format!("{}?path={}", sign_url, &path);
+    let resp = client.get(&sign_req_url).send().await.ok()?;
+    let text = resp.text().await.ok()?;
+    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+
+    let token = json["token"].as_str()?;
+    let ex = json["ex"].to_string();
+
+    cdn_url.query_pairs_mut().append_pair("token", token).append_pair("ex", &ex);
+    Some(cdn_url.to_string())
+}
+
+/// Filester (`filester.sh`, `filester.me`, `filester.si`, `filester.gg`):
+/// POSTs file slug to /v2/api/public/view for short-lived stream token.
+async fn extract_filester(url: &str, client: &reqwest::Client) -> Option<String> {
+    let parsed = reqwest::Url::parse(url).ok()?;
+    let origin = format!("{}://{}", parsed.scheme(), parsed.host_str()?);
+    let slug = parsed.path().trim_end_matches('/').split('/').last()?;
+
+    let api_url = format!("{}/v2/api/public/view", origin);
+    let payload = serde_json::json!({ "file_slug": slug }).to_string();
+    let resp = client.post(&api_url)
+        .header("Content-Type", "application/json")
+        .body(payload)
+        .send()
+        .await
+        .ok()?;
+    let text = resp.text().await.ok()?;
+    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+
+    if json["success"].as_bool() == Some(true) {
+        let server = json["server"].as_str().unwrap_or("https://cn1.filester.me");
+        let file = json["file"].as_str()?;
+        let token = json["token"].as_str()?;
+        return Some(format!("{}/v2/{}?token={}", server, file, token));
+    }
+    None
+}
+
+/// Sxyprn (`sxyprn.com`, `sxyprn.net`):
+/// Decodes data-vnfo using ssut51 + boo Base64 algorithm and captures redirect.
+async fn extract_sxyprn(url: &str, body: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(url).ok()?;
+    let host = parsed.host_str()?;
+
+    let vnfo_re = Regex::new(r#"class=["'][^"']*vidsnfo[^"']*["'][^>]*data-vnfo=["']([^"']+)["']"#).ok()?;
+    let vnfo_raw = vnfo_re.captures(body)?.get(1)?.as_str().replace("&quot;", "\"");
+    let vnfo_json: serde_json::Value = serde_json::from_str(&vnfo_raw).ok()?;
+
+    let raw_val = vnfo_json.as_object()?.values().next()?.as_str()?;
+    let mut tmp: Vec<String> = raw_val.split('/').map(|s| s.to_string()).collect();
+    if tmp.len() < 8 {
+        return None;
+    }
+
+    let ssut51 = |s: &str| -> i64 {
+        s.chars().filter_map(|c| c.to_digit(10)).map(|d| d as i64).sum()
+    };
+    let boo = |ss: i64, host_str: &str, es: i64| -> String {
+        use base64::prelude::*;
+        let s = format!("{}-{}-{}", ss, host_str, es);
+        BASE64_STANDARD.encode(s).replace('+', "-").replace('/', "_").replace('=', ".")
+    };
+
+    let s6 = ssut51(&tmp[6]);
+    let s7 = ssut51(&tmp[7]);
+    tmp[1] = format!("{}8/{}", tmp[1], boo(s6, host, s7));
+    if let Ok(val5) = tmp[5].parse::<i64>() {
+        tmp[5] = (val5 - s6 - s7).to_string();
+    }
+
+    let decoded_url = format!("https://{}/{}", host, tmp.join("/"));
+    if let Some(final_url) = resolve_redirect_head(&decoded_url, Some(url)).await {
+        return Some(final_url);
+    }
+    Some(decoded_url)
+}
+
+/// Archive.org: Queries metadata API for highest quality video and poster.
+async fn extract_archive_org(url: &str, client: &reqwest::Client) -> Result<WebStreamInfo, String> {
+    let identifier = url
+        .split("archive.org/details/")
+        .nth(1)
+        .unwrap_or("")
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split('?')
+        .next()
+        .unwrap_or("");
+
+    if identifier.is_empty() {
+        return Err("Invalid Archive.org URL".to_string());
+    }
+
+    let meta_url = format!("https://archive.org/metadata/{}", identifier);
+    let resp = client.get(&meta_url).send().await.map_err(|e| e.to_string())?;
+    let text = resp.text().await.map_err(|e| e.to_string())?;
+    let meta_json: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+
+    let title = meta_json["metadata"]["title"]
+        .as_str()
+        .unwrap_or(identifier)
+        .to_string();
+    let description = meta_json["metadata"]["description"]
+        .as_str()
+        .map(|s| s.to_string());
+    let (clean_title, year) = clean_scraped_title(&title);
+    let year = year.or_else(|| {
+        meta_json["metadata"]["year"]
+            .as_str()
+            .and_then(|y| y.parse::<u32>().ok())
+    });
+
+    let mut best_file: Option<String> = None;
+    if let Some(files) = meta_json["files"].as_array() {
+        for f in files {
+            if let Some(name) = f.get("name").and_then(|v| v.as_str()) {
+                let lower = name.to_lowercase();
+                if lower.ends_with(".mp4") || lower.ends_with(".mkv") {
+                    best_file = Some(name.to_string());
+                    if !lower.contains("_512kb") {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let direct_stream_url = best_file.map(|f| {
+        format!("https://archive.org/download/{}/{}", identifier, f)
+    });
+    let poster_url = format!("https://archive.org/services/img/{}", identifier);
+    let media_type = detect_media_type(&clean_title, url, "");
+
+    Ok(WebStreamInfo {
+        original_url: url.to_string(),
+        direct_stream_url,
+        raw_title: title,
+        clean_title,
+        description,
+        poster_url: Some(poster_url),
+        provider: "Archive.org".into(),
+        is_direct_media: false,
+        media_type,
+        year,
+        format: Some("mp4".into()),
+    })
+}
+
 /// Fetch web stream info and metadata from any video link, streaming page, or tube URL.
 #[tauri::command]
 pub async fn fetch_web_stream_info(url: String) -> Result<WebStreamInfo, String> {
@@ -151,7 +527,7 @@ pub async fn fetch_web_stream_info(url: String) -> Result<WebStreamInfo, String>
 
     let client = build_client()?;
 
-    // 1. Direct Media Link Check (e.g. .mp4, .m3u8, .mkv)
+    // 1. Direct Media Link Check (.mp4, .mkv, .m3u8, etc.)
     if is_direct_media_url(&trimmed) {
         let filename = trimmed
             .split('?')
@@ -182,80 +558,41 @@ pub async fn fetch_web_stream_info(url: String) -> Result<WebStreamInfo, String>
         });
     }
 
-    // 2. Archive.org Link Check
-    if trimmed.contains("archive.org/details/") {
-        let identifier = trimmed
-            .split("archive.org/details/")
-            .nth(1)
-            .unwrap_or("")
-            .split('/')
-            .next()
-            .unwrap_or("")
-            .split('?')
-            .next()
-            .unwrap_or("");
-
-        if !identifier.is_empty() {
-            let meta_url = format!("https://archive.org/metadata/{}", identifier);
-            if let Ok(resp) = client.get(&meta_url).send().await {
-                    if let Ok(text) = resp.text().await {
-                        if let Ok(meta_json) = serde_json::from_str::<serde_json::Value>(&text) {
-                            let title = meta_json["metadata"]["title"]
-                                .as_str()
-                                .unwrap_or(identifier)
-                                .to_string();
-                            let description = meta_json["metadata"]["description"]
-                                .as_str()
-                                .map(|s: &str| s.to_string());
-                            let (clean_title, year) = clean_scraped_title(&title);
-                            let year = year.or_else(|| {
-                                meta_json["metadata"]["year"]
-                                    .as_str()
-                                    .and_then(|y: &str| y.parse::<u32>().ok())
-                            });
-
-                        // Find best video file in files array
-                        let mut best_file: Option<String> = None;
-                        if let Some(files) = meta_json["files"].as_array() {
-                            for f in files {
-                                if let Some(name) = f.get("name").and_then(|v| v.as_str()) {
-                                    let lower = name.to_lowercase();
-                                    if lower.ends_with(".mp4") || lower.ends_with(".mkv") {
-                                        best_file = Some(name.to_string());
-                                        if !lower.contains("_512kb") {
-                                            break; // prefer higher quality
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        let direct_stream_url = best_file.map(|f| {
-                            format!("https://archive.org/download/{}/{}", identifier, f)
-                        });
-                        let poster_url = format!("https://archive.org/services/img/{}", identifier);
-                        let media_type = detect_media_type(&clean_title, &trimmed, "");
-
-                        return Ok(WebStreamInfo {
-                            original_url: trimmed,
-                            direct_stream_url,
-                            raw_title: title,
-                            clean_title,
-                            description,
-                            poster_url: Some(poster_url),
-                            provider: "Archive.org".into(),
-                            is_direct_media: false,
-                            media_type,
-                            year,
-                            format: Some("mp4".into()),
-                        });
-                    }
-                }
-            }
+    // 2. MovieBite API Extraction
+    if trimmed.contains("moviebite.org/watch/") {
+        if let Ok(info) = extract_moviebite(&trimmed, &client).await {
+            return Ok(info);
         }
     }
 
-    // 3. General Webpage / Streaming Site Scraping
+    // 3. Archive.org Metadata Check
+    if trimmed.contains("archive.org/details/") {
+        if let Ok(info) = extract_archive_org(&trimmed, &client).await {
+            return Ok(info);
+        }
+    }
+
+    // 4. Filester Check
+    if trimmed.contains("filester.") && trimmed.contains("/d/") {
+        if let Some(direct) = extract_filester(&trimmed, &client).await {
+            let (clean_title, year) = clean_scraped_title(&trimmed);
+            return Ok(WebStreamInfo {
+                original_url: trimmed.clone(),
+                direct_stream_url: Some(direct),
+                raw_title: clean_title.clone(),
+                clean_title,
+                description: None,
+                poster_url: None,
+                provider: "Filester".into(),
+                is_direct_media: false,
+                media_type: "movies".into(),
+                year,
+                format: Some("mp4".into()),
+            });
+        }
+    }
+
+    // 5. General Webpage / Streaming Site Scraping
     let resp = client
         .get(&trimmed)
         .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,video/*,*/*;q=0.8")
@@ -307,16 +644,12 @@ pub async fn fetch_web_stream_info(url: String) -> Result<WebStreamInfo, String>
         .await
         .map_err(|e| format!("Failed to read webpage content: {}", e))?;
 
-    // Regex extractors
+    // OpenGraph & metadata tags
     let og_title_re = Regex::new(r#"(?i)<meta\s+(?:property|name)=["']og:title["']\s+content=["']([^"']+)["']"#).unwrap();
     let og_title_alt = Regex::new(r#"(?i)<meta\s+content=["']([^"']+)["']\s+(?:property|name)=["']og:title["']"#).unwrap();
     let title_tag_re = Regex::new(r#"(?i)<title[^>]*>([^<]+)</title>"#).unwrap();
     let og_desc_re = Regex::new(r#"(?i)<meta\s+(?:property|name)=["']og:description["']\s+content=["']([^"']+)["']"#).unwrap();
     let og_image_re = Regex::new(r#"(?i)<meta\s+(?:property|name)=["']og:image["']\s+content=["']([^"']+)["']"#).unwrap();
-    let og_video_re = Regex::new(r#"(?i)<meta\s+(?:property|name)=["'](?:og:video|og:video:url|og:video:secure_url)["']\s+content=["']([^"']+)["']"#).unwrap();
-    let video_src_re = Regex::new(r#"(?i)<(?:video|source)[^>]+src=["']([^"']+)["']"#).unwrap();
-    let m3u8_re = Regex::new(r#"(?i)["'](https?://[^"']+\.m3u8(?:[^"']*)?)["']"#).unwrap();
-    let mp4_re = Regex::new(r#"(?i)["'](https?://[^"']+\.mp4(?:[^"']*)?)["']"#).unwrap();
 
     let mut raw_title = og_title_re
         .captures(&body)
@@ -338,7 +671,6 @@ pub async fn fetch_web_stream_info(url: String) -> Result<WebStreamInfo, String>
                 .to_string()
         });
 
-    // Decode basic HTML entities
     raw_title = raw_title
         .replace("&amp;", "&")
         .replace("&quot;", "\"")
@@ -363,23 +695,61 @@ pub async fn fetch_web_stream_info(url: String) -> Result<WebStreamInfo, String>
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().to_string());
 
-    // Check for direct video / HLS embed
     let mut direct_stream_url: Option<String> = None;
+    let mut provider = "Web Stream".to_string();
 
-    if let Some(c) = m3u8_re.captures(&body) {
-        if let Some(m) = c.get(1) {
-            direct_stream_url = Some(m.as_str().to_string());
+    // 6. Host-Specific Resolvers
+    let lower_url = trimmed.to_lowercase();
+    if lower_url.contains("streamtape.") || lower_url.contains("tapecontent.net") {
+        provider = "Streamtape".to_string();
+        direct_stream_url = extract_streamtape(&trimmed, &body).await;
+    } else if lower_url.contains("dood.") || lower_url.contains("doodstream.") || lower_url.contains("dooood.") || lower_url.contains("doods.") {
+        provider = "Doodstream".to_string();
+        direct_stream_url = extract_doodstream(&trimmed, &body, &client).await;
+    } else if lower_url.contains("mixdrop.") {
+        provider = "Mixdrop".to_string();
+        direct_stream_url = extract_mixdrop(&body);
+    } else if lower_url.contains("filemoon.") {
+        provider = "Filemoon".to_string();
+        direct_stream_url = extract_filemoon(&body);
+    } else if lower_url.contains("bunkr.") || lower_url.contains("bunkrr.") {
+        provider = "Bunkr".to_string();
+        direct_stream_url = extract_bunkr(&trimmed, &body, &client).await;
+    } else if lower_url.contains("sxyprn.") {
+        provider = "Sxyprn".to_string();
+        direct_stream_url = extract_sxyprn(&trimmed, &body).await;
+    } else if lower_url.contains("my.1anime.site") {
+        provider = "1Anime".to_string();
+        let source_re = Regex::new(r#"<source[^>]+src=["'](/stream/[^"']+)["']"#).unwrap();
+        if let Some(c) = source_re.captures(&body) {
+            let stream_path = c.get(1).unwrap().as_str();
+            let stream_url = format!("https://my.1anime.site{}", stream_path);
+            direct_stream_url = resolve_redirect_head(&stream_url, Some(&trimmed)).await;
         }
-    } else if let Some(c) = og_video_re.captures(&body) {
-        if let Some(m) = c.get(1) {
-            let v = m.as_str();
+    } else if lower_url.contains("cloudbate.") {
+        provider = "Cloudbate".to_string();
+        let cloud_re = Regex::new(r#"video_url\s*:\s*['"]([^'"]+\.mp4/\?v-acctoken=[^'"]+)['"]"#).unwrap();
+        if let Some(c) = cloud_re.captures(&body) {
+            direct_stream_url = Some(c.get(1).unwrap().as_str().to_string());
+        }
+    }
+
+    // 7. Generic Fallback: HTML5 Video & HLS Links
+    if direct_stream_url.is_none() {
+        let m3u8_re = Regex::new(r#"(?i)["'](https?://[^"']+\.m3u8(?:[^"']*)?)["']"#).unwrap();
+        let og_video_re = Regex::new(r#"(?i)<meta\s+(?:property|name)=["'](?:og:video|og:video:url|og:video:secure_url)["']\s+content=["']([^"']+)["']"#).unwrap();
+        let video_src_re = Regex::new(r#"(?i)<(?:video|source)[^>]+src=["']([^"']+)["']"#).unwrap();
+        let mp4_re = Regex::new(r#"(?i)["'](https?://[^"']+\.mp4(?:[^"']*)?)["']"#).unwrap();
+
+        if let Some(c) = m3u8_re.captures(&body) {
+            direct_stream_url = Some(c.get(1).unwrap().as_str().to_string());
+        } else if let Some(c) = og_video_re.captures(&body) {
+            let v = c.get(1).unwrap().as_str();
             if is_direct_media_url(v) {
                 direct_stream_url = Some(v.to_string());
             }
-        }
-    } else if let Some(c) = video_src_re.captures(&body) {
-        if let Some(m) = c.get(1) {
-            let v = m.as_str();
+        } else if let Some(c) = video_src_re.captures(&body) {
+            let v = c.get(1).unwrap().as_str();
             if is_direct_media_url(v) {
                 if v.starts_with("//") {
                     direct_stream_url = Some(format!("https:{}", v));
@@ -387,29 +757,8 @@ pub async fn fetch_web_stream_info(url: String) -> Result<WebStreamInfo, String>
                     direct_stream_url = Some(v.to_string());
                 }
             }
-        }
-    } else if let Some(c) = mp4_re.captures(&body) {
-        if let Some(m) = c.get(1) {
-            direct_stream_url = Some(m.as_str().to_string());
-        }
-    }
-
-    // Streamtape extractor
-    let mut provider = "Web Stream".to_string();
-    if trimmed.contains("streamtape.com") || trimmed.contains("tapecontent.net") {
-        provider = "Streamtape".to_string();
-        // Streamtape links are reconstructed from robotlink or idealdirectlink
-        let robotlink_re = Regex::new(r#"document\.getElementById\('robotlink'\)\.innerHTML\s*=\s*'([^']+)'\s*\+\s*\('([^']+)'\)\.substring\((\d+)\)"#).unwrap();
-        if let Some(c) = robotlink_re.captures(&body) {
-            if let (Some(base), Some(token), Some(sub)) = (c.get(1), c.get(2), c.get(3)) {
-                if let Ok(skip) = sub.as_str().parse::<usize>() {
-                    let tok_str = token.as_str();
-                    if tok_str.len() >= skip {
-                        let final_link = format!("https:{}{}", base.as_str(), &tok_str[skip..]);
-                        direct_stream_url = Some(final_link);
-                    }
-                }
-            }
+        } else if let Some(c) = mp4_re.captures(&body) {
+            direct_stream_url = Some(c.get(1).unwrap().as_str().to_string());
         }
     }
 
@@ -434,7 +783,7 @@ pub async fn fetch_web_stream_info(url: String) -> Result<WebStreamInfo, String>
 #[tauri::command]
 pub async fn resolve_web_stream_url(url: String) -> Result<String, String> {
     let trimmed = url.trim().to_string();
-    if is_direct_media_url(&trimmed) {
+    if is_direct_media_url(&trimmed) && !trimmed.contains("streamtape") && !trimmed.contains("moviebite") {
         return Ok(trimmed);
     }
 
@@ -470,4 +819,3 @@ mod tests {
         assert!(!is_direct_media_url("https://streamtape.com/v/123456"));
     }
 }
-

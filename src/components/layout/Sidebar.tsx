@@ -90,11 +90,11 @@ export function Sidebar() {
       <div className="px-3 pb-4 pt-2 border-t border-border space-y-1">
         <button
           onClick={() => setShowAddBookmarkModal(true)}
-          className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg font-body text-xs font-semibold text-accent hover:bg-accent/15 transition-all border border-accent/25 bg-accent/5 mb-1.5"
-          title="Add Web Stream Bookmark (0 MB Cloud Storage)"
+          className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg font-body text-xs font-semibold text-accent hover:bg-accent/15 transition-all border border-accent/25 bg-accent/5 mb-1.5 shadow-sm"
+          title="DirectPlay & Streams: Stream on-demand, match metadata, or bookmark (0 MB Storage)"
         >
           <Globe size={15} />
-          <span>+ Add Web Stream</span>
+          <span>DirectPlay & Streams</span>
         </button>
 
         <button

@@ -443,6 +443,283 @@ pub fn find_downloaded_file(
     Ok(None)
 }
 
+/// Locate yt-dlp binary on the host system (checking ~/.local/bin/yt-dlp, /usr/local/bin, /usr/bin, or PATH)
+pub fn find_yt_dlp_binary() -> Option<PathBuf> {
+    if let Ok(home) = std::env::var("HOME") {
+        let p = PathBuf::from(home).join(".local/bin/yt-dlp");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let local = PathBuf::from("/usr/local/bin/yt-dlp");
+    if local.is_file() {
+        return Some(local);
+    }
+    let usr = PathBuf::from("/usr/bin/yt-dlp");
+    if usr.is_file() {
+        return Some(usr);
+    }
+    if let Ok(path) = std::process::Command::new("which").arg("yt-dlp").output() {
+        if path.status.success() {
+            let s = String::from_utf8_lossy(&path.stdout).trim().to_string();
+            if !s.is_empty() {
+                return Some(PathBuf::from(s));
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebStreamDownloadRequest {
+    pub download_id: String,
+    pub stream_url: String,
+    pub original_url: Option<String>,
+    pub filename: String,
+    pub destination_dir: Option<String>,
+    pub remote_upload_path: Option<String>,
+    pub config_path: Option<String>,
+}
+
+/// Downloads any web stream or HLS playlist and stitches it into a clean .mp4 using yt-dlp.
+/// Optionally uploads the rebuilt .mp4 to an rclone cloud remote.
+#[tauri::command]
+pub async fn download_web_stream(
+    app: AppHandle,
+    req: WebStreamDownloadRequest,
+) -> Result<String, String> {
+    let yt_dlp = find_yt_dlp_binary().ok_or_else(|| {
+        "yt-dlp is required for stream downloads but was not found on the system. Please install yt-dlp.".to_string()
+    })?;
+
+    let clean_name = sanitize_path_segment(&req.filename);
+    let mut final_name = clean_name.clone();
+    if !final_name.to_lowercase().ends_with(".mp4") {
+        if let Some(idx) = final_name.rfind('.') {
+            final_name.truncate(idx);
+        }
+        final_name.push_str(".mp4");
+    }
+
+    let is_remote_upload = req.remote_upload_path.is_some();
+    let local_dest_dir = if is_remote_upload {
+        std::env::temp_dir().join(format!("rcloneflix_staging_{}", req.download_id))
+    } else {
+        resolve_destination(&app, req.destination_dir.clone(), None)
+    };
+
+    tokio::fs::create_dir_all(&local_dest_dir)
+        .await
+        .map_err(|e| format!("Failed to create destination folder: {}", e))?;
+
+    let local_target_file = local_dest_dir.join(&final_name);
+    let dest_dir_str = local_dest_dir.to_string_lossy().into_owned();
+
+    let app_clone = app.clone();
+    let download_id = req.download_id.clone();
+    let stream_url = req.stream_url.clone();
+    let original_url = req.original_url.clone();
+    let remote_upload_path = req.remote_upload_path.clone();
+    let config_path = req.config_path.unwrap_or_default();
+
+    crate::log_info!(
+        &app,
+        "download",
+        "Starting yt-dlp stream download {} ({} -> {})",
+        download_id,
+        stream_url,
+        local_target_file.display()
+    );
+
+    let dest_dir_clone = dest_dir_str.clone();
+
+    tokio::spawn(async move {
+        // 1. Emit downloading event
+        let _ = app_clone.emit(
+            "download-progress",
+            DownloadProgressEvent {
+                download_id: download_id.clone(),
+                total_files: 1,
+                completed_files: 0,
+                current_file: final_name.clone(),
+                destination_path: dest_dir_clone.clone(),
+                status: "downloading".to_string(),
+                error: None,
+            },
+        );
+
+        let mut cmd = TokioCommand::new(&yt_dlp);
+        cmd.args([
+            "--no-warnings",
+            "--no-playlist",
+            "--remux-video", "mp4",
+            "--merge-output-format", "mp4",
+            "-o", local_target_file.to_str().unwrap_or(""),
+        ]);
+
+        // Add headers if needed
+        let mut referer = None;
+        if let Some(ref orig) = original_url {
+            if orig.contains("moviebite.org") {
+                referer = Some("https://moviebite.org/".to_string());
+            } else if orig.contains("dood") {
+                referer = Some(orig.clone());
+            } else if orig.contains("streamtape") {
+                referer = Some("https://streamtape.com/".to_string());
+            }
+        }
+        if let Some(ref r) = referer {
+            cmd.args(["--add-header", &format!("Referer: {}", r)]);
+        }
+        cmd.args([
+            "--add-header",
+            "User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+        ]);
+        cmd.arg(&stream_url);
+
+        let output = cmd.output().await;
+
+        match output {
+            Ok(out) if out.status.success() => {
+                crate::log_info!(
+                    &app_clone,
+                    "download",
+                    "yt-dlp stream download completed successfully for {}",
+                    final_name
+                );
+
+                // If remote upload is requested:
+                if let Some(remote_dir) = remote_upload_path {
+                    let rclone = rclone_binary(&app_clone);
+                    let remote_target = format!("{}/{}", remote_dir.trim_end_matches('/'), final_name);
+
+                    crate::log_info!(
+                        &app_clone,
+                        "download",
+                        "Uploading rebuilt stream .mp4 to remote: {} -> {}",
+                        local_target_file.display(),
+                        remote_target
+                    );
+
+                    let upload_out = TokioCommand::new(&rclone)
+                        .args([
+                            "copyto",
+                            "--config",
+                            &config_path,
+                            local_target_file.to_str().unwrap_or(""),
+                            &remote_target,
+                        ])
+                        .output()
+                        .await;
+
+                    // Clean up staging directory
+                    let _ = tokio::fs::remove_dir_all(&local_dest_dir).await;
+
+                    match upload_out {
+                        Ok(up_res) if up_res.status.success() => {
+                            let _ = app_clone.emit(
+                                "download-progress",
+                                DownloadProgressEvent {
+                                    download_id: download_id.clone(),
+                                    total_files: 1,
+                                    completed_files: 1,
+                                    current_file: final_name.clone(),
+                                    destination_path: remote_target,
+                                    status: "completed".to_string(),
+                                    error: None,
+                                },
+                            );
+                        }
+                        Ok(up_res) => {
+                            let stderr = String::from_utf8_lossy(&up_res.stderr);
+                            let err_msg = format!("Failed to upload stream to remote: {}", stderr);
+                            crate::log_error!(&app_clone, "download", "{}", err_msg);
+                            let _ = app_clone.emit(
+                                "download-progress",
+                                DownloadProgressEvent {
+                                    download_id: download_id.clone(),
+                                    total_files: 1,
+                                    completed_files: 0,
+                                    current_file: final_name.clone(),
+                                    destination_path: dest_dir_clone.clone(),
+                                    status: "error".to_string(),
+                                    error: Some(err_msg),
+                                },
+                            );
+                        }
+                        Err(e) => {
+                            let err_msg = format!("Failed to spawn rclone upload: {}", e);
+                            crate::log_error!(&app_clone, "download", "{}", err_msg);
+                            let _ = app_clone.emit(
+                                "download-progress",
+                                DownloadProgressEvent {
+                                    download_id: download_id.clone(),
+                                    total_files: 1,
+                                    completed_files: 0,
+                                    current_file: final_name.clone(),
+                                    destination_path: dest_dir_clone.clone(),
+                                    status: "error".to_string(),
+                                    error: Some(err_msg),
+                                },
+                            );
+                        }
+                    }
+                } else {
+                    // Local download complete
+                    let _ = app_clone.emit(
+                        "download-progress",
+                        DownloadProgressEvent {
+                            download_id: download_id.clone(),
+                            total_files: 1,
+                            completed_files: 1,
+                            current_file: final_name.clone(),
+                            destination_path: dest_dir_clone.clone(),
+                            status: "completed".to_string(),
+                            error: None,
+                        },
+                    );
+                }
+            }
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let err_msg = format!("yt-dlp failed to download stream: {} {}", stderr, stdout);
+                crate::log_error!(&app_clone, "download", "{}", err_msg);
+                let _ = app_clone.emit(
+                    "download-progress",
+                    DownloadProgressEvent {
+                        download_id: download_id.clone(),
+                        total_files: 1,
+                        completed_files: 0,
+                        current_file: final_name.clone(),
+                        destination_path: dest_dir_clone.clone(),
+                        status: "error".to_string(),
+                        error: Some(err_msg),
+                    },
+                );
+            }
+            Err(e) => {
+                let err_msg = format!("Failed to spawn yt-dlp: {}", e);
+                crate::log_error!(&app_clone, "download", "{}", err_msg);
+                let _ = app_clone.emit(
+                    "download-progress",
+                    DownloadProgressEvent {
+                        download_id: download_id.clone(),
+                        total_files: 1,
+                        completed_files: 0,
+                        current_file: final_name.clone(),
+                        destination_path: dest_dir_clone.clone(),
+                        status: "error".to_string(),
+                        error: Some(err_msg),
+                    },
+                );
+            }
+        }
+    });
+
+    Ok(dest_dir_str)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -453,5 +730,11 @@ mod tests {
         assert_eq!(sanitize_path_segment("../dangerous/path"), "_dangerous_path");
         assert_eq!(sanitize_path_segment("  Valid Title  "), "Valid Title");
         assert_eq!(sanitize_path_segment("..."), "media");
+    }
+
+    #[test]
+    fn test_find_yt_dlp_binary() {
+        let bin = find_yt_dlp_binary();
+        assert!(bin.is_some(), "yt-dlp binary should be found on the test environment");
     }
 }

@@ -27,6 +27,23 @@ export type MatchedMetadata = {
   metadataId?: string;
 };
 
+export type WebStreamDownloadRequest = {
+  download_id: string;
+  stream_url: string;
+  original_url?: string;
+  filename: string;
+  destination_dir?: string;
+  remote_upload_path?: string;
+  config_path?: string;
+};
+
+/**
+ * Downloads a web stream or HLS stream and remuxes into a clean .mp4 using yt-dlp.
+ */
+export async function downloadWebStream(req: WebStreamDownloadRequest): Promise<string> {
+  return invoke<string>("download_web_stream", { req });
+}
+
 /**
  * Fetch web stream metadata, OpenGraph tags, and direct stream links via native Rust.
  */

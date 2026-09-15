@@ -141,6 +141,7 @@ pub fn run() {
             commands::download::get_default_download_dir,
             commands::download::open_download_folder,
             commands::download::find_downloaded_file,
+            commands::download::download_web_stream,
             commands::stream_ingest::fetch_web_stream_info,
             commands::stream_ingest::resolve_web_stream_url,
         ])

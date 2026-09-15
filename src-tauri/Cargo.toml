@@ -1,6 +1,6 @@
 [package]
 name = "rcloneflix"
-version = "0.6.3"
+version = "0.6.4"
 description = "RcloneFlix - Stream media from rclone remotes"
 authors = ["RcloneFlix"]
 edition = "2021"
@@ -34,4 +34,5 @@ regex = "1.10"
 rusqlite = { version = "0.32", features = ["bundled"] }
 flate2 = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+base64 = "0.23.1"
 
