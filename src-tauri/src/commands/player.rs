@@ -325,6 +325,11 @@ fn vlc_thread(rx: mpsc::Receiver<VlcCmd>, app: AppHandle) {
                         }
                         player.set_mute(false);
                         let _ = player.set_volume(100);
+                        {
+                            use vlc::MediaPlayerVideoEx;
+                            player.set_key_input(false);
+                            player.set_mouse_input(false);
+                        }
                         if let Err(_) = player.play() {
                             let _ = app.emit(
                                 "vlc:error",
@@ -401,6 +406,9 @@ fn vlc_thread(rx: mpsc::Receiver<VlcCmd>, app: AppHandle) {
             #[cfg(target_os = "windows")]
             Ok(VlcCmd::SetWindow(hwnd)) => {
                 player.set_hwnd(hwnd as *mut std::ffi::c_void);
+                use vlc::MediaPlayerVideoEx;
+                player.set_key_input(false);
+                player.set_mouse_input(false);
             }
 
             Ok(VlcCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -849,6 +857,11 @@ pub async fn start_local_file_stream(
         .ok_or_else(|| "No parent directory for file".to_string())?
         .to_string_lossy()
         .into_owned();
+    #[cfg(target_os = "windows")]
+    let parent_dir = parent_dir
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&parent_dir)
+        .to_string();
 
     let filename = canonical
         .file_name()

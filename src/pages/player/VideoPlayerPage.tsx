@@ -15,6 +15,7 @@ import { AddToPlaylistButton } from "../../components/playlist/AddToPlaylistButt
 import { resolveWebStreamUrl } from "../../lib/streamResolver";
 import { traktScrobble } from "../../lib/trakt";
 import { useToastStore } from "../../store/toastStore";
+import Hls from "hls.js";
 
 type PlayerState = {
   playing: boolean;
@@ -51,8 +52,40 @@ const LANGUAGE_ALIASES: Record<string, string[]> = {
   de: ["german", "ger", "deu", "[de]"],
 };
 
+const isWindows = typeof navigator !== "undefined" && /win/i.test(navigator.platform || navigator.userAgent);
+
 /** Detects if a filename or stream URL indicates codecs/containers requiring native VLC */
 function shouldForceVlc(filename?: string, streamUrl?: string): boolean {
+  if (isWindows) {
+    if (streamUrl) {
+      const sLower = streamUrl.toLowerCase();
+      // On Windows, Chromium + hls.js handles .m3u8, direct MP4, WebM, etc.
+      // Only force VLC for non-HTTP proprietary protocols
+      if (sLower.startsWith("rtmp://") || sLower.startsWith("rtsp://") || sLower.startsWith("mms://")) {
+        return true;
+      }
+    }
+    if (!filename) return false;
+    const lower = filename.toLowerCase();
+    // Only force VLC on Windows for legacy containers Chromium cannot demux at all
+    if (
+      lower.endsWith(".avi") ||
+      lower.endsWith(".wmv") ||
+      lower.endsWith(".vob") ||
+      lower.endsWith(".flv") ||
+      lower.endsWith(".ts") ||
+      lower.endsWith(".m2ts")
+    ) {
+      return true;
+    }
+    // Only force VLC for unsupported audio codecs (DTS, TrueHD)
+    if (lower.includes("truehd") || lower.includes("dts")) {
+      return true;
+    }
+    return false;
+  }
+
+  // Linux WebKitGTK path (existing behavior preserved)
   if (streamUrl) {
     const sLower = streamUrl.toLowerCase();
     if (
@@ -121,12 +154,22 @@ async function checkMediaRequiresVlc(fileUrl: string): Promise<boolean> {
     }>("get_media_info", { fileUrl });
 
     if (info?.timed_out) {
-      // If remote probe took > 1.8s, don't stall — hand off to VLC
-      return true;
+      // If remote probe took > 1.8s, don't stall — only hand off to VLC on Linux
+      return !isWindows;
     }
 
     const streams = info?.streams ?? [];
     const audioStreams = streams.filter((s) => s.codec_type === "audio");
+
+    if (isWindows) {
+      // On Windows, Chromium handles AAC, MP3, Opus, Vorbis, FLAC, AC3, EAC3.
+      // Only force VLC for codecs Chromium genuinely cannot decode (DTS, TrueHD).
+      if (audioStreams.some((s) => ["dts", "truehd"].includes(s.codec_name?.toLowerCase() || ""))) {
+        return true;
+      }
+      return false;
+    }
+
     if (audioStreams.length > 1) return true;
 
     // Audio codecs unsupported by WebKitGTK
@@ -163,6 +206,7 @@ export function VideoPlayerPage() {
 
   const containerRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
+  const hlsRef = useRef<Hls | null>(null);
   const controlsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const progressTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
@@ -536,7 +580,7 @@ export function VideoPlayerPage() {
       resolveWebStreamUrl(rawUrl).then(async (resolvedStream) => {
         localPathRef.current = resolvedStream;
 
-        if (playback.videoEngine === "vlc" || shouldForceVlc(item.filename, resolvedStream) || item.isSourceBookmark) {
+        if (playback.videoEngine === "vlc" || shouldForceVlc(item.filename, resolvedStream)) {
           void startVlcPlayback(resolvedStream);
           return;
         }
@@ -748,9 +792,64 @@ export function VideoPlayerPage() {
 
   // ── HTML5 Video Handlers ───────────────────────────────────────────────────
 
-  // HTML5 stall watchdog: if metadata doesn't load in 6s, switch to native VLC
+  const isHls = Boolean(streamUrl && (streamUrl.includes(".m3u8") || streamUrl.includes("/hls/")));
+
+  // HLS stream handler
   useEffect(() => {
-    if (useHtml5Video && streamUrl) {
+    const video = videoRef.current;
+    if (!video || !streamUrl || !useHtml5Video) {
+      if (hlsRef.current) {
+        hlsRef.current.destroy();
+        hlsRef.current = null;
+      }
+      return;
+    }
+
+    if (isHls && Hls.isSupported()) {
+      if (hlsRef.current) {
+        hlsRef.current.destroy();
+      }
+      const hls = new Hls({
+        enableWorker: false,
+        lowLatencyMode: true,
+      });
+      hlsRef.current = hls;
+      hls.loadSource(streamUrl);
+      hls.attachMedia(video);
+
+      hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        setLoading(false);
+        setPs((s) => ({ ...s, buffering: false }));
+        video.play().then(() => {
+          setPs((s) => ({ ...s, playing: true }));
+        }).catch((e) => console.warn("HLS autoplay prevented:", e));
+      });
+
+      hls.on(Hls.Events.ERROR, (_event, data) => {
+        if (data.fatal) {
+          console.error("HLS video fatal error:", data);
+          hls.destroy();
+          hlsRef.current = null;
+          // Fallback to VLC
+          setStreamUrl(null);
+          void startVlcPlayback();
+        }
+      });
+
+      return () => {
+        if (hlsRef.current) {
+          hlsRef.current.destroy();
+          hlsRef.current = null;
+        }
+      };
+    } else if (isHls && video.canPlayType("application/vnd.apple.mpegurl")) {
+      video.src = streamUrl;
+    }
+  }, [streamUrl, useHtml5Video, isHls, startVlcPlayback]);
+
+  // HTML5 stall watchdog: if metadata doesn't load in 6s, switch to native VLC (Linux only)
+  useEffect(() => {
+    if (useHtml5Video && streamUrl && !isWindows) {
       if (html5TimeoutRef.current) clearTimeout(html5TimeoutRef.current);
       html5TimeoutRef.current = setTimeout(() => {
         if (loading || psRef.current.buffering) {
@@ -774,10 +873,11 @@ export function VideoPlayerPage() {
     if (!video) return;
     durationRef.current = video.duration;
 
-    const existing = watchProgress[item.id];
+    const existing = item ? watchProgress[item.id] : undefined;
     const initialTime = resumeAt ?? existing?.position ?? 0;
     if (initialTime > 5) video.currentTime = initialTime;
 
+    setLoading(false);
     setPs((s) => ({
       ...s,
       duration: video.duration,
@@ -851,9 +951,13 @@ export function VideoPlayerPage() {
     };
   }, [item?.id]);
 
-  // ── Controls helpers ────────────────────────────────────────────────────────
+  // Keep focus on window so keyboard shortcuts remain interactive
+  useEffect(() => {
+    window.focus();
+  }, []);
 
   const showControlsTemp = useCallback(() => {
+    window.focus();
     setPs((s) => ({ ...s, showControls: true }));
     if (controlsTimerRef.current) clearTimeout(controlsTimerRef.current);
     controlsTimerRef.current = setTimeout(() => {
@@ -1041,7 +1145,7 @@ export function VideoPlayerPage() {
       {useHtml5Video && streamUrl && (
         <video
           ref={videoRef}
-          src={streamUrl}
+          src={isHls && Hls.isSupported() ? undefined : streamUrl}
           className="w-full h-full object-contain"
           onLoadedMetadata={handleVideoLoadedMetadata}
           onTimeUpdate={handleVideoTimeUpdate}
@@ -1050,7 +1154,12 @@ export function VideoPlayerPage() {
           onPause={() => setPs((s) => ({ ...s, playing: false }))}
           onEnded={handlePlaybackEnded}
           onError={() => {
+            if (isHls && Hls.isSupported()) return;
             // Codec the webview can't decode (HEVC, AC3/DTS…) — hand off to VLC.
+            if (hlsRef.current) {
+              hlsRef.current.destroy();
+              hlsRef.current = null;
+            }
             setStreamUrl(null);
             void startVlcPlayback();
           }}

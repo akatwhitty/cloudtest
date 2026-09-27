@@ -111,6 +111,9 @@ switching, rclone bundling) that were never written, and the claims were believe
 71. [Windows Standalone VLC Player Window (Embedded HWND Binding)](#71-windows-standalone-vlc-player-window-embedded-hwnd-binding)
 72. [iHeartRadio HLS Manifest Failure & Setup Restore Remote Selection](#72-iheartradio-hls-manifest-failure--setup-restore-remote-selection)
 
+**Resolved in v0.6.36**
+73. [Windows VLC Direct3D Overdraw Occluding Controls & HTML5 Video Engine Restoration](#73-windows-vlc-direct3d-overdraw-occluding-controls--html5-video-engine-restoration)
+
 **Historical / Superseded**
 * Items 21, 22, 24 superseded by items 30 and 38.
 * Item 23 (OAuth State Parameter) remains open in legacy `google.rs` but is uncalled since sync switched to rclone.
@@ -1013,7 +1016,37 @@ switching, rclone bundling) that were never written, and the claims were believe
 * **Status:** `RESOLVED` (v0.6.35)
 
 ---
-*Document updated: 27 September 2026 — v0.6.35*
+
+### 73. Windows VLC Direct3D Overdraw Occluding Controls & HTML5 Video Engine Restoration
+* **Symptom:**
+  - On Windows, video playback rendered directly on top of all application controls (timeline, seek bar, play/pause buttons, back button to library, volume control), making it impossible to seek or return to the library once video playback started.
+* **Root Cause:**
+  1. **Premature Native VLC Forcing on Windows:**
+     - `VideoPlayerPage.tsx` contained Linux WebKitGTK-specific heuristics in `shouldForceVlc` and `checkMediaRequiresVlc` that forced VLC for all `.mkv` files, `1080p`, `x265`, `hevc`, `ac3`, `eac3`, and multi-track audio.
+     - On Windows, Microsoft Edge WebView2 is a modern Chromium browser capable of natively decoding `.mkv`, `.mp4`, `.webm`, H.264, VP9, AV1, HEVC, AAC, MP3, and AC3 via GPU hardware acceleration.
+     - In addition, DirectPlay stream bookmarks (`item.isSourceBookmark`) were unconditionally routed to VLC.
+  2. **Win32 Airspace Collision:**
+     - Passing the main window's top-level HWND (`player.set_hwnd(hwnd)`) caused libVLC's Direct3D swapchain to render in the front buffer of the top-level parent window. In Win32, Direct3D presents directly over child windows (WebView2), creating an airspace collision where the video occludes the DOM controls overlay (`z-30`).
+  3. **Premature Watchdog Timeout on Windows:**
+     - An HTML5 6-second watchdog timeout fell back to VLC when buffering over slow network connections, re-triggering the airspace conflict.
+* **Fix:**
+  1. **Restored HTML5 Video Engine Priority on Windows (`VideoPlayerPage.tsx`):**
+     - Updated `shouldForceVlc`: On Windows, only proprietary protocols (`rtmp://`, `rtsp://`), legacy unsupported containers (`.avi`, `.wmv`, `.vob`, `.flv`, `.ts`, `.m2ts`), or truly unsupported audio (`dts`, `truehd`) trigger VLC. Standard `.mkv`, `.mp4`, `.webm`, and `.m3u8` now use the HTML5 engine.
+     - Updated `checkMediaRequiresVlc`: On Windows, Chromium handles all standard audio/video codecs natively without forcing VLC.
+     - Removed `|| item.isSourceBookmark` forced VLC routing.
+  2. **Integrated `hls.js` Lifecycle in Video Player (`VideoPlayerPage.tsx`):**
+     - Attached `Hls` to `videoRef` for `.m3u8` and `/hls/` streams, with automatic autoplay, metadata detection, and fallback error handling.
+     - Omitted direct `src` on `<video>` when `hls.js` is active to prevent Chromium `MEDIA_ERR_SRC_NOT_SUPPORTED`.
+  3. **Restricted HTML5 Watchdog to Linux Only (`VideoPlayerPage.tsx`):**
+     - Guarded the 6-second stall watchdog with `!isWindows`, preventing slow remote streams from falling back to VLC on Windows.
+  4. **Disabled VLC Input Interception & Stripped UNC Prefixes (`player.rs`):**
+     - Called `player.set_key_input(false)` and `player.set_mouse_input(false)` on `SetWindow` and playback start.
+     - Stripped Windows `\\?\` UNC prefixes in `start_local_file_stream` for `rclone serve`.
+     - Ensured `window.focus()` on player mount and mouse movement so keyboard shortcuts (`Escape`, `Space`, arrows) remain responsive.
+* **Status:** `RESOLVED` (v0.6.36)
+
+---
+*Document updated: 27 September 2026 — v0.6.36*
 
 
 
