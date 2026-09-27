@@ -23,6 +23,9 @@ type Props = {
   /** Only offer files whose name matches, e.g. /\.json(\.gz)?$/ */
   fileFilter?: RegExp;
   selectLabel?: string;
+  /** All available remotes to allow switching directly in the modal */
+  availableRemotes?: Array<{ name: string; type: string }>;
+  onRemoteChange?: (remoteName: string) => void;
 };
 
 function parseSegments(path?: string): string[] {
@@ -41,7 +44,18 @@ export function RemoteBrowser({
   fileMode = false,
   fileFilter,
   selectLabel = "Select",
+  availableRemotes,
+  onRemoteChange,
 }: Props) {
+  const [selectedRemote, setSelectedRemote] = useState<{ name: string; type: string }>({
+    name: remoteName,
+    type: remoteType,
+  });
+
+  useEffect(() => {
+    setSelectedRemote({ name: remoteName, type: remoteType });
+  }, [remoteName, remoteType]);
+
   const [segments, setSegments] = useState<string[]>(parseSegments(initialPath));
   const [items, setItems] = useState<RcloneListItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -49,8 +63,17 @@ export function RemoteBrowser({
 
   const currentPath =
     segments.length > 0
-      ? `${remoteName}:/${segments.join("/")}`
-      : `${remoteName}:`;
+      ? `${selectedRemote.name}:/${segments.join("/")}`
+      : `${selectedRemote.name}:`;
+
+  const handleRemoteChange = (name: string) => {
+    const found = availableRemotes?.find((r) => r.name === name);
+    if (found) {
+      setSelectedRemote(found);
+      setSegments([]);
+      onRemoteChange?.(found.name);
+    }
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -96,10 +119,27 @@ export function RemoteBrowser({
         {/* Header */}
         <div className="flex items-start justify-between px-5 pt-4 pb-3 border-b border-border">
           <div className="flex-1 min-w-0">
-            <p className="text-text font-body font-semibold text-sm">
-              {remoteName}:{" "}
-              <span className="text-subtle font-normal">({remoteType})</span>
-            </p>
+            {availableRemotes && availableRemotes.length > 1 ? (
+              <div className="flex items-center gap-2 mb-1.5">
+                <span className="text-subtle font-heading font-medium text-xs">Remote:</span>
+                <select
+                  value={selectedRemote.name}
+                  onChange={(e) => handleRemoteChange(e.target.value)}
+                  className="bg-panel border border-border text-white text-xs font-heading font-semibold rounded-md px-2.5 py-1 focus:outline-none focus:border-accent cursor-pointer"
+                >
+                  {availableRemotes.map((r) => (
+                    <option key={r.name} value={r.name} className="bg-surface text-text">
+                      ☁️ {r.name} ({r.type})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ) : (
+              <p className="text-text font-body font-semibold text-sm">
+                {selectedRemote.name}:{" "}
+                <span className="text-subtle font-normal">({selectedRemote.type})</span>
+              </p>
+            )}
             {/* Breadcrumb */}
             <div className="flex items-center gap-0.5 mt-1.5 flex-wrap">
               <button
@@ -146,8 +186,13 @@ export function RemoteBrowser({
               <p className="text-danger font-body text-xs text-center">{error}</p>
             </div>
           ) : items.length === 0 ? (
-            <div className="flex items-center justify-center py-12">
+            <div className="flex flex-col items-center justify-center py-12 gap-1 text-center">
               <p className="text-subtle font-body text-sm">Nothing here</p>
+              {fileMode && (
+                <p className="text-subtle/70 font-body text-xs">
+                  No matching backup files found in this directory.
+                </p>
+              )}
             </div>
           ) : (
             <div className="space-y-0.5">
@@ -186,21 +231,35 @@ export function RemoteBrowser({
         </div>
 
         {/* Footer */}
-        <div className="px-5 py-3 border-t border-border flex items-center gap-3">
-          <div className="flex-1 min-w-0">
-            <p className="text-subtle font-body text-[10px] uppercase tracking-wider mb-0.5">
-              Selected folder
-            </p>
-            <p className="text-text font-mono text-xs truncate">{currentPath}</p>
+        {!fileMode ? (
+          <div className="px-5 py-3 border-t border-border flex items-center gap-3">
+            <div className="flex-1 min-w-0">
+              <p className="text-subtle font-body text-[10px] uppercase tracking-wider mb-0.5">
+                Selected folder
+              </p>
+              <p className="text-text font-mono text-xs truncate">{currentPath}</p>
+            </div>
+            <button
+              onClick={() => onSelect(currentPath)}
+              className="btn-primary flex items-center gap-1.5 text-sm py-2 px-4 flex-shrink-0"
+            >
+              <Check size={14} />
+              {selectLabel}
+            </button>
           </div>
-          <button
-            onClick={() => onSelect(currentPath)}
-            className="btn-primary flex items-center gap-1.5 text-sm py-2 px-4 flex-shrink-0"
-          >
-            <Check size={14} />
-            {selectLabel}
-          </button>
-        </div>
+        ) : (
+          <div className="px-5 py-3 border-t border-border flex items-center justify-between gap-3">
+            <p className="text-subtle font-body text-xs">
+              Click a backup file (<span className="font-mono text-teal">.json.gz</span>) above to restore.
+            </p>
+            <button
+              onClick={onClose}
+              className="btn-ghost text-xs py-1.5 px-3"
+            >
+              Cancel
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );

@@ -1,8 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::process::Command as StdCommand;
 use tauri::{AppHandle, Emitter, Manager};
-use tokio::process::Command as TokioCommand;
+use crate::process_ext::{std_command, tokio_command};
 
 use crate::commands::player::rclone_binary;
 
@@ -198,7 +197,7 @@ pub async fn start_download(
                         local_dest_path.display()
                     );
 
-                    TokioCommand::new(&yt_dlp)
+                    tokio_command(&yt_dlp)
                         .arg("--no-playlist")
                         .arg("--merge-output-format")
                         .arg("mp4")
@@ -214,7 +213,7 @@ pub async fn start_download(
                     ))
                 }
             } else {
-                TokioCommand::new(&rclone)
+                tokio_command(&rclone)
                     .args([
                         "copyto",
                         "--config",
@@ -365,7 +364,7 @@ pub async fn start_folder_download(
         );
 
         let rclone = rclone_binary(&app_clone);
-        let output = TokioCommand::new(&rclone)
+        let output = tokio_command(&rclone)
             .args([
                 "copy",
                 "--config",
@@ -455,7 +454,7 @@ pub fn open_download_folder(app: AppHandle, path: Option<String>) -> Result<(), 
 
     #[cfg(target_os = "linux")]
     {
-        StdCommand::new("xdg-open")
+        std_command("xdg-open")
             .arg(&folder)
             .spawn()
             .map_err(|e| format!("Failed to open directory: {}", e))?;
@@ -463,7 +462,7 @@ pub fn open_download_folder(app: AppHandle, path: Option<String>) -> Result<(), 
 
     #[cfg(target_os = "macos")]
     {
-        StdCommand::new("open")
+        std_command("open")
             .arg(&folder)
             .spawn()
             .map_err(|e| format!("Failed to open directory: {}", e))?;
@@ -471,7 +470,7 @@ pub fn open_download_folder(app: AppHandle, path: Option<String>) -> Result<(), 
 
     #[cfg(target_os = "windows")]
     {
-        StdCommand::new("explorer")
+        std_command("explorer")
             .arg(&folder)
             .spawn()
             .map_err(|e| format!("Failed to open directory: {}", e))?;
@@ -517,7 +516,7 @@ pub fn find_yt_dlp_binary() -> Option<PathBuf> {
     if usr.is_file() {
         return Some(usr);
     }
-    if let Ok(path) = std::process::Command::new("which").arg("yt-dlp").output() {
+    if let Ok(path) = std_command("which").arg("yt-dlp").output() {
         if path.status.success() {
             let s = String::from_utf8_lossy(&path.stdout).trim().to_string();
             if !s.is_empty() {
@@ -606,7 +605,7 @@ pub async fn download_web_stream(
             },
         );
 
-        let mut cmd = TokioCommand::new(&yt_dlp);
+        let mut cmd = tokio_command(&yt_dlp);
         cmd.args([
             "--no-warnings",
             "--no-playlist",
@@ -659,7 +658,7 @@ pub async fn download_web_stream(
                         remote_target
                     );
 
-                    let upload_out = TokioCommand::new(&rclone)
+                    let upload_out = tokio_command(&rclone)
                         .args([
                             "copyto",
                             "--config",

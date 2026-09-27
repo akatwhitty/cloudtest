@@ -9,7 +9,7 @@ use aes_gcm::{
 use aes_gcm::aead::rand_core::RngCore;
 use pbkdf2::pbkdf2_hmac;
 use sha2::Sha256;
-use tokio::process::Command as TokioCommand;
+use crate::process_ext::tokio_command;
 
 const PBKDF2_ITERATIONS: u32 = 100_000;
 const SALT_LENGTH: usize = 16;
@@ -230,7 +230,7 @@ pub async fn prepare_vault_photo(
             return Err("Photo not cached locally and remote path is missing".into());
         }
         let rclone = rclone_binary(&app);
-        let output = TokioCommand::new(&rclone)
+        let output = tokio_command(&rclone)
             .args(["cat", "--config", cfg, rem])
             .output()
             .await

@@ -1,5 +1,6 @@
 mod commands;
 pub mod logging;
+pub mod process_ext;
 
 use commands::player::VlcManager;
 use logging::Logger;

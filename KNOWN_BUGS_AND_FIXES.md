@@ -940,7 +940,60 @@ switching, rclone bundling) that were never written, and the claims were believe
 * **Status:** `RESOLVED` (v0.6.34)
 
 ---
-*Document updated: 26 September 2026 — v0.6.34*
+
+### 70. Windows Background Terminal/Console Window Flashes
+* **Symptom:**
+  - On Windows, launching background operations (rclone streaming server, catalog scans, cloud sync, metadata downloads, yt-dlp queries, ffmpeg image compression) frequently flashed or spawned blank terminal/PowerShell/cmd console windows on screen.
+* **Root Cause:**
+  - On Windows, child processes spawned by a GUI application inheriting the console subsystem create a visible console window by default unless the Win32 creation flag `CREATE_NO_WINDOW = 0x08000000` is explicitly supplied in `dwCreationFlags`.
+* **Fix:**
+  1. **Win32 Process Extension Layer (`src-tauri/src/process_ext.rs`):**
+     - Created a unified `process_ext` module defining `std_command` and `tokio_command` factories alongside a `ProcessExt` trait.
+     - On Windows, automatically sets `creation_flags(0x08000000)` (`CREATE_NO_WINDOW`) on all `std::process::Command` and `tokio::process::Command` instances.
+  2. **Codebase-Wide Process Routing:**
+     - Routed all child process invocations across `player.rs`, `rclone.rs`, `rclone_sync.rs`, `scan.rs`, `artwork.rs`, `download.rs`, `google.rs`, `stream_ingest.rs`, and `vault_crypto.rs` through `std_command` and `tokio_command`, ensuring zero visible terminal flashes.
+* **Status:** `RESOLVED` (v0.6.35)
+
+---
+
+### 71. Windows Standalone VLC Player Window (Embedded HWND Binding)
+* **Symptom:**
+  - On Windows, playing video via VLC spawned a secondary detached Direct3D window rather than embedding video playback inside the main application window.
+* **Root Cause:**
+  - In `src-tauri/src/commands/player.rs`, window embedding logic (`SetWindow(u32)` and `get_window_xid`) was conditionally compiled with `#[cfg(target_os = "linux")]`.
+  - Windows window handle extraction (`RawWindowHandle::Win32(h).hwnd`) was omitted, and `player.set_hwnd` was never called, causing libVLC to default to creating an independent top-level output window.
+* **Fix:**
+  1. **Win32 HWND Extraction (`player.rs`):**
+     - Implemented `get_window_hwnd(&app)` using `window.window_handle()` and extracting `RawWindowHandle::Win32(h).hwnd.get() as isize`.
+  2. **LibVLC `set_hwnd` Hook:**
+     - Extended `VlcCmd::SetWindow(isize)` to both Linux (`set_xwindow`) and Windows (`player.set_hwnd(hwnd as *mut std::ffi::c_void)`).
+     - Bound the native HWND handle inside the VLC playback worker thread before starting playback, ensuring video renders seamlessly inside the application container.
+* **Status:** `RESOLVED` (v0.6.35)
+
+---
+
+### 72. iHeartRadio HLS Manifest Failure & Setup Restore Remote Selection
+* **Symptom:**
+  - iHeartRadio live audio stations failed to play with `HLS error: manifestLoadError`.
+  - In the Initial Setup wizard (`/setup`), selecting "Restore from cloud remote backup" defaulted automatically to the first remote in the config (e.g., `drivemine`) without allowing the user to select which remote contained the backup.
+* **Root Cause:**
+  1. **Custom HLS Loader Incompatibility:**
+     - `AudioMiniPlayer.tsx` registered a custom `TauriHlsLoader` that intercepted HLS chunk requests via Tauri IPC. The loader omitted required metadata fields (`loading`, `code`, `url`) in stats objects expected by modern `hls.js`, triggering fatal `manifestLoadError`.
+     - Furthermore, iHeartRadio stations provide direct Shoutcast AAC streams (`https://stream.revma.ihrhls.com/zc...`) with CORS headers (`Access-Control-Allow-Origin: *`) that play natively in HTML5 `<audio>` without HLS manifest parsing overhead.
+  2. **Missing Remote Selector in Setup Wizard:**
+     - `RestoreStep.tsx` hardcoded `remotes[0]?.name` when configuring the backup restore target.
+* **Fix:**
+  1. **Native Direct Shoutcast Audio Stream Priority (`stream_ingest.rs` & `AudioMiniPlayer.tsx`):**
+     - In `stream_ingest.rs`, prioritized direct continuous AAC audio streams (`secure_shoutcast_stream` -> `shoutcast_stream`) over chunked HLS manifests.
+     - In `AudioMiniPlayer.tsx`, removed `TauriHlsLoader`, added automated stripping of `/hls.m3u8` to native direct AAC stream, and added instant fallback to direct AAC playback on any HLS error.
+  2. **Multi-Remote Selection in Setup Wizard (`RestoreStep.tsx` & `RemoteBrowser.tsx`):**
+     - Added an interactive remote dropdown in `RestoreStep.tsx` when multiple remotes exist in `rclone.conf`.
+     - Added `availableRemotes` prop and switcher in `RemoteBrowser.tsx` so users can change remotes directly within the file picker modal.
+* **Status:** `RESOLVED` (v0.6.35)
+
+---
+*Document updated: 27 September 2026 — v0.6.35*
+
 
 
 

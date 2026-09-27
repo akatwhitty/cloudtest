@@ -1,13 +1,13 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::process::{Child, Command};
+use std::process::Child;
 use std::sync::{mpsc, Mutex};
 use std::thread;
 use std::time::Duration;
-use tokio::process::Command as TokioCommand;
 use tauri::{AppHandle, Emitter, Manager, State};
 use vlc::MediaPlayerAudioEx;
+use crate::process_ext::{std_command, tokio_command};
 
 /// Track descriptions surfaced to the UI. `id` is a libVLC track id, not an
 /// ffprobe stream index — libVLC ids are what `libvlc_audio_set_track` and
@@ -67,6 +67,8 @@ enum VlcCmd {
     QueryTracks(mpsc::Sender<VlcTrackList>),
     #[cfg(target_os = "linux")]
     SetWindow(u32), // X11 drawable XID
+    #[cfg(target_os = "windows")]
+    SetWindow(isize), // Win32 HWND
     Shutdown,
 }
 
@@ -151,7 +153,7 @@ impl VlcManager {
             serde_json::json!({ "state": "starting", "message": msg }),
         );
 
-        let mut cmd = Command::new(&rclone);
+        let mut cmd = std_command(&rclone);
         cmd.arg("serve").arg("http");
         if let Some(cfg) = crate::commands::rclone_sync::resolve_config_arg(config_path) {
             cmd.args(["--config", &cfg]);
@@ -396,6 +398,10 @@ fn vlc_thread(rx: mpsc::Receiver<VlcCmd>, app: AppHandle) {
             Ok(VlcCmd::SetWindow(xid)) => {
                 player.set_xwindow(xid);
             }
+            #[cfg(target_os = "windows")]
+            Ok(VlcCmd::SetWindow(hwnd)) => {
+                player.set_hwnd(hwnd as *mut std::ffi::c_void);
+            }
 
             Ok(VlcCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -612,6 +618,18 @@ fn get_window_xid(app: &AppHandle) -> Option<u32> {
     }
 }
 
+/// Extract the Win32 window HWND from the Tauri main window (Windows only).
+#[cfg(target_os = "windows")]
+fn get_window_hwnd(app: &AppHandle) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let window = app.get_webview_window("main")?;
+    let handle = window.window_handle().ok()?;
+    match handle.as_raw() {
+        RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+        _ => None,
+    }
+}
+
 // ── Tauri commands ────────────────────────────────────────────────────────────
 
 /// Resolve stream source (FUSE mount → local path, or rclone serve http → URL)
@@ -625,9 +643,11 @@ pub async fn open_media(
     file_path: String,   // relative path within remote_root
     start_ms: i64,       // resume position in milliseconds
 ) -> Result<(), String> {
-    // Get window XID before any async work
+    // Get window ID before any async work
     #[cfg(target_os = "linux")]
-    let xid = get_window_xid(&app);
+    let window_id = get_window_xid(&app);
+    #[cfg(target_os = "windows")]
+    let window_id = get_window_hwnd(&app);
 
     // Build full relative path from remote root + file path
     let (remote_name, root_sub_path) = parse_remote_root(&remote_root);
@@ -648,10 +668,10 @@ pub async fn open_media(
         format!("http://127.0.0.1:{}/{}", port, encoded)
     };
 
-    // Tell VLC which X11 window to render into
-    #[cfg(target_os = "linux")]
-    if let Some(xid) = xid {
-        let _ = vlc.send(VlcCmd::SetWindow(xid));
+    // Tell VLC which window to render into
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    if let Some(id) = window_id {
+        let _ = vlc.send(VlcCmd::SetWindow(id));
     }
 
     if !vlc.send(VlcCmd::Open { url, start_ms }) {
@@ -672,11 +692,13 @@ pub async fn open_local_media(
     start_ms: i64,
 ) -> Result<(), String> {
     #[cfg(target_os = "linux")]
-    let xid = get_window_xid(&app);
+    let window_id = get_window_xid(&app);
+    #[cfg(target_os = "windows")]
+    let window_id = get_window_hwnd(&app);
 
-    #[cfg(target_os = "linux")]
-    if let Some(xid) = xid {
-        let _ = vlc.send(VlcCmd::SetWindow(xid));
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    if let Some(id) = window_id {
+        let _ = vlc.send(VlcCmd::SetWindow(id));
     }
 
     if !vlc.send(VlcCmd::Open {
@@ -943,7 +965,7 @@ pub async fn download_book_to_temp(
 
     let rclone = rclone_binary(&app);
 
-    let mut cmd = TokioCommand::new(&rclone);
+    let mut cmd = tokio_command(&rclone);
     cmd.arg("copyto");
     if let Some(cfg) = crate::commands::rclone_sync::resolve_config_arg(&config_path) {
         cmd.args(["--config", &cfg]);
@@ -984,7 +1006,7 @@ pub fn cleanup_book_temp(session_id: String) {
 pub async fn get_media_info(file_url: String) -> Result<serde_json::Value, String> {
     // ffprobe against a remote stream can stall indefinitely — cap probe window to 1800ms
     // and limit analyzeduration/probesize to keep stream inspection instantaneous.
-    let probe_future = TokioCommand::new("ffprobe")
+    let probe_future = tokio_command("ffprobe")
         .args([
             "-v",
             "error",
@@ -1027,7 +1049,7 @@ pub struct AudioChapter {
 
 #[tauri::command]
 pub async fn get_audio_chapters(file_url: String) -> Result<Vec<AudioChapter>, String> {
-    let probe_future = TokioCommand::new("ffprobe")
+    let probe_future = tokio_command("ffprobe")
         .args([
             "-v",
             "error",
@@ -1096,7 +1118,7 @@ pub async fn detect_audio_silences(
     let db = noise_db.unwrap_or(-30.0);
     let filter = format!("silencedetect=noise={}dB:d={}", db, dur);
 
-    let child = TokioCommand::new("ffmpeg")
+    let child = tokio_command("ffmpeg")
         .args([
             "-i",
             &file_url,
@@ -1232,7 +1254,7 @@ pub async fn convert_audiobook_m4b_local(
 
     args.extend(["-f".into(), "ipod".into(), "-y".into(), out_path.clone()]);
 
-    let output = TokioCommand::new("ffmpeg")
+    let output = tokio_command("ffmpeg")
         .args(&args)
         .output()
         .await

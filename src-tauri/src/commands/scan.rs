@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use tokio::process::Command as TokioCommand;
+use crate::process_ext::tokio_command;
 use std::path::PathBuf;
 use tauri::{AppHandle, Emitter};
 use tauri::Manager;
@@ -69,7 +69,7 @@ pub async fn scan_library_files(
 
     // A recursive lsjson over a large remote can take minutes — keep it off
     // the async runtime so other commands stay responsive.
-    let mut cmd = TokioCommand::new(&rclone);
+    let mut cmd = tokio_command(&rclone);
     cmd.arg("lsjson");
     if !config_path.is_empty() && std::path::Path::new(&config_path).exists() {
         cmd.args(["--config", &config_path]);

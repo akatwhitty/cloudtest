@@ -1949,7 +1949,12 @@ export function SettingsPage() {
           initialPath={backupFolder}
           fileMode={showBackupBrowser === "file"}
           fileFilter={/\.json(\.gz)?$/i}
-          selectLabel={showBackupBrowser === "file" ? "Use this folder" : "Use this folder"}
+          availableRemotes={remotes}
+          onRemoteChange={(newRemote) => {
+            const found = remotes.find((r) => r.name === newRemote);
+            if (found) setBackupFolder(`${found.name}:`);
+          }}
+          selectLabel="Use this folder"
           onSelect={(picked) => {
             const mode = showBackupBrowser;
             setShowBackupBrowser(null);
@@ -1970,6 +1975,21 @@ export function SettingsPage() {
           remoteType={activeRemoteObj.type}
           rcloneConfigPath={rcloneConfigPath}
           initialPath={browserTargetPath}
+          availableRemotes={remotes}
+          onRemoteChange={(newRemote) => {
+            const found = remotes.find((r) => r.name === newRemote);
+            if (found && showBrowserFor) {
+              if (showBrowserFor.mode === "new" && newLib) {
+                const updated = [...newLib.remotePaths];
+                updated[showBrowserFor.pathIndex] = `${found.name}:`;
+                setNewLib({ ...newLib, remotePaths: updated });
+              } else if (showBrowserFor.mode === "edit" && editingLib) {
+                const updated = [...editingLib.remotePaths];
+                updated[showBrowserFor.pathIndex] = `${found.name}:`;
+                setEditingLib({ ...editingLib, remotePaths: updated });
+              }
+            }
+          }}
           onSelect={(selectedPath: string) => {
             if (showBrowserFor.mode === "new" && newLib) {
               const updated = [...newLib.remotePaths];

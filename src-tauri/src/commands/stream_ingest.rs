@@ -2,7 +2,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 use std::sync::Mutex;
-use tokio::process::Command as TokioCommand;
+use crate::process_ext::tokio_command;
 use log::{info, warn};
 
 static SPORTS_CACHE: Mutex<Option<(Instant, serde_json::Value)>> = Mutex::new(None);
@@ -530,7 +530,7 @@ resolve(id, ep).catch(err => {
 });
 "#;
 
-    let output = TokioCommand::new("node")
+    let output = tokio_command("node")
         .arg("-e")
         .arg(script)
         .arg(ani_id)
@@ -613,7 +613,7 @@ async fn extract_pornhub(url: &str, client: &reqwest::Client) -> Result<WebStrea
 
     // 1. Try yt-dlp first if available (fastest and most resilient)
     if let Some(bin) = crate::commands::download::find_yt_dlp_binary() {
-        if let Ok(output) = TokioCommand::new(&bin)
+        if let Ok(output) = tokio_command(&bin)
             .arg("-g")
             .arg(url)
             .output()
@@ -1230,7 +1230,7 @@ pub async fn fetch_web_stream_info(url: String) -> Result<WebStreamInfo, String>
         let (clean_title, year) = clean_scraped_title(&trimmed);
         let mut direct_url = None;
         if let Some(bin) = crate::commands::download::find_yt_dlp_binary() {
-            if let Ok(output) = TokioCommand::new(&bin)
+            if let Ok(output) = tokio_command(&bin)
                 .arg("-g")
                 .arg("-f")
                 .arg("best[ext=mp4]/best")
@@ -2744,7 +2744,7 @@ pub async fn resolve_web_stream_url(url: String) -> Result<String, String> {
     if trimmed.contains("youtube.com") || trimmed.contains("youtu.be") {
         info!(target: "stream", "Resolving YouTube watch URL via yt-dlp: {}", trimmed);
         if let Some(bin) = crate::commands::download::find_yt_dlp_binary() {
-            if let Ok(output) = TokioCommand::new(&bin)
+            if let Ok(output) = tokio_command(&bin)
                 .arg("-g")
                 .arg("-f")
                 .arg("best[ext=mp4]/best")
@@ -2811,9 +2811,10 @@ pub async fn search_iheart_radio(query: Option<String>) -> Result<SiteDiscoveryF
             let desc = hit["description"].as_str().unwrap_or("").to_string();
             let title = if desc.is_empty() { name } else { format!("{} · {}", name, desc) };
             let logo = hit["logo"].as_str().map(|s: &str| s.to_string());
-            let stream_url = hit["streams"]["secure_hls_stream"].as_str()
-                .or_else(|| hit["streams"]["hls_stream"].as_str())
-                .or_else(|| hit["streams"]["shoutcast_stream"].as_str());
+            let stream_url = hit["streams"]["secure_shoutcast_stream"].as_str()
+                .or_else(|| hit["streams"]["shoutcast_stream"].as_str())
+                .or_else(|| hit["streams"]["secure_hls_stream"].as_str())
+                .or_else(|| hit["streams"]["hls_stream"].as_str());
 
             if let Some(s_url) = stream_url {
                 releases.push(DiscoveredRelease {

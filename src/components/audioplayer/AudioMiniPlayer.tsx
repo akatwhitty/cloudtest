@@ -7,7 +7,6 @@ import {
   Gauge, X, Trash2, Check, Edit3,
 } from "lucide-react";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
-import { fetch as tauriFetch } from "@tauri-apps/plugin-http";
 import Hls from "hls.js";
 import { useAppStore, type MediaItem, type AudioBookmark } from "../../store/appStore";
 import { useArtwork } from "../../lib/artwork";
@@ -23,50 +22,6 @@ export type AudioChapter = {
   title: string;
 };
 
-// Custom loader using Tauri HTTP plugin (runs in Rust reqwest, bypassing WebKitGTK CORS)
-class TauriHlsLoader extends (Hls.DefaultConfig.loader as any) {
-  load(context: any, _config: any, callbacks: any) {
-    const { url, responseType } = context;
-    tauriFetch(url, {
-      method: "GET",
-      headers: {
-        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
-        "Referer": "https://www.iheart.com/",
-      },
-    })
-      .then(async (resp) => {
-        if (!resp.ok) {
-          callbacks.onError({ code: resp.status, text: resp.statusText }, context, null);
-          return;
-        }
-        let data: any;
-        if (responseType === "arraybuffer") {
-          data = await resp.arrayBuffer();
-        } else {
-          data = await resp.text();
-        }
-        const response = {
-          url: resp.url || url,
-          data,
-        };
-        callbacks.onSuccess(
-          response,
-          {
-            trequest: performance.now(),
-            tfirst: performance.now(),
-            tload: performance.now(),
-            loaded: data.byteLength || data.length || 0,
-            total: data.byteLength || data.length || 0,
-          },
-          context,
-          null
-        );
-      })
-      .catch((err) => {
-        callbacks.onError({ code: 0, text: String(err) }, context, null);
-      });
-  }
-}
 
 type Props = {
   playlist: MediaItem[];
@@ -452,7 +407,14 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playTok
           Boolean(currentTrack?.sourceUrl?.includes("iheart")) ||
           Boolean(currentTrack?.remotePath?.includes("ihrhls"));
 
-        if (isIheartAudio && url.includes(".m3u8")) {
+        // If iHeart provides an .m3u8, direct AAC shoutcast stream is available by stripping /hls.m3u8
+        // which plays natively in HTML5 audio across all browsers without HLS chunking/manifest issues.
+        const effectiveUrl =
+          isIheartAudio && url.includes("/hls.m3u8")
+            ? url.replace(/\/hls\.m3u8.*$/i, "")
+            : url;
+
+        if (effectiveUrl.includes(".m3u8")) {
           if (hlsRef.current) {
             hlsRef.current.destroy();
             hlsRef.current = null;
@@ -461,11 +423,9 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playTok
             const hls = new Hls({
               enableWorker: false,
               lowLatencyMode: true,
-              pLoader: TauriHlsLoader as any,
-              fLoader: TauriHlsLoader as any,
             });
             hlsRef.current = hls;
-            hls.loadSource(url);
+            hls.loadSource(effectiveUrl);
             hls.attachMedia(audio);
             hls.on(Hls.Events.MANIFEST_PARSED, () => {
               if (mounted) {
@@ -489,8 +449,34 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playTok
             });
             hls.on(Hls.Events.ERROR, (_event, data) => {
               if (data.fatal) {
-                console.error("iHeart HLS fatal error:", data);
+                console.error("Audio HLS fatal error:", data);
                 if (mounted) {
+                  // If it was an iHeart stream, try fallback to direct stream
+                  if (isIheartAudio && url.includes("/hls.m3u8")) {
+                    console.log("HLS failed, falling back to direct AAC stream:", url.replace(/\/hls\.m3u8.*$/i, ""));
+                    hls.destroy();
+                    hlsRef.current = null;
+                    const directUrl = url.replace(/\/hls\.m3u8.*$/i, "");
+                    audio.src = directUrl;
+                    audio.volume = muted ? 0 : volume;
+                    audio.playbackRate = playbackSpeed;
+                    audio
+                      .play()
+                      .then(() => {
+                        if (mounted) {
+                          setPlaying(true);
+                          setLoading(false);
+                        }
+                      })
+                      .catch(() => {
+                        if (mounted) {
+                          setError(`HLS error: ${data.details}`);
+                          setLoading(false);
+                          setPlaying(false);
+                        }
+                      });
+                    return;
+                  }
                   setError(`HLS error: ${data.details}`);
                   setLoading(false);
                   setPlaying(false);
@@ -498,7 +484,7 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playTok
               }
             });
           } else if (audio.canPlayType("application/vnd.apple.mpegurl")) {
-            audio.src = url;
+            audio.src = effectiveUrl;
             audio.volume = muted ? 0 : volume;
             audio.playbackRate = playbackSpeed;
             audio
@@ -519,7 +505,7 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playTok
             hlsRef.current.destroy();
             hlsRef.current = null;
           }
-          audio.src = url;
+          audio.src = effectiveUrl;
           audio.volume = muted ? 0 : volume;
           audio.playbackRate = playbackSpeed;
 

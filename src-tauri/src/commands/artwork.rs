@@ -10,7 +10,7 @@
 
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Manager};
-use tokio::process::Command as TokioCommand;
+use crate::process_ext::tokio_command;
 
 use crate::commands::player::rclone_binary;
 
@@ -132,7 +132,7 @@ pub async fn cache_artwork(
         if let (Some(remote), Some(cfg)) = (&remote_mirror, &config_path) {
             let remote_path = format!("{}:.artwork/{}", remote, name);
             let rclone = rclone_binary(&app);
-            if let Ok(out) = TokioCommand::new(&rclone)
+            if let Ok(out) = tokio_command(&rclone)
                 .args(["cat", "--config", cfg, &remote_path])
                 .output()
                 .await
@@ -162,7 +162,7 @@ pub async fn cache_artwork(
         let remote_path = format!("{}:.artwork/{}", remote, name);
         tokio::spawn(async move {
             let rclone = rclone_binary(&app_bg);
-            let _ = TokioCommand::new(&rclone)
+            let _ = tokio_command(&rclone)
                 .args(["copyto", "--config", &cfg, &path_bg.to_string_lossy(), &remote_path])
                 .output()
                 .await;

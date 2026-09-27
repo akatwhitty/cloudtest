@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::process::Command;
+use crate::process_ext::std_command;
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_store::StoreExt;
 use std::time::Duration;
@@ -115,13 +115,13 @@ pub async fn start_google_oauth(
 
     // Now open browser safely
     #[cfg(target_os = "linux")]
-    Command::new("xdg-open").arg(&auth_url).spawn()
+    std_command("xdg-open").arg(&auth_url).spawn()
         .map_err(|e| format!("Failed to open browser: {}", e))?;
     #[cfg(target_os = "macos")]
-    Command::new("open").arg(&auth_url).spawn()
+    std_command("open").arg(&auth_url).spawn()
         .map_err(|e| format!("Failed to open browser: {}", e))?;
     #[cfg(target_os = "windows")]
-    Command::new("cmd").args(["/C", "start", &auth_url]).spawn()
+    std_command("cmd").args(["/C", "start", "", &auth_url]).spawn()
         .map_err(|e| format!("Failed to open browser: {}", e))?;
 
     Ok(())

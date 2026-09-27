@@ -16,7 +16,7 @@ use flate2::Compression;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use tauri::{AppHandle, Manager};
-use tokio::process::Command as TokioCommand;
+use crate::process_ext::{std_command, tokio_command};
 
 use crate::commands::player::rclone_binary;
 
@@ -89,7 +89,7 @@ pub async fn rclone_read_backup(
     let rclone = rclone_binary(&app);
     crate::log_info!(&app, "sync", "reading backup from {}", remote_path);
 
-    let mut cmd = TokioCommand::new(&rclone);
+    let mut cmd = tokio_command(&rclone);
     cmd.arg("cat");
     if let Some(cfg) = resolve_config_arg(&config_path) {
         cmd.args(["--config", &cfg]);
@@ -124,7 +124,7 @@ pub async fn rclone_read_bytes(
     remote_path: String,
 ) -> Result<Vec<u8>, String> {
     let rclone = rclone_binary(&app);
-    let mut cmd = TokioCommand::new(&rclone);
+    let mut cmd = tokio_command(&rclone);
     cmd.arg("cat");
     if let Some(cfg) = resolve_config_arg(&config_path) {
         cmd.args(["--config", &cfg]);
@@ -156,7 +156,7 @@ pub async fn rclone_mkdir(
     }
 
     let rclone = rclone_binary(&app);
-    let mut cmd = TokioCommand::new(&rclone);
+    let mut cmd = tokio_command(&rclone);
     cmd.arg("mkdir");
     if let Some(cfg) = resolve_config_arg(&config_path) {
         cmd.args(["--config", &cfg]);
@@ -186,7 +186,7 @@ pub async fn rclone_upload_file(
     let rclone = rclone_binary(&app);
     crate::log_info!(&app, "sync", "uploading local file {} to {}", local_path, remote_path);
 
-    let mut cmd = TokioCommand::new(&rclone);
+    let mut cmd = tokio_command(&rclone);
     cmd.arg("copyto");
     if let Some(cfg) = resolve_config_arg(&config_path) {
         cmd.args(["--config", &cfg]);
@@ -242,7 +242,7 @@ pub async fn rclone_upload_bytes(
         .await
         .map_err(|e| format!("Failed to write staging file: {}", e))?;
 
-    let mut cmd = TokioCommand::new(&rclone);
+    let mut cmd = tokio_command(&rclone);
     cmd.arg("copyto");
     if let Some(cfg) = resolve_config_arg(&config_path) {
         cmd.args(["--config", &cfg]);
@@ -396,21 +396,21 @@ pub async fn arweave_fetch_bytes(arweave_id: String) -> Result<Vec<u8>, String> 
 pub async fn open_external_url(url: String) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
-        std::process::Command::new("xdg-open")
+        std_command("xdg-open")
             .arg(&url)
             .spawn()
             .map_err(|e| format!("Failed to open URL via xdg-open: {}", e))?;
     }
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("rundll32")
+        std_command("rundll32")
             .args(["url.dll,FileProtocolHandler", &url])
             .spawn()
             .map_err(|e| format!("Failed to open URL: {}", e))?;
     }
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("open")
+        std_command("open")
             .arg(&url)
             .spawn()
             .map_err(|e| format!("Failed to open URL: {}", e))?;
@@ -448,7 +448,7 @@ pub async fn compress_photo_vault(file_path: String) -> Result<CompressedPhotoRe
         let scale_filter = format!(
             "scale='if(gt(iw,ih),min({max_dim},iw),-1)':'if(gt(iw,ih),-1,min({max_dim},ih))'"
         );
-        let output = std::process::Command::new("ffmpeg")
+        let output = std_command("ffmpeg")
             .args([
                 "-y",
                 "-i",
@@ -487,7 +487,7 @@ pub async fn compress_photo_vault(file_path: String) -> Result<CompressedPhotoRe
     }
 
     // Final aggressive fallback pass
-    let aggressive = std::process::Command::new("ffmpeg")
+    let aggressive = std_command("ffmpeg")
         .args([
             "-y",
             "-i",

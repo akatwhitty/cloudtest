@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use tokio::process::Command as TokioCommand;
+use crate::process_ext::tokio_command;
 use tauri::{AppHandle, Manager};
 
 /// Represents a single rclone remote parsed from the config file
@@ -102,7 +102,7 @@ pub async fn list_remote_path(
 ) -> Result<Vec<RcloneListItem>, String> {
     let rclone = rclone_binary(&app);
 
-    let mut cmd = TokioCommand::new(&rclone);
+    let mut cmd = tokio_command(&rclone);
     cmd.arg("lsjson");
     if !config_path.is_empty() && std::path::Path::new(&config_path).exists() {
         cmd.args(["--config", &config_path]);
@@ -156,7 +156,7 @@ pub async fn list_remote_path(
 pub async fn get_rclone_version(app: AppHandle) -> Result<String, String> {
     let rclone = rclone_binary(&app);
 
-    let output = TokioCommand::new(&rclone)
+    let output = tokio_command(&rclone)
         .arg("version")
         .output()
         .await
@@ -179,7 +179,7 @@ pub async fn rclone_create_crypt_remote(
     password2: Option<String>,
 ) -> Result<Vec<RcloneRemote>, String> {
     let rclone = rclone_binary(&app);
-    let mut cmd = TokioCommand::new(&rclone);
+    let mut cmd = tokio_command(&rclone);
     cmd.args([
         "config",
         "create",
@@ -233,7 +233,7 @@ pub async fn rclone_create_webdav_remote(
     pass: Option<String>,
 ) -> Result<Vec<RcloneRemote>, String> {
     let rclone = rclone_binary(&app);
-    let mut cmd = TokioCommand::new(&rclone);
+    let mut cmd = tokio_command(&rclone);
     let vendor_val = vendor.unwrap_or_else(|| "other".to_string());
     cmd.args([
         "config",
