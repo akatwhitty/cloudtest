@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { ArrowLeft, ChevronLeft, ChevronRight, ZoomIn, ZoomOut, Loader2 } from "lucide-react";
-import { invoke, convertFileSrc } from "@tauri-apps/api/core";
+import { invoke } from "@tauri-apps/api/core";
 import type { MediaItem } from "../../store/appStore";
 import { useAppStore } from "../../store/appStore";
 import { getDownloadedFilePath } from "../../lib/downloadManager";
@@ -27,7 +27,6 @@ export function PdfReaderPage() {
   const pdfRef = useRef<PDFDoc | null>(null);
   const sessionId = useRef(`pdf-${Date.now()}`);
 
-  const [streamUrl, setStreamUrl] = useState<string | null>(null);
   const [downloading, setDownloading] = useState(true);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -36,7 +35,7 @@ export function PdfReaderPage() {
   const [scale, setScale] = useState(1.2);
   const [rendering, setRendering] = useState(false);
 
-  // Check local copy first, otherwise download the PDF to a temp file
+  // Check local copy first, otherwise download the PDF to a temp file and read bytes
   useEffect(() => {
     if (!item) return;
 
@@ -50,28 +49,10 @@ export function PdfReaderPage() {
             sessionId: sessionId.current,
           });
         }
-        const assetUrl = convertFileSrc(localPath);
-        setStreamUrl(assetUrl);
         setDownloading(false);
-      } catch (e) {
-        console.error("Failed to load PDF:", e);
-        setError(String(e));
-        setDownloading(false);
-      }
-    })();
 
-    return () => {
-      invoke("cleanup_book_temp", { sessionId: sessionId.current }).catch(() => {});
-    };
-  }, [item?.id]);
-
-  // Load PDF
-  useEffect(() => {
-    if (!streamUrl) return;
-
-    pdfjsLib
-      .getDocument(streamUrl)
-      .promise.then((pdf) => {
+        const buffer = await invoke<ArrayBuffer>("read_binary_file", { filePath: localPath });
+        const pdf = await pdfjsLib.getDocument({ data: new Uint8Array(buffer) }).promise;
         pdfRef.current = pdf;
         setTotalPages(pdf.numPages);
 
@@ -80,12 +61,18 @@ export function PdfReaderPage() {
         const startPage = existing?.position ? Math.floor(existing.position) : 1;
         setCurrentPage(Math.min(startPage, pdf.numPages));
         setLoading(false);
-      })
-      .catch((e) => {
+      } catch (e) {
+        console.error("Failed to load PDF:", e);
         setError(String(e));
+        setDownloading(false);
         setLoading(false);
-      });
-  }, [streamUrl]);
+      }
+    })();
+
+    return () => {
+      invoke("cleanup_book_temp", { sessionId: sessionId.current }).catch(() => {});
+    };
+  }, [item?.id]);
 
   // Render page. pdf.js throws if two render tasks share a canvas, so the
   // previous task is cancelled before a new page or zoom level starts.

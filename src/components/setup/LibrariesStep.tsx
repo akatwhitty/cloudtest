@@ -77,7 +77,7 @@ function LibraryRow({
             type="text"
             value={lib.name}
             onChange={(e) => onUpdate({ name: e.target.value })}
-            className="flex-1 bg-transparent text-bright font-body font-semibold text-sm outline-none border-b border-transparent focus:border-accent transition-colors"
+            className="flex-1 bg-panel px-3 py-1.5 rounded-lg border border-border focus:border-accent text-bright font-body font-semibold text-sm outline-none transition-colors"
           />
           <button
             onClick={onRemove}

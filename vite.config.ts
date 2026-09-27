@@ -36,4 +36,13 @@ export default defineConfig(async () => ({
   optimizeDeps: {
     include: ['epubjs', 'pdfjs-dist'],
   },
+  test: {
+    exclude: [
+      "**/node_modules/**",
+      "**/dist/**",
+      "**/flatpak/**",
+      "**/.flatpak-builder/**",
+      "**/src-tauri/**",
+    ],
+  },
 }));

@@ -9,6 +9,16 @@
     "fs:default",
     "store:default",
     "shell:default",
-    "http:default"
+    {
+      "identifier": "http:default",
+      "allow": [
+        { "url": "*://*" },
+        { "url": "*://*/*" },
+        { "url": "https://*" },
+        { "url": "http://*" },
+        { "url": "https://*/**" },
+        { "url": "http://*/**" }
+      ]
+    }
   ]
 }

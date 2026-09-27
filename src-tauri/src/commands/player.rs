@@ -113,6 +113,7 @@ impl VlcManager {
         config_path: &str,
         remote_root: &str,
     ) -> Result<u16, String> {
+        let clean_remote_root = remote_root.trim_end_matches('/');
         // Hold the spawn lock across the whole check-then-spawn sequence so
         // concurrent callers reuse one daemon instead of racing to create two.
         let _guard = self.spawn_lock.lock().await;
@@ -122,7 +123,7 @@ impl VlcManager {
         //    otherwise its guard would be held across an await point.
         let existing_port = {
             let daemons = self.serve_daemons.lock().unwrap();
-            daemons.get(remote_root).map(|s| s.port)
+            daemons.get(clean_remote_root).map(|s| s.port)
         };
 
         if let Some(port) = existing_port {
@@ -130,7 +131,7 @@ impl VlcManager {
                 return Ok(port);
             }
             let mut daemons = self.serve_daemons.lock().unwrap();
-            if let Some(mut session) = daemons.remove(remote_root) {
+            if let Some(mut session) = daemons.remove(clean_remote_root) {
                 let _ = session.child.kill();
                 let _ = session.child.wait();
             }
@@ -140,7 +141,7 @@ impl VlcManager {
         let port = portpicker::pick_unused_port().ok_or("No available port")?;
         let rclone = rclone_binary(app);
 
-        let msg = if remote_root.starts_with('/') || !remote_root.contains(':') {
+        let msg = if clean_remote_root.starts_with('/') || !clean_remote_root.contains(':') {
             "Preparing local media stream…"
         } else {
             "Connecting to remote…"
@@ -152,8 +153,8 @@ impl VlcManager {
 
         let mut cmd = Command::new(&rclone);
         cmd.arg("serve").arg("http");
-        if !config_path.is_empty() && std::path::Path::new(config_path).exists() {
-            cmd.args(["--config", config_path]);
+        if let Some(cfg) = crate::commands::rclone_sync::resolve_config_arg(config_path) {
+            cmd.args(["--config", &cfg]);
         }
         cmd.args([
             "--addr",
@@ -161,35 +162,14 @@ impl VlcManager {
             "--read-only",
             "--no-checksum",
             "--copy-links",
-            // Production VFS cache and read-ahead buffers for instant scrubbing & stutter-free cloud streaming
-            "--vfs-cache-mode",
-            "full",
-            "--vfs-read-chunk-size",
-            "8M",
-            "--vfs-read-chunk-size-limit",
-            "64M",
-            "--vfs-read-ahead",
-            "64M",
-            "--buffer-size",
-            "16M",
-            "--no-modtime",
-            "--dir-cache-time",
-            "72h",
-            "--vfs-cache-max-age",
-            "24h",
-            "--vfs-cache-max-size",
-            "10G",
-            // No --allow-origin: the stream is only ever consumed by
-            // <video>/<audio> src and by VLC, none of which need CORS.
-            // A wildcard would let any site the user visits read the whole
-            // remote over loopback.
-            remote_root,
+            // Clean streaming without heavy VFS disk cache overhead which stalls startup on encrypted cloud remotes
+            clean_remote_root,
         ]);
-        let child = cmd
+        let mut child = cmd
             .spawn()
             .map_err(|e| format!("Failed to start rclone serve: {}", e))?;
 
-        wait_for_port(port).await?;
+        wait_for_port_with_child(port, &mut child).await?;
 
         let _ = app.emit(
             "rclone:status",
@@ -198,7 +178,7 @@ impl VlcManager {
 
         {
             let mut daemons = self.serve_daemons.lock().unwrap();
-            daemons.insert(remote_root.to_string(), DaemonSession { port, child });
+            daemons.insert(clean_remote_root.to_string(), DaemonSession { port, child });
         }
 
         Ok(port)
@@ -305,6 +285,35 @@ fn vlc_thread(rx: mpsc::Receiver<VlcCmd>, app: AppHandle) {
 
                 match media {
                     Some(m) => {
+                        let lower_url = url.to_lowercase();
+                        unsafe {
+                            if lower_url.contains("phncdn.com") || lower_url.contains("pornhub.com") {
+                                if let Ok(opt1) = std::ffi::CString::new(":http-referrer=https://www.pornhub.com/") {
+                                    vlc::sys::libvlc_media_add_option(m.raw(), opt1.as_ptr());
+                                }
+                                if let Ok(opt2) = std::ffi::CString::new(":http-user-agent=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36") {
+                                    vlc::sys::libvlc_media_add_option(m.raw(), opt2.as_ptr());
+                                }
+                            } else if lower_url.contains("trafficdeposit.com") || lower_url.contains("sxyprn.com") {
+                                if let Ok(opt1) = std::ffi::CString::new(":http-referrer=https://www.sxyprn.com/") {
+                                    vlc::sys::libvlc_media_add_option(m.raw(), opt1.as_ptr());
+                                }
+                            } else if lower_url.contains("vidmoly.") {
+                                if let Ok(opt1) = std::ffi::CString::new(":http-referrer=https://vidmoly.biz/") {
+                                    vlc::sys::libvlc_media_add_option(m.raw(), opt1.as_ptr());
+                                }
+                            }
+
+                            if lower_url.contains(".m3u8") || lower_url.starts_with("http://") || lower_url.starts_with("https://") {
+                                if let Ok(opt) = std::ffi::CString::new(":network-caching=2000") {
+                                    vlc::sys::libvlc_media_add_option(m.raw(), opt.as_ptr());
+                                }
+                                if let Ok(opt) = std::ffi::CString::new(":http-user-agent=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36") {
+                                    vlc::sys::libvlc_media_add_option(m.raw(), opt.as_ptr());
+                                }
+                            }
+                        }
+
                         player.set_media(&m);
                         #[cfg(target_os = "linux")]
                         unsafe {
@@ -554,11 +563,33 @@ pub async fn is_port_open(port: u16) -> bool {
 }
 
 /// Poll until the TCP port is accepting connections (rclone serve http is ready).
+#[allow(dead_code)]
 pub async fn wait_for_port(port: u16) -> Result<(), String> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + Duration::from_secs(25);
     while std::time::Instant::now() < deadline {
         if is_port_open(port).await {
             return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Err(format!(
+        "Timed out waiting for rclone serve on port {}",
+        port
+    ))
+}
+
+/// Poll until the TCP port is accepting connections or child process exits.
+pub async fn wait_for_port_with_child(port: u16, child: &mut Child) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(25);
+    while std::time::Instant::now() < deadline {
+        if is_port_open(port).await {
+            return Ok(());
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!(
+                "rclone serve process exited prematurely with status: {:?}",
+                status
+            ));
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -848,7 +879,7 @@ pub async fn stop_all_sessions(vlc: State<'_, VlcManager>) -> Result<(), String>
 fn sanitize_path_component(raw: &str) -> Option<String> {
     let cleaned: String = raw
         .chars()
-        .filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ' '))
+        .filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ' ' | ',' | '(' | ')' | '[' | ']'))
         .collect();
     let cleaned = cleaned.trim_matches(['.', ' ']).to_string();
     if cleaned.is_empty() {
@@ -869,6 +900,19 @@ fn sanitize_session_id(raw: &str) -> Option<String> {
     } else {
         Some(cleaned)
     }
+}
+
+/// Read a local file directly into memory as a binary IPC response.
+#[tauri::command]
+pub async fn read_binary_file(file_path: String) -> Result<tauri::ipc::Response, String> {
+    let path = std::path::Path::new(&file_path);
+    if !path.exists() {
+        return Err(format!("File does not exist: {}", file_path));
+    }
+    let bytes = tokio::fs::read(path)
+        .await
+        .map_err(|e| format!("Failed to read file {}: {}", file_path, e))?;
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 #[tauri::command]
@@ -893,16 +937,22 @@ pub async fn download_book_to_temp(
         .map_err(|e| format!("Failed to create temp dir: {}", e))?;
 
     let local_path = temp_dir.join(&filename);
+    if local_path.exists() && local_path.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+        return Ok(local_path.to_string_lossy().into_owned());
+    }
+
     let rclone = rclone_binary(&app);
 
-    let output = TokioCommand::new(&rclone)
-        .args([
-            "copyto",
-            "--config",
-            &config_path,
-            &remote_path,
-            local_path.to_str().unwrap_or(""),
-        ])
+    let mut cmd = TokioCommand::new(&rclone);
+    cmd.arg("copyto");
+    if let Some(cfg) = crate::commands::rclone_sync::resolve_config_arg(&config_path) {
+        cmd.args(["--config", &cfg]);
+    }
+    cmd.args([
+        &remote_path,
+        local_path.to_str().unwrap_or(""),
+    ]);
+    let output = cmd
         .output()
         .await
         .map_err(|e| format!("rclone copyto failed: {}", e))?;
@@ -965,6 +1015,237 @@ pub async fn get_media_info(file_url: String) -> Result<serde_json::Value, Strin
         }
         _ => Ok(serde_json::json!({ "streams": [] })),
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioChapter {
+    pub id: i64,
+    pub start: f64,
+    pub end: f64,
+    pub title: String,
+}
+
+#[tauri::command]
+pub async fn get_audio_chapters(file_url: String) -> Result<Vec<AudioChapter>, String> {
+    let probe_future = TokioCommand::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-print_format",
+            "json",
+            "-show_chapters",
+            &file_url,
+        ])
+        .output();
+
+    let output = match tokio::time::timeout(Duration::from_secs(8), probe_future).await {
+        Ok(res) => res,
+        Err(_) => return Ok(Vec::new()),
+    };
+
+    match output {
+        Ok(o) if o.status.success() => {
+            let stdout = String::from_utf8_lossy(&o.stdout);
+            let val: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_default();
+            let mut chapters = Vec::new();
+
+            if let Some(list) = val.get("chapters").and_then(|v| v.as_array()) {
+                for (idx, ch) in list.iter().enumerate() {
+                    let id = ch.get("id").and_then(|v| v.as_i64()).unwrap_or(idx as i64);
+                    let start = ch
+                        .get("start_time")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .or_else(|| ch.get("start").and_then(|v| v.as_f64()))
+                        .unwrap_or(0.0);
+                    let end = ch
+                        .get("end_time")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .or_else(|| ch.get("end").and_then(|v| v.as_f64()))
+                        .unwrap_or(0.0);
+
+                    let title = ch
+                        .get("tags")
+                        .and_then(|t| t.get("title"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&format!("Chapter {}", idx + 1))
+                        .to_string();
+
+                    chapters.push(AudioChapter {
+                        id,
+                        start,
+                        end,
+                        title,
+                    });
+                }
+            }
+            Ok(chapters)
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
+#[tauri::command]
+pub async fn detect_audio_silences(
+    file_url: String,
+    min_duration_sec: Option<f64>,
+    noise_db: Option<f64>,
+) -> Result<Vec<f64>, String> {
+    let dur = min_duration_sec.unwrap_or(1.5);
+    let db = noise_db.unwrap_or(-30.0);
+    let filter = format!("silencedetect=noise={}dB:d={}", db, dur);
+
+    let child = TokioCommand::new("ffmpeg")
+        .args([
+            "-i",
+            &file_url,
+            "-af",
+            &filter,
+            "-f",
+            "null",
+            "-",
+        ])
+        .output();
+
+    let output = match tokio::time::timeout(Duration::from_secs(60), child).await {
+        Ok(res) => res.map_err(|e| format!("Failed to run ffmpeg: {}", e))?,
+        Err(_) => return Err("Silence detection timed out".to_string()),
+    };
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut silences = Vec::new();
+    let re = regex::Regex::new(r"silence_end:\s*([0-9.]+)").map_err(|e| e.to_string())?;
+
+    for cap in re.captures_iter(&stderr) {
+        if let Some(m) = cap.get(1) {
+            if let Ok(sec) = m.as_str().parse::<f64>() {
+                silences.push(sec);
+            }
+        }
+    }
+
+    Ok(silences)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChapterInput {
+    pub start: f64,
+    pub end: f64,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalAudiobookConvertRequest {
+    pub input_files: Vec<String>,
+    pub chapters: Vec<ChapterInput>,
+    pub output_path: String,
+    pub title: String,
+    pub author: Option<String>,
+    pub cover_image: Option<String>,
+}
+
+#[tauri::command]
+pub async fn convert_audiobook_m4b_local(
+    req: LocalAudiobookConvertRequest,
+) -> Result<String, String> {
+    if req.input_files.is_empty() {
+        return Err("No input files provided".to_string());
+    }
+
+    let temp_dir = std::env::temp_dir().join(format!("rcloneflix_m4b_{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()));
+    std::fs::create_dir_all(&temp_dir).map_err(|e| format!("Failed to create temp dir: {}", e))?;
+
+    // 1. Generate FFMETADATA file
+    let mut metadata_content = String::from(";FFMETADATA1\n");
+    metadata_content.push_str(&format!("title={}\n", req.title));
+    metadata_content.push_str(&format!("album={}\n", req.title));
+    if let Some(auth) = &req.author {
+        metadata_content.push_str(&format!("artist={}\n", auth));
+        metadata_content.push_str(&format!("album_artist={}\n", auth));
+    }
+
+    for ch in &req.chapters {
+        let start_ms = (ch.start * 1000.0).round() as i64;
+        let end_ms = (ch.end * 1000.0).round() as i64;
+        metadata_content.push_str("\n[CHAPTER]\nTIMEBASE=1/1000\n");
+        metadata_content.push_str(&format!("START={}\n", start_ms));
+        metadata_content.push_str(&format!("END={}\n", end_ms));
+        metadata_content.push_str(&format!("title={}\n", ch.title));
+    }
+
+    let metadata_path = temp_dir.join("metadata.txt");
+    std::fs::write(&metadata_path, metadata_content)
+        .map_err(|e| format!("Failed to write metadata file: {}", e))?;
+
+    let mut args: Vec<String> = Vec::new();
+    args.extend(["-protocol_whitelist".into(), "file,http,https,tcp,tls,crypto,data".into()]);
+
+    // 2. Concat list or single input
+    let concat_file = temp_dir.join("concat.txt");
+    if req.input_files.len() > 1 {
+        let mut concat_content = String::new();
+        for file in &req.input_files {
+            let escaped = file.replace('\'', "'\\''");
+            concat_content.push_str(&format!("file '{}'\n", escaped));
+        }
+        std::fs::write(&concat_file, concat_content)
+            .map_err(|e| format!("Failed to write concat file: {}", e))?;
+
+        args.extend(["-f".into(), "concat".into(), "-safe".into(), "0".into(), "-i".into(), concat_file.to_string_lossy().into()]);
+    } else {
+        args.extend(["-i".into(), req.input_files[0].clone()]);
+    }
+
+    args.extend(["-i".into(), metadata_path.to_string_lossy().into()]);
+
+    let has_cover = req.cover_image.as_ref().map(|c| !c.trim().is_empty()).unwrap_or(false);
+    if has_cover {
+        args.extend(["-i".into(), req.cover_image.clone().unwrap()]);
+        args.extend([
+            "-map".into(), "0:a".into(),
+            "-map".into(), "2:v".into(),
+            "-map_metadata".into(), "1".into(),
+            "-c:a".into(), "aac".into(),
+            "-b:a".into(), "64k".into(),
+            "-c:v".into(), "copy".into(),
+            "-disposition:v:0".into(), "attached_pic".into(),
+        ]);
+    } else {
+        args.extend([
+            "-map".into(), "0:a".into(),
+            "-map_metadata".into(), "1".into(),
+            "-c:a".into(), "aac".into(),
+            "-b:a".into(), "64k".into(),
+        ]);
+    }
+
+    // Ensure output ends with .m4b
+    let mut out_path = req.output_path.clone();
+    if !out_path.to_lowercase().ends_with(".m4b") {
+        out_path = format!("{}.m4b", out_path);
+    }
+
+    if let Some(parent) = std::path::Path::new(&out_path).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+
+    args.extend(["-f".into(), "ipod".into(), "-y".into(), out_path.clone()]);
+
+    let output = TokioCommand::new("ffmpeg")
+        .args(&args)
+        .output()
+        .await
+        .map_err(|e| format!("Failed to launch ffmpeg: {}", e))?;
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("FFmpeg failed: {}", err));
+    }
+
+    Ok(out_path)
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────

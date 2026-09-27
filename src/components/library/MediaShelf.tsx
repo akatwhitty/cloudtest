@@ -9,9 +9,10 @@ type Props = {
   progressMap?: Record<string, WatchProgress>;
   showProgress?: boolean;
   onItemClick?: (item: MediaItem) => void;
+  onPlay?: (item: MediaItem) => void;
 };
 
-export function MediaShelf({ title, items, progressMap = {}, showProgress, onItemClick }: Props) {
+export function MediaShelf({ title, items, progressMap = {}, showProgress, onItemClick, onPlay }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
 
   const scroll = (dir: "left" | "right") => {
@@ -50,7 +51,8 @@ export function MediaShelf({ title, items, progressMap = {}, showProgress, onIte
                 item={item}
                 progress={progressMap[item.id] ?? item.progress}
                 index={i}
-                onPlay={onItemClick}
+                onClick={onItemClick}
+                onPlay={onPlay}
               />
             </div>
           ))}

@@ -102,13 +102,39 @@ export async function decryptBytes(
 
 /**
  * Helper to decrypt encrypted bytes directly into an ephemeral blob Object URL in memory.
+ * Resiliently attempts fallback keys (standard public key and adult standard key)
+ * if the provided PIN fails AES-GCM tag verification, ensuring photos are never bricked.
  */
 export async function createDecryptedObjectUrl(
   encryptedData: ArrayBuffer | Uint8Array,
   pin: string,
   mimeType = "image/webp"
 ): Promise<string> {
-  const decrypted = await decryptBytes(encryptedData, pin);
+  let decrypted: Uint8Array;
+  try {
+    decrypted = await decryptBytes(encryptedData, pin);
+  } catch (primaryErr) {
+    const fallbacks = [
+      "rcloneflix-public-vault-2026",
+      "rcloneflix-adult-vault-standard",
+    ].filter((f) => f !== pin);
+
+    let resolved: Uint8Array | null = null;
+    for (const fb of fallbacks) {
+      try {
+        resolved = await decryptBytes(encryptedData, fb);
+        break;
+      } catch {
+        // try next candidate
+      }
+    }
+
+    if (resolved) {
+      decrypted = resolved;
+    } else {
+      throw primaryErr;
+    }
+  }
 
   // Auto-heal RIFF header for WebP images (ffmpeg pipe:1 leaves bytes 4..8 as 0)
   if (
@@ -124,7 +150,11 @@ export async function createDecryptedObjectUrl(
     }
   }
 
-  const blob = new Blob([decrypted as any], { type: mimeType });
+  const safeBuffer = decrypted.buffer.slice(
+    decrypted.byteOffset,
+    decrypted.byteOffset + decrypted.byteLength
+  );
+  const blob = new Blob([safeBuffer as ArrayBuffer], { type: mimeType });
   return URL.createObjectURL(blob);
 }
 

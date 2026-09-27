@@ -163,7 +163,7 @@ export function PlaylistsPage() {
                   onChange={(e) => setNewName(e.target.value)}
                   placeholder="e.g. Summer Roadtrip, Weekend Movies"
                   autoFocus
-                  className="w-full px-3 py-2 text-sm rounded-xl bg-white/5 border border-white/15 text-white placeholder-white/40 focus:outline-none focus:border-accent"
+                  className="w-full px-3 py-2 text-sm rounded-xl bg-panel border border-border text-white placeholder-white/40 focus:outline-none focus:border-accent"
                 />
               </div>
 
@@ -176,7 +176,7 @@ export function PlaylistsPage() {
                   value={newDesc}
                   onChange={(e) => setNewDesc(e.target.value)}
                   placeholder="A short note about this playlist…"
-                  className="w-full px-3 py-2 text-sm rounded-xl bg-white/5 border border-white/15 text-white placeholder-white/40 focus:outline-none focus:border-accent"
+                  className="w-full px-3 py-2 text-sm rounded-xl bg-panel border border-border text-white placeholder-white/40 focus:outline-none focus:border-accent"
                 />
               </div>
 

@@ -18,8 +18,11 @@ import {
   type PlaybackSettings,
   type WatchProgress,
   type Playlist,
+  type IptvConfig,
+  type AudioBookmark,
 } from "../store/appStore";
 import { log } from "./log";
+import { getUserBookmarks, type SiteBookmark } from "./siteBookmarks";
 import {
   persistItems,
   persistProgress,
@@ -40,11 +43,14 @@ export type BackupPayload = {
     tmdbApiKey: string;
     thePornDbApiKey: string;
     rcloneConfigContent: string;
+    iptvConfig?: IptvConfig;
+    siteBookmarks?: SiteBookmark[];
   };
   mediaItems: Record<string, MediaItem>;
   watchProgress: Record<string, WatchProgress>;
   playlists?: Record<string, Playlist>;
   favorites?: Record<string, number>;
+  audioBookmarks?: Record<string, AudioBookmark[]>;
 };
 
 export function backupPathFor(remoteFolder: string): string {
@@ -78,11 +84,14 @@ export async function backupToRemote(remoteFolder: string): Promise<number> {
       tmdbApiKey: s.tmdbApiKey,
       thePornDbApiKey: s.thePornDbApiKey,
       rcloneConfigContent: s.rcloneConfigContent,
+      iptvConfig: s.iptvConfig,
+      siteBookmarks: getUserBookmarks(),
     },
     mediaItems: s.mediaItems,
     watchProgress: s.watchProgress,
     playlists: s.playlists,
     favorites: s.favorites,
+    audioBookmarks: s.audioBookmarks,
   };
 
   s.setSyncState({ syncing: true, error: undefined });
@@ -150,6 +159,19 @@ export async function restoreFromRemote(
     if (settings.thePornDbApiKey) s.setThePornDbApiKey(settings.thePornDbApiKey);
     if (settings.rcloneConfigContent) s.setRcloneConfigContent(settings.rcloneConfigContent);
     if (settings.playback) s.setPlaybackSettings(settings.playback);
+    if (settings.iptvConfig) s.setIptvConfig(settings.iptvConfig);
+    if (settings.siteBookmarks && Array.isArray(settings.siteBookmarks) && settings.siteBookmarks.length > 0) {
+      try {
+        const currentBms = getUserBookmarks();
+        const existingUrls = new Set(currentBms.map((b) => b.url.toLowerCase()));
+        const toAdd = settings.siteBookmarks.filter((b) => !existingUrls.has(b.url.toLowerCase()));
+        if (toAdd.length > 0) {
+          localStorage.setItem("rcloneflix_site_bookmarks_v1", JSON.stringify([...currentBms, ...toAdd]));
+        }
+      } catch (err) {
+        log.warn("sync", `failed restoring site bookmarks: ${err}`);
+      }
+    }
 
     let librariesRestored = 0;
     if (settings.libraries?.length) {
@@ -219,6 +241,19 @@ export async function restoreFromRemote(
     }
     if (favsToPersist.length) {
       await persistFavorites(favsToPersist).catch(() => {});
+    }
+
+    // Audio Bookmarks: merge bookmarks by itemId
+    if (backup.audioBookmarks) {
+      const currentBms = useAppStore.getState().audioBookmarks || {};
+      const mergedBms: Record<string, AudioBookmark[]> = { ...currentBms };
+      for (const [itemId, bms] of Object.entries(backup.audioBookmarks)) {
+        const existing = mergedBms[itemId] || [];
+        const existingIds = new Set(existing.map((b) => b.id));
+        const newOnes = bms.filter((b) => !existingIds.has(b.id));
+        mergedBms[itemId] = [...existing, ...newOnes].sort((a, b) => a.timestamp - b.timestamp);
+      }
+      useAppStore.setState({ audioBookmarks: mergedBms });
     }
 
     useAppStore.getState().setSyncState({ syncing: false, lastSyncAt: Date.now() });

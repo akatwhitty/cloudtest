@@ -9,6 +9,10 @@ import {
   clearMusicAlbumCache,
   musicAlbumCache,
   fetchThePornDbMetadata,
+  fetchItunesBookOrAudiobookMetadata,
+  fetchOpenLibrary,
+  fetchBookOrAudiobookMetadata,
+  clearBookAlbumCache,
 } from "./scanner";
 
 const ROOTS = ["odrivecrypt:/Music"];
@@ -246,7 +250,8 @@ describe("Cinemeta metadata fetching", () => {
     const meta = await fetchCinemetaTv("Breaking Bad", 1, 1);
     expect(meta.showTitle).toBe("Breaking Bad");
     expect(meta.episodeTitle).toBe("Pilot");
-    expect(meta.posterUrl).toBe("https://episodes.metahub.space/tt0903747/1/1/w780.jpg");
+    expect(meta.posterUrl).toBe("https://images.metahub.space/poster/series.jpg");
+    expect(meta.thumbUrl).toBe("https://episodes.metahub.space/tt0903747/1/1/w780.jpg");
     expect(meta.showPosterUrl).toBe("https://images.metahub.space/poster/series.jpg");
     expect(meta.rating).toBe(7.7);
     expect(meta.metadataSource).toBe("cinemeta");
@@ -504,6 +509,167 @@ describe("ThePornDB metadata fetching", () => {
     expect(urlsCalled.length).toBe(2);
     expect(meta.title).toBe("Matching Scene");
     expect(meta.metadataId).toBe("scene-456");
+  });
+});
+
+describe("Book and Audiobook metadata fetching", () => {
+  const originalFetch = globalThis.fetch;
+
+  beforeEach(() => {
+    clearBookAlbumCache();
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    clearBookAlbumCache();
+  });
+
+  it("fetches audiobook metadata from iTunes and scales artwork to 600x600", async () => {
+    globalThis.fetch = vi.fn().mockImplementation(async (url: string) => {
+      if (url.includes("itunes.apple.com") && url.includes("media=audiobook")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            resultCount: 1,
+            results: [
+              {
+                collectionId: 987654321,
+                collectionName: "Dune",
+                artistName: "Frank Herbert",
+                artworkUrl100: "https://is1-ssl.mzstatic.com/image/thumb/Music/100x100bb.jpg",
+                releaseDate: "2007-05-29T07:00:00Z",
+                primaryGenreName: "Sci-Fi & Fantasy",
+                description: "Set on the desert planet Arrakis, <i>Dune</i> is an epic.",
+              },
+            ],
+          }),
+        } as Response;
+      }
+      return { ok: false, status: 404 } as Response;
+    });
+
+    const meta = await fetchItunesBookOrAudiobookMetadata("Dune", "Frank Herbert", "audiobooks");
+    expect(meta.title).toBe("Dune");
+    expect(meta.author).toBe("Frank Herbert");
+    expect(meta.album).toBe("Dune");
+    expect(meta.year).toBe(2007);
+    expect(meta.posterUrl).toBe("https://is1-ssl.mzstatic.com/image/thumb/Music/600x600bb.jpg");
+    expect(meta.genres).toEqual(["Sci-Fi & Fantasy"]);
+    expect(meta.overview).toBe("Set on the desert planet Arrakis, Dune is an epic.");
+    expect(meta.metadataSource).toBe("itunes");
+    expect(meta.metadataConfidence).toBe("high");
+  });
+
+  it("fetches eBook metadata from iTunes using media=ebook", async () => {
+    let requestedUrl = "";
+    globalThis.fetch = vi.fn().mockImplementation(async (url: string) => {
+      requestedUrl = url;
+      if (url.includes("media=ebook") && url.includes("entity=ebook")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            resultCount: 1,
+            results: [
+              {
+                trackId: 123456,
+                trackName: "Atomic Habits",
+                artistName: "James Clear",
+                artworkUrl100: "https://is1-ssl.mzstatic.com/thumb/100x100bb.jpg",
+                releaseDate: "2018-10-16T07:00:00Z",
+                genres: ["Self-Improvement", "Business"],
+                description: "An easy and proven way to build good habits.",
+              },
+            ],
+          }),
+        } as Response;
+      }
+      return { ok: false, status: 404 } as Response;
+    });
+
+    const meta = await fetchItunesBookOrAudiobookMetadata("Atomic Habits", "James Clear", "books");
+    expect(requestedUrl).toContain("media=ebook");
+    expect(requestedUrl).toContain("entity=ebook");
+    expect(meta.title).toBe("Atomic Habits");
+    expect(meta.author).toBe("James Clear");
+    expect(meta.year).toBe(2018);
+    expect(meta.genres).toEqual(["Self-Improvement", "Business"]);
+    expect(meta.posterUrl).toBe("https://is1-ssl.mzstatic.com/thumb/600x600bb.jpg");
+  });
+
+  it("fetches book metadata from OpenLibrary with fields optimization and mapped cover", async () => {
+    let capturedUrl = "";
+    globalThis.fetch = vi.fn().mockImplementation(async (url: string) => {
+      capturedUrl = url;
+      if (url.includes("openlibrary.org/search.json")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            docs: [
+              {
+                key: "/works/OL893414W",
+                title: "Dune",
+                author_name: ["Frank Herbert"],
+                first_publish_year: 1965,
+                cover_i: 11481354,
+                subject: ["Science fiction", "Fiction", "Arrakis"],
+                first_sentence: ["A Beginning is the time for taking the most delicate care."],
+              },
+            ],
+          }),
+        } as Response;
+      }
+      return { ok: false, status: 404 } as Response;
+    });
+
+    const meta = await fetchOpenLibrary("Dune", "Frank Herbert");
+    expect(capturedUrl).toContain("fields=key,title,author_name,first_publish_year,subject,cover_i,first_sentence");
+    expect(meta.title).toBe("Dune");
+    expect(meta.author).toBe("Frank Herbert");
+    expect(meta.year).toBe(1965);
+    expect(meta.posterUrl).toBe("https://covers.openlibrary.org/b/id/11481354-L.jpg");
+    expect(meta.overview).toBe("A Beginning is the time for taking the most delicate care.");
+    expect(meta.genres).toEqual(["Science fiction", "Arrakis"]);
+    expect(meta.metadataSource).toBe("openlibrary");
+  });
+
+  it("caches audiobook metadata in bookAlbumCache and reuses for subsequent chapters", async () => {
+    const fetchMock = vi.fn().mockImplementation(async (url: string) => {
+      if (url.includes("itunes.apple.com")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            resultCount: 1,
+            results: [
+              {
+                collectionId: 987654321,
+                collectionName: "The Way of Kings",
+                artistName: "Brandon Sanderson",
+                artworkUrl100: "https://is1-ssl.mzstatic.com/image/thumb/100x100bb.jpg",
+                releaseDate: "2010-08-31",
+              },
+            ],
+          }),
+        } as Response;
+      }
+      return { ok: false, status: 404 } as Response;
+    });
+    globalThis.fetch = fetchMock;
+
+    // First chapter queries iTunes
+    const ch1 = await fetchBookOrAudiobookMetadata("The Way of Kings", "Brandon Sanderson", "audiobooks");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(ch1.title).toBe("The Way of Kings");
+    expect(ch1.posterUrl).toBe("https://is1-ssl.mzstatic.com/image/thumb/600x600bb.jpg");
+
+    // Second chapter hits cache with 0 extra network calls
+    const ch2 = await fetchBookOrAudiobookMetadata("The Way of Kings", "Brandon Sanderson", "audiobooks");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(ch2.title).toBe("The Way of Kings");
+    expect(ch2.posterUrl).toBe("https://is1-ssl.mzstatic.com/image/thumb/600x600bb.jpg");
   });
 });
 

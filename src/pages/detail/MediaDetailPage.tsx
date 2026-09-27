@@ -1,12 +1,13 @@
 import { useState, useMemo } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { motion } from "framer-motion";
-import { ArrowLeft, Play, Star, Clock, Calendar, Tag, Wrench, Download, CheckCircle2, HardDrive } from "lucide-react";
+import { ArrowLeft, Play, Star, Clock, Calendar, Tag, Wrench, Download, CheckCircle2, HardDrive, Film, Tv } from "lucide-react";
 import {
   useAppStore,
   isLocalItem,
   getMediaItemDeduplicationKey,
   mergeMediaItems,
+  findAlbumAndTracksForTrack,
   type MediaItem,
 } from "../../store/appStore";
 import { FixMatchModal } from "../../components/library/FixMatchModal";
@@ -14,37 +15,42 @@ import { AUDIO_EXTENSIONS } from "../../lib/mediaTypes";
 import { downloadSingleItem } from "../../lib/downloadManager";
 import { FavoriteButton } from "../../components/common/FavoriteButton";
 import { AddToPlaylistButton } from "../../components/playlist/AddToPlaylistButton";
+import { useArtwork } from "../../lib/artwork";
 
 export function MediaDetailPage() {
   const location = useLocation();
   const navigate = useNavigate();
-  const { watchProgress, mediaItems } = useAppStore();
-  const rawItem = location.state?.item as MediaItem | undefined;
-  const [showFixMatch, setShowFixMatch] = useState(false);
+  const { mediaItems, watchProgress } = useAppStore();
 
-  // If a duplicate exists locally, defer to the local version
+  const rawItem = (location.state?.item ?? {}) as MediaItem;
+
+  // Find the canonical/merged version of this item from store
   const item = useMemo(() => {
-    if (!rawItem) return undefined;
-    if (isLocalItem(rawItem)) return rawItem;
+    if (!rawItem.id) return rawItem;
+    const direct = mediaItems[rawItem.id];
+    if (direct) return direct;
+
     const key = getMediaItemDeduplicationKey(rawItem);
-    const localMatch = Object.values(mediaItems).find(
-      (m) => isLocalItem(m) && getMediaItemDeduplicationKey(m) === key
+    const matches = Object.values(mediaItems).filter(
+      (m) => getMediaItemDeduplicationKey(m) === key
     );
-    return localMatch ? mergeMediaItems(localMatch, rawItem) : rawItem;
+    if (matches.length > 0) {
+      const local = matches.find(isLocalItem);
+      return local ? mergeMediaItems(local, rawItem) : matches[0];
+    }
+    return rawItem;
   }, [rawItem, mediaItems]);
 
-  if (!item) {
-    return (
-      <div className="flex items-center justify-center h-full">
-        <p className="text-subtle font-body">Item not found.</p>
-      </div>
-    );
-  }
+  const [showFixMatch, setShowFixMatch] = useState(false);
+  const [downloading, setDownloading] = useState(false);
+  const isDownloaded = isLocalItem(item);
 
+  // Derive progress: check direct ID first, then fallback to deduplication key
   const progress = useMemo(() => {
-    if (!item) return undefined;
+    if (!item.id) return undefined;
     if (watchProgress[item.id]) return watchProgress[item.id];
-    if (rawItem && watchProgress[rawItem.id]) return watchProgress[rawItem.id];
+    if (rawItem.id && watchProgress[rawItem.id]) return watchProgress[rawItem.id];
+
     const key = getMediaItemDeduplicationKey(item);
     for (const p of Object.values(watchProgress)) {
       const it = mediaItems[p.itemId];
@@ -64,9 +70,12 @@ export function MediaDetailPage() {
       navigate("/play/epub", { state: { item } });
     } else if (ext === "pdf") {
       navigate("/play/pdf", { state: { item } });
-    } else if (AUDIO_EXTENSIONS.includes(ext)) {
+    } else if (AUDIO_EXTENSIONS.includes(ext) || item.libraryType === "music") {
+      const albumInfo = findAlbumAndTracksForTrack(mediaItems, item);
+      const playlist = albumInfo?.tracks && albumInfo.tracks.length > 0 ? albumInfo.tracks : [item];
+      const playlistIndex = albumInfo ? albumInfo.trackIndex : 0;
       window.dispatchEvent(new CustomEvent("rcloneflix:play-audio", {
-        detail: { playlist: [item], playlistIndex: 0 },
+        detail: { playlist, playlistIndex },
       }));
       navigate(-1);
     } else {
@@ -80,15 +89,35 @@ export function MediaDetailPage() {
     return h > 0 ? `${h}h ${m}m` : `${m}m`;
   };
 
+  const initialBackdrop = item.backdropUrl || item.showBackdropUrl;
+  const [backdropCandidate, setBackdropCandidate] = useState<string | undefined>(initialBackdrop);
+  const [backdropError, setBackdropError] = useState(false);
+  const backdropSrc = useArtwork(backdropCandidate);
+
+  // TV episodes should prioritize showPosterUrl for their portrait poster over 16:9 thumbnails
+  const initialPoster = item.showPosterUrl || item.posterUrl;
+  const [posterCandidate, setPosterCandidate] = useState<string | undefined>(initialPoster);
+  const [posterError, setPosterError] = useState(false);
+  const posterSrc = useArtwork(posterCandidate);
+
   return (
     <div className="flex flex-col h-full overflow-y-auto">
       {/* Backdrop */}
-      <div className="relative h-72 flex-shrink-0">
-        {item.backdropUrl || item.showBackdropUrl ? (
+      <div className="relative h-72 flex-shrink-0 bg-void">
+        {backdropSrc && !backdropError ? (
           <img
-            src={item.backdropUrl ?? item.showBackdropUrl}
-            alt={item.title}
+            src={backdropSrc}
+            alt=""
             className="w-full h-full object-cover"
+            onError={() => {
+              if (item.showBackdropUrl && backdropCandidate !== item.showBackdropUrl) {
+                setBackdropCandidate(item.showBackdropUrl);
+              } else if (item.backdropUrl && backdropCandidate !== item.backdropUrl) {
+                setBackdropCandidate(item.backdropUrl);
+              } else {
+                setBackdropError(true);
+              }
+            }}
           />
         ) : (
           <div className="w-full h-full bg-gradient-to-br from-panel to-muted" />
@@ -108,12 +137,32 @@ export function MediaDetailPage() {
       <div className="px-8 pb-12 -mt-12 relative">
         <div className="flex gap-6 items-end mb-6">
           {/* Poster */}
-          {(item.posterUrl ?? item.showPosterUrl) && (
+          {posterSrc && !posterError ? (
             <img
-              src={item.posterUrl ?? item.showPosterUrl}
-              alt={item.title}
-              className="w-28 rounded-xl border border-border shadow-lg flex-shrink-0"
+              src={posterSrc}
+              alt=""
+              className="w-28 aspect-[2/3] rounded-xl border border-border shadow-lg flex-shrink-0 object-cover bg-panel"
+              onError={() => {
+                if (item.showPosterUrl && posterCandidate !== item.showPosterUrl) {
+                  setPosterCandidate(item.showPosterUrl);
+                } else if (item.posterUrl && posterCandidate !== item.posterUrl) {
+                  setPosterCandidate(item.posterUrl);
+                } else {
+                  setPosterError(true);
+                }
+              }}
             />
+          ) : (
+            <div className="w-28 aspect-[2/3] rounded-xl border border-border shadow-lg flex-shrink-0 bg-panel flex flex-col items-center justify-center p-3 text-center">
+              {item.libraryType === "tv" || item.season !== undefined ? (
+                <Tv size={26} className="text-subtle/50 mb-1" />
+              ) : (
+                <Film size={26} className="text-subtle/50 mb-1" />
+              )}
+              <span className="text-[11px] text-subtle font-display leading-tight line-clamp-3">
+                {item.showTitle || item.title}
+              </span>
+            </div>
           )}
 
           <div className="pb-2 min-w-0">
@@ -187,7 +236,9 @@ export function MediaDetailPage() {
             className="btn-primary flex items-center gap-2 px-8 py-3"
           >
             <Play size={18} fill="currentColor" />
-            {progress && !progress.completed && pct > 5 ? "Resume" : "Play"}
+            {progress && !progress.completed && pct > 5
+              ? (item.libraryType === "books" ? "Resume Reading" : "Resume")
+              : (item.libraryType === "books" ? "Read Now" : "Play")}
           </motion.button>
 
           <FavoriteButton itemId={item.id} size="lg" showLabel />

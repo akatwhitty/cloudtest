@@ -16,8 +16,10 @@ import { AdultPinLock } from "../components/adult/AdultPinLock";
 import { VirtualMediaGrid } from "../components/library/VirtualMediaGrid";
 import { MediaShelf } from "../components/library/MediaShelf";
 import { ScanBar } from "../components/common/ScanBar";
+import { ExpiredPassBanner } from "../components/accessPass/ExpiredPassBanner";
 import { scanLibrary, refreshLibraryMetadata } from "../lib/scanner";
 import { AUDIO_EXTENSIONS } from "../lib/mediaTypes";
+import { AudiobookConverterModal } from "../components/audiobooks/AudiobookConverterModal";
 
 type SortKey = "addedAt" | "title" | "year" | "rating";
 
@@ -27,6 +29,8 @@ type Props = {
 
 export function LibraryPage({ libraryType }: Props) {
   const navigate = useNavigate();
+  const [showAudiobookConverter, setShowAudiobookConverter] = useState(false);
+  const [selectedBookForConvert, setSelectedBookForConvert] = useState<MediaItem[]>([]);
   const {
     libraries,
     mediaItems,
@@ -40,7 +44,14 @@ export function LibraryPage({ libraryType }: Props) {
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const [search, setSearch] = useState("");
-  const [sort, setSort] = useState<SortKey>("addedAt");
+  const [sort, setSort] = useState<SortKey>(() => {
+    return (localStorage.getItem(`rcloneflix_sort_${libraryType}`) as SortKey) || "addedAt";
+  });
+
+  const handleSortChange = (newSort: SortKey) => {
+    setSort(newSort);
+    localStorage.setItem(`rcloneflix_sort_${libraryType}`, newSort);
+  };
   const [onlyFavorites, setOnlyFavorites] = useState(false);
   const [showAddBookmarkModal, setShowAddBookmarkModal] = useState(false);
 
@@ -184,6 +195,7 @@ export function LibraryPage({ libraryType }: Props) {
   return (
     <div className="flex flex-col h-full">
       <ScanBar libraryId={matchingLibraries[0]?.id} />
+      <ExpiredPassBanner />
       <div ref={scrollRef} className="flex-1 overflow-y-auto">
         {/* Header */}
         <div className="px-8 pt-8 pb-4 flex items-end justify-between">
@@ -210,6 +222,19 @@ export function LibraryPage({ libraryType }: Props) {
               <Globe size={13} />
               + Add Web Stream
             </button>
+            {libraryType === "audiobooks" && filtered.length > 0 && (
+              <button
+                onClick={() => {
+                  setSelectedBookForConvert(filtered);
+                  setShowAudiobookConverter(true);
+                }}
+                className="btn-secondary text-xs py-2 px-3 flex items-center gap-1.5"
+                title="Convert MP3 audiobooks into chapterized M4B"
+              >
+                <BookOpen size={13} className="text-accent" />
+                Convert to M4B
+              </button>
+            )}
             {matchingLibraries.length > 0 && (
               <>
                 <button
@@ -301,13 +326,13 @@ export function LibraryPage({ libraryType }: Props) {
                 />
                 <select
                   value={sort}
-                  onChange={(e) => setSort(e.target.value as SortKey)}
-                  className="input-field pl-9 py-2 text-sm appearance-none pr-8"
+                  onChange={(e) => handleSortChange(e.target.value as SortKey)}
+                  className="input-field pl-9 py-2 text-sm appearance-none pr-8 cursor-pointer"
                 >
                   <option value="addedAt">Recently Added</option>
-                  <option value="title">Title</option>
-                  <option value="year">Year</option>
-                  <option value="rating">Rating</option>
+                  <option value="year">Recently Released</option>
+                  <option value="title">Title (A → Z)</option>
+                  <option value="rating">Highest Rated</option>
                 </select>
               </div>
               <button
@@ -337,6 +362,7 @@ export function LibraryPage({ libraryType }: Props) {
                 items={filtered}
                 progressMap={watchProgress}
                 onPlay={handleCardPlay}
+                tracksByCardId={tracksByCardId}
                 scrollRef={scrollRef}
               />
             )}
@@ -349,6 +375,19 @@ export function LibraryPage({ libraryType }: Props) {
         defaultLibraryType={libraryType}
         defaultLibraryId={matchingLibraries[0]?.id}
       />
+      {showAudiobookConverter && selectedBookForConvert.length > 0 && (
+        <AudiobookConverterModal
+          items={selectedBookForConvert}
+          onClose={() => {
+            setShowAudiobookConverter(false);
+            setSelectedBookForConvert([]);
+          }}
+          onSuccess={() => {
+            setShowAudiobookConverter(false);
+            setSelectedBookForConvert([]);
+          }}
+        />
+      )}
     </div>
   );
 }

@@ -1,7 +1,8 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo } from "react";
 import {
   Folder, Lock, RefreshCw, Key, Shield, AlertCircle, Play,
-  Trash2, Plus, Edit2, X, Cloud, EyeOff, Save, Check, HardDrive,
+  Trash2, Plus, Edit2, X, Cloud, EyeOff, Save, Check, HardDrive, Share2, Compass,
+  Zap, ExternalLink, Loader2,
 } from "lucide-react";
 import { getVersion } from "@tauri-apps/api/app";
 import {
@@ -17,9 +18,20 @@ import { getLogPath, readLogTail } from "../lib/log";
 import { backupToRemote, restoreFromRemote, BACKUP_FILE } from "../lib/rcloneSync";
 import { artworkCacheStats, clearArtworkCache } from "../lib/artwork";
 import { RemoteBrowser } from "../components/common/RemoteBrowser";
-import { pickLocalFolder, vaultPhotoCacheStats, clearVaultPhotoCache } from "../lib/tauri";
+import { pickLocalFolder, vaultPhotoCacheStats, clearVaultPhotoCache, rcloneCreateCryptRemote, rcloneCreateWebdavRemote } from "../lib/tauri";
+import { scanLibrary } from "../lib/scanner";
+import { CreateAccessPassModal } from "../components/accessPass/CreateAccessPassModal";
+import { ImportAccessPassModal } from "../components/accessPass/ImportAccessPassModal";
+import { removeSharedPass, revokeIssuedPass, formatDuration, syncIssuedPasses } from "../lib/accessPass";
+import { refreshTraktDiscovery } from "../lib/trakt";
+import {
+  testKaggleConnection,
+  loadKaggleCredentials,
+  importKaggleJson,
+  useCloudTranscodeStore,
+} from "../lib/kaggleTranscode";
 
-type SettingsSection = "libraries" | "apikeys" | "playback" | "adult" | "sync" | "diagnostics";
+type SettingsSection = "libraries" | "passes" | "apikeys" | "playback" | "adult" | "sync" | "diagnostics" | "trakt" | "transcoder";
 
 const LIBRARY_TYPES: { value: LibraryType; label: string }[] = [
   { value: "movies", label: "Movies" },
@@ -28,6 +40,7 @@ const LIBRARY_TYPES: { value: LibraryType; label: string }[] = [
   { value: "audiobooks", label: "Audiobooks" },
   { value: "books", label: "Books (EPUB/PDF)" },
   { value: "adult", label: "Adult Content" },
+  { value: "photos", label: "Photos" },
 ];
 
 export function SettingsPage() {
@@ -39,6 +52,7 @@ export function SettingsPage() {
     libraries,
     remotes,
     syncState,
+    scanState,
     adultSettings,
     playback,
     localStorageCapMb,
@@ -55,16 +69,162 @@ export function SettingsPage() {
     setAdultPin,
     setAdultHidden,
     clearAdultPin,
+    issuedPasses,
+    removeIssuedPass,
+    traktSettings,
+    setTraktSettings,
+    kaggleUsername,
+    kaggleKey,
+    setKaggleUsername,
+    setKaggleKey,
   } = useAppStore();
 
   const [section, setSection] = useState<SettingsSection>("libraries");
   const [version, setVersion] = useState("");
+
+  // Access Pass modals
+  const [showCreatePassModal, setShowCreatePassModal] = useState(false);
+  const [showImportPassModal, setShowImportPassModal] = useState(false);
 
   // Form states
   const [tmdbInput, setTmdbInput] = useState(tmdbApiKey);
   const [pornDbInput, setPornDbInput] = useState(thePornDbApiKey);
   const [googleClientIdInput, setGoogleClientIdInput] = useState(googleClientId);
   const [savedApiKeys, setSavedApiKeys] = useState(false);
+
+  // Kaggle Transcoder states
+  const [kaggleUserInput, setKaggleUserInput] = useState(kaggleUsername);
+  const [kaggleKeyInput, setKaggleKeyInput] = useState(kaggleKey);
+  const [savedKaggle, setSavedKaggle] = useState(false);
+  const [testingKaggle, setTestingKaggle] = useState(false);
+  const [kaggleTestResult, setKaggleTestResult] = useState<{ ok: boolean; message: string } | null>(null);
+  const [syncingPasses, setSyncingPasses] = useState(false);
+
+  useEffect(() => {
+    if (section === "passes") {
+      syncIssuedPasses().catch(() => {});
+    }
+  }, [section]);
+
+  // Trakt states
+  const [traktClientIdInput, setTraktClientIdInput] = useState(traktSettings?.clientId || "");
+  const [traktTokenInput, setTraktTokenInput] = useState(traktSettings?.accessToken || "");
+  const [savedTrakt, setSavedTrakt] = useState(false);
+  const [refreshingTrakt, setRefreshingTrakt] = useState(false);
+
+  // Telegram Drive WebDAV modal states
+  const [showTelegramModal, setShowTelegramModal] = useState(false);
+  const [telegramRemoteName, setTelegramRemoteName] = useState("telegram");
+  const [telegramUrl, setTelegramUrl] = useState("http://127.0.0.1:8080/webdav");
+  const [telegramUser, setTelegramUser] = useState("");
+  const [telegramPass, setTelegramPass] = useState("");
+  const [isConnectingTelegram, setIsConnectingTelegram] = useState(false);
+  const [telegramError, setTelegramError] = useState<string | null>(null);
+
+  const handleConnectTelegram = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const name = telegramRemoteName.trim() || "telegram";
+    const url = telegramUrl.trim();
+    if (!url) {
+      setTelegramError("WebDAV URL is required (e.g. http://127.0.0.1:8080/webdav)");
+      return;
+    }
+    setIsConnectingTelegram(true);
+    setTelegramError(null);
+    try {
+      const updated = await rcloneCreateWebdavRemote(
+        rcloneConfigPath,
+        name,
+        url,
+        telegramUser.trim() || undefined,
+        telegramPass.trim() || undefined
+      );
+      useAppStore.getState().setRemotes(updated.map((r) => ({ name: r.name, type: r.remote_type })));
+      useToastStore.getState().addToast(`Connected Telegram Drive remote "${name}"!`, "success");
+      setShowTelegramModal(false);
+    } catch (err: any) {
+      setTelegramError(err.message || String(err) || "Failed to configure Telegram Drive WebDAV remote");
+    } finally {
+      setIsConnectingTelegram(false);
+    }
+  };
+
+  const handleSaveKaggle = () => {
+    setKaggleUsername(kaggleUserInput.trim());
+    setKaggleKey(kaggleKeyInput.trim());
+    setSavedKaggle(true);
+    useToastStore.getState().addToast("Saved Kaggle credentials to secure store", "success");
+    setTimeout(() => setSavedKaggle(false), 2000);
+  };
+
+  const handleTestKaggle = async () => {
+    setTestingKaggle(true);
+    setKaggleTestResult(null);
+    try {
+      const res = await testKaggleConnection(kaggleUserInput.trim(), kaggleKeyInput.trim());
+      setKaggleTestResult(res);
+      if (res.ok) {
+        useToastStore.getState().addToast(res.message, "success");
+      } else {
+        useToastStore.getState().addToast(res.message, "error");
+      }
+    } catch (e: any) {
+      const msg = e.message || String(e);
+      setKaggleTestResult({ ok: false, message: msg });
+      useToastStore.getState().addToast(msg, "error");
+    } finally {
+      setTestingKaggle(false);
+    }
+  };
+
+  const handleImportKaggleJson = async () => {
+    try {
+      const creds = await importKaggleJson();
+      if (creds.username && creds.key) {
+        setKaggleUserInput(creds.username);
+        setKaggleKeyInput(creds.key);
+        setKaggleUsername(creds.username);
+        setKaggleKey(creds.key);
+        useToastStore.getState().addToast(`Imported credentials for @${creds.username} from ~/kaggle.json`, "success");
+      }
+    } catch (e: any) {
+      useToastStore.getState().addToast(e.message || String(e), "error");
+    }
+  };
+
+  useEffect(() => {
+    if (section === "transcoder" && (!kaggleUserInput || !kaggleKeyInput)) {
+      loadKaggleCredentials().then((creds) => {
+        if (creds.username && creds.key) {
+          setKaggleUserInput(creds.username);
+          setKaggleKeyInput(creds.key);
+          setKaggleUsername(creds.username);
+          setKaggleKey(creds.key);
+        }
+      }).catch(() => {});
+    }
+  }, [section]);
+
+  const handleSaveTraktCredentials = () => {
+    setTraktSettings({
+      clientId: traktClientIdInput.trim(),
+      accessToken: traktTokenInput.trim(),
+    });
+    setSavedTrakt(true);
+    useToastStore.getState().addToast("Trakt credentials saved", "success");
+    setTimeout(() => setSavedTrakt(false), 2000);
+  };
+
+  const handleRefreshTraktDiscoveryNow = async () => {
+    setRefreshingTrakt(true);
+    const ok = await refreshTraktDiscovery(true);
+    setRefreshingTrakt(false);
+    if (ok) {
+      useToastStore.getState().addToast("Trakt discovery shelves updated!", "success");
+    } else {
+      useToastStore.getState().addToast("Failed to refresh Trakt discovery. Check Client ID.", "error");
+    }
+  };
 
   // New/editing library state
   const [newLib, setNewLib] = useState<{ name: string; type: LibraryType; remotePaths: string[] } | null>(null);
@@ -154,7 +314,9 @@ export function SettingsPage() {
     setTmdbInput(tmdbApiKey);
     setPornDbInput(thePornDbApiKey);
     setGoogleClientIdInput(googleClientId);
-  }, [tmdbApiKey, thePornDbApiKey, googleClientId]);
+    setKaggleUserInput(kaggleUsername);
+    setKaggleKeyInput(kaggleKey);
+  }, [tmdbApiKey, thePornDbApiKey, googleClientId, kaggleUsername, kaggleKey]);
 
 
   const handleSaveApiKeys = () => {
@@ -180,6 +342,23 @@ export function SettingsPage() {
       type: newLib.type,
       remotePaths: cleanPaths,
     });
+
+    if (newLib.type === "photos") {
+      const firstPath = cleanPaths[0] || "";
+      const isLocal = isLocalPath(firstPath);
+      const remote = isLocal ? "LOCAL" : firstPath.split(":")[0] || "Photos";
+      const folder = isLocal ? firstPath : firstPath.split(":")[1] || "Photos";
+      const { photoSettings, setPhotoSettings } = useAppStore.getState();
+      if (!photoSettings.configured) {
+        setPhotoSettings({
+          configured: true,
+          remoteName: remote,
+          folder,
+          isEncrypted: remote.toLowerCase().includes("crypt"),
+        });
+      }
+    }
+
     setNewLib(null);
     useToastStore.getState().addToast("Library added successfully!", "success");
   };
@@ -252,6 +431,14 @@ export function SettingsPage() {
             <Folder size={16} /> Libraries
           </button>
           <button
+            onClick={() => setSection("passes")}
+            className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg font-body text-sm transition-colors ${
+              section === "passes" ? "bg-panel text-accent font-semibold" : "text-subtle hover:text-text"
+            }`}
+          >
+            <Share2 size={16} /> Shared Passes
+          </button>
+          <button
             onClick={() => setSection("apikeys")}
             className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg font-body text-sm transition-colors ${
               section === "apikeys" ? "bg-panel text-accent font-semibold" : "text-subtle hover:text-text"
@@ -291,6 +478,22 @@ export function SettingsPage() {
           >
             <Cloud size={16} /> Google Sync
           </button>
+          <button
+            onClick={() => setSection("trakt")}
+            className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg font-body text-sm transition-colors ${
+              section === "trakt" ? "bg-panel text-accent font-semibold" : "text-subtle hover:text-text"
+            }`}
+          >
+            <Compass size={16} /> Trakt & Discovery
+          </button>
+          <button
+            onClick={() => setSection("transcoder")}
+            className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg font-body text-sm transition-colors ${
+              section === "transcoder" ? "bg-panel text-accent font-semibold" : "text-subtle hover:text-text"
+            }`}
+          >
+            <Zap size={16} /> Cloud Transcoder
+          </button>
         </nav>
 
         <div className="mt-auto pt-4 border-t border-border">
@@ -307,14 +510,26 @@ export function SettingsPage() {
                 <h2 className="font-display text-3xl text-bright tracking-wide">LIBRARIES</h2>
                 <p className="text-subtle font-body text-sm mt-1">Configure media folders mapped from your rclone remotes.</p>
               </div>
-              {!newLib && (
+              <div className="flex items-center gap-2">
                 <button
-                  onClick={() => setNewLib({ name: "", type: "movies", remotePaths: [""] })}
-                  className="btn-primary text-xs py-2 px-3 flex items-center gap-1.5"
+                  onClick={() => {
+                    setTelegramError(null);
+                    setShowTelegramModal(true);
+                  }}
+                  className="btn-secondary text-xs py-2 px-3 flex items-center gap-1.5 hover:text-accent border border-accent/30"
+                  title="Connect local Telegram-Drive desktop WebDAV endpoint"
                 >
-                  <Plus size={14} /> Add Library
+                  <HardDrive size={14} /> Add Telegram Drive (WebDAV)
                 </button>
-              )}
+                {!newLib && (
+                  <button
+                    onClick={() => setNewLib({ name: "", type: "movies", remotePaths: [""] })}
+                    className="btn-primary text-xs py-2 px-3 flex items-center gap-1.5"
+                  >
+                    <Plus size={14} /> Add Library
+                  </button>
+                )}
+              </div>
             </div>
 
             {/* Add New Library Form */}
@@ -558,6 +773,19 @@ export function SettingsPage() {
                       </div>
                       <div className="flex items-center gap-2">
                         <button
+                          onClick={async () => {
+                            await scanLibrary(lib, { tmdb: tmdbApiKey, theporndb: thePornDbApiKey });
+                          }}
+                          disabled={syncState.syncing || scanState.status === "scanning"}
+                          className="p-2 rounded hover:bg-white/10 text-white/70 hover:text-accent transition-colors disabled:opacity-40"
+                          title={`Scan "${lib.name}" now`}
+                        >
+                          <RefreshCw
+                            size={16}
+                            className={scanState.status === "scanning" && scanState.currentLibrary === lib.name ? "animate-spin text-accent" : ""}
+                          />
+                        </button>
+                        <button
                           onClick={() => setEditingLib({ ...lib, remotePaths: [...lib.remotePaths] })}
                           className="p-2 rounded hover:bg-white/10 text-white/70 hover:text-white transition-colors"
                         >
@@ -574,6 +802,43 @@ export function SettingsPage() {
                   )}
                 </div>
               ))}
+            </div>
+
+            {/* Storage Remotes in rclone.conf */}
+            <div className="mt-8 pt-6 border-t border-border">
+              <div className="flex items-center justify-between mb-3">
+                <div>
+                  <h3 className="text-white font-heading font-semibold text-sm">Storage Remotes (rclone.conf)</h3>
+                  <p className="text-subtle font-body text-xs mt-0.5">Remotes configured in your rclone config available for library mappings.</p>
+                </div>
+                <button
+                  onClick={() => {
+                    setTelegramError(null);
+                    setShowTelegramModal(true);
+                  }}
+                  className="btn-secondary text-xs py-1.5 px-2.5 flex items-center gap-1.5 text-accent"
+                >
+                  <Plus size={12} /> Add WebDAV / Telegram
+                </button>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                {remotes.map((r) => (
+                  <div key={r.name} className="p-3 rounded-lg bg-panel border border-border flex items-center justify-between">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="p-1.5 rounded-md bg-accent/15 text-accent shrink-0">
+                        <HardDrive size={14} />
+                      </div>
+                      <div className="min-w-0">
+                        <p className="font-semibold text-white text-xs truncate">{r.name}:</p>
+                        <p className="text-[10px] uppercase font-mono text-subtle truncate">{r.type}</p>
+                      </div>
+                    </div>
+                    <span className="text-[10px] text-emerald-400 bg-emerald-950/40 border border-emerald-800/40 px-1.5 py-0.5 rounded font-mono">
+                      Active
+                    </span>
+                  </div>
+                ))}
+              </div>
             </div>
           </div>
         )}
@@ -1002,7 +1267,7 @@ export function SettingsPage() {
 
               <div className="pt-3 border-t border-border/40">
                 <p className="text-subtle font-body text-[10px] uppercase tracking-wider mb-2">
-                  Photo Vault disk cache
+                  Photo disk cache
                 </p>
                 <div className="flex items-center justify-between">
                   <p className="text-text font-body text-xs">
@@ -1014,7 +1279,7 @@ export function SettingsPage() {
                     onClick={async () => {
                       await clearVaultPhotoCache();
                       setPhotoStats(await vaultPhotoCacheStats());
-                      useToastStore.getState().addToast("Photo Vault cache cleared", "info");
+                      useToastStore.getState().addToast("Photo cache cleared", "info");
                     }}
                     className="btn-secondary text-xs py-1 px-3"
                   >
@@ -1022,6 +1287,650 @@ export function SettingsPage() {
                   </button>
                 </div>
               </div>
+            </div>
+          </div>
+        )}
+
+        {section === "passes" && (
+          <div className="space-y-8 max-w-4xl">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div>
+                <h2 className="font-display text-3xl text-bright tracking-wide">
+                  ACCESS PASSES (.rflix)
+                </h2>
+                <p className="text-subtle font-body text-sm mt-1">
+                  Serverless, encrypted library sharing with scoped credentials, single-use activation, and strict expiry.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => setShowCreatePassModal(true)}
+                  className="flex items-center gap-2 px-3.5 py-2 bg-accent text-void rounded-lg font-body text-xs font-semibold hover:bg-accent-hover transition-colors shadow-accent-glow"
+                >
+                  <Share2 size={15} />
+                  <span>Create Access Pass</span>
+                </button>
+                <button
+                  onClick={() => setShowImportPassModal(true)}
+                  className="flex items-center gap-2 px-3.5 py-2 bg-panel border border-border text-bright rounded-lg font-body text-xs font-semibold hover:bg-panel/80 transition-colors"
+                >
+                  <Plus size={15} />
+                  <span>Import Access Pass</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Sub-section 1: Imported Passes */}
+            <div className="space-y-4">
+              <div className="flex items-center justify-between border-b border-border pb-2">
+                <div>
+                  <h3 className="font-display text-lg text-bright">
+                    IMPORTED SHARED LIBRARIES
+                  </h3>
+                  <p className="font-body text-xs text-subtle">
+                    Libraries shared with you by friends. Streaming is direct from their cloud.
+                  </p>
+                </div>
+                <span className="font-mono text-xs text-subtle">
+                  {libraries.filter((l) => l.isSharedPass).length} active
+                </span>
+              </div>
+
+              {libraries.filter((l) => l.isSharedPass).length === 0 ? (
+                <div className="p-8 text-center bg-panel/30 border border-border rounded-xl">
+                  <Share2 size={32} className="mx-auto text-subtle/50 mb-2" />
+                  <p className="font-body text-sm text-subtle">
+                    No shared passes imported yet.
+                  </p>
+                  <button
+                    onClick={() => setShowImportPassModal(true)}
+                    className="mt-3 text-accent font-body text-xs font-semibold hover:underline"
+                  >
+                    Import a .rflix pass from a friend →
+                  </button>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 gap-3">
+                  {libraries
+                    .filter((l) => l.isSharedPass)
+                    .map((lib) => {
+                      const isExpired =
+                        lib.isExpired ||
+                        (lib.expiresAt && Date.now() >= lib.expiresAt);
+
+                      return (
+                        <div
+                          key={lib.id}
+                          className={`p-4 rounded-xl border flex flex-col sm:flex-row sm:items-center justify-between gap-4 transition-all ${
+                            isExpired
+                              ? "bg-danger/5 border-danger/30"
+                              : "bg-panel/50 border-border"
+                          }`}
+                        >
+                          <div className="space-y-1">
+                            <div className="flex items-center gap-2">
+                              <span className="font-display text-base text-bright">
+                                {lib.name}
+                              </span>
+                              <span className="font-body text-[11px] px-2 py-0.5 rounded-full bg-accent/10 border border-accent/20 text-accent uppercase font-semibold">
+                                {lib.type}
+                              </span>
+                              {isExpired ? (
+                                <span className="font-body text-[11px] px-2 py-0.5 rounded-full bg-danger/20 text-danger border border-danger/30 font-semibold">
+                                  Expired
+                                </span>
+                              ) : (
+                                <span className="font-body text-[11px] px-2 py-0.5 rounded-full bg-teal/20 text-teal border border-teal/30 font-semibold">
+                                  Active
+                                </span>
+                              )}
+                            </div>
+                            <div className="font-body text-xs text-subtle flex flex-wrap items-center gap-x-3 gap-y-1">
+                              <span>
+                                Host:{" "}
+                                <strong className="text-text font-medium">
+                                  {lib.grantorLabel || "Friend"}
+                                </strong>
+                              </span>
+                              <span>·</span>
+                              <span>
+                                Expires:{" "}
+                                <strong className="text-text font-medium">
+                                  {lib.expiresAt
+                                    ? new Date(lib.expiresAt).toLocaleDateString(
+                                        undefined,
+                                        {
+                                          month: "short",
+                                          day: "numeric",
+                                          year: "numeric",
+                                          hour: "2-digit",
+                                          minute: "2-digit",
+                                        }
+                                      )
+                                    : "Lifetime"}
+                                </strong>
+                              </span>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-2">
+                            <button
+                              onClick={async () => {
+                                if (
+                                  confirm(
+                                    `Remove shared library "${lib.name}"? This will clean up scoped remotes and cached metadata.`
+                                  )
+                                ) {
+                                  await removeSharedPass(lib.passId || lib.id);
+                                  useToastStore
+                                    .getState()
+                                    .addToast("Shared library removed", "info");
+                                }
+                              }}
+                              className="px-3 py-1.5 rounded-lg bg-danger/10 hover:bg-danger/20 border border-danger/30 text-danger font-body text-xs font-semibold transition-colors"
+                            >
+                              Remove (1-Click)
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                </div>
+              )}
+            </div>
+
+            {/* Sub-section 2: Issued Passes */}
+            <div className="space-y-4 pt-4">
+              <div className="flex items-center justify-between border-b border-border pb-2">
+                <div>
+                  <h3 className="font-display text-lg text-bright">
+                    ISSUED ACCESS PASSES
+                  </h3>
+                  <p className="font-body text-xs text-subtle">
+                    Passes you created for friends. You can revoke access at any time.
+                  </p>
+                </div>
+                <div className="flex items-center gap-3">
+                  <span className="font-mono text-xs text-subtle">
+                    {issuedPasses?.length || 0} passes
+                  </span>
+                  <button
+                    onClick={async () => {
+                      setSyncingPasses(true);
+                      await syncIssuedPasses();
+                      setSyncingPasses(false);
+                      useToastStore.getState().addToast("Pass statuses synchronized from cloud", "info");
+                    }}
+                    disabled={syncingPasses}
+                    className="p-1.5 rounded-lg bg-surface/50 border border-border text-subtle hover:text-white hover:border-accent/40 transition-colors flex items-center gap-1.5 text-xs"
+                    title="Sync pass claim & expiry statuses from cloud"
+                  >
+                    <RefreshCw size={12} className={syncingPasses ? "animate-spin text-accent" : ""} />
+                    <span>Sync</span>
+                  </button>
+                </div>
+              </div>
+
+              {(!issuedPasses || issuedPasses.length === 0) ? (
+                <div className="p-8 text-center bg-panel/30 border border-border rounded-xl">
+                  <Share2 size={32} className="mx-auto text-subtle/50 mb-2" />
+                  <p className="font-body text-sm text-subtle">
+                    You haven't generated any access passes yet.
+                  </p>
+                  <button
+                    onClick={() => setShowCreatePassModal(true)}
+                    className="mt-3 text-accent font-body text-xs font-semibold hover:underline"
+                  >
+                    Create your first access pass →
+                  </button>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 gap-3">
+                  {issuedPasses.map((pass) => {
+                    const isRevoked = pass.status === "revoked";
+
+                    return (
+                      <div
+                        key={pass.passId}
+                        className="p-4 rounded-xl bg-panel/50 border border-border flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+                      >
+                        <div className="space-y-1">
+                          <div className="flex items-center gap-2">
+                            <span className="font-display text-base text-bright">
+                              {pass.label}
+                            </span>
+                            <span className="font-body text-[11px] px-2 py-0.5 rounded-full bg-accent/10 border border-accent/20 text-accent font-medium">
+                              {formatDuration(pass.duration)}
+                            </span>
+                            {isRevoked ? (
+                              <span className="font-body text-[11px] px-2 py-0.5 rounded-full bg-danger/20 text-danger border border-danger/30 font-semibold">
+                                Revoked
+                              </span>
+                            ) : pass.status === "expired" ? (
+                              <span className="font-body text-[11px] px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-400 border border-amber-500/30 font-semibold">
+                                Expired
+                              </span>
+                            ) : pass.status === "claimed" ? (
+                              <span className="font-body text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 font-semibold">
+                                Claimed & Active
+                              </span>
+                            ) : (
+                              <span className="font-body text-[11px] px-2 py-0.5 rounded-full bg-teal/20 text-teal border border-teal/30 font-medium capitalize">
+                                Unclaimed
+                              </span>
+                            )}
+                          </div>
+                          <div className="font-body text-xs text-subtle flex flex-wrap items-center gap-x-3 gap-y-1">
+                            <span>
+                              Created:{" "}
+                              {new Date(pass.createdAt).toLocaleDateString()}
+                            </span>
+                            <span>·</span>
+                            <span>
+                              Libraries:{" "}
+                              {pass.sharedLibraries.map((l) => l.name).join(", ")}
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          {!isRevoked && (
+                            <button
+                              onClick={async () => {
+                                if (
+                                  confirm(
+                                    `Revoke access pass "${pass.label}"? Your friend's access will be severed immediately.`
+                                  )
+                                ) {
+                                  await revokeIssuedPass(pass.passId);
+                                  useToastStore
+                                    .getState()
+                                    .addToast("Pass revoked successfully", "info");
+                                }
+                              }}
+                              className="px-3 py-1.5 rounded-lg bg-danger/10 hover:bg-danger/20 border border-danger/30 text-danger font-body text-xs font-semibold transition-colors"
+                            >
+                              Revoke Access
+                            </button>
+                          )}
+                          <button
+                            onClick={() => {
+                              removeIssuedPass(pass.passId);
+                              useToastStore
+                                .getState()
+                                .addToast("Pass record removed", "info");
+                            }}
+                            className="p-1.5 text-subtle hover:text-danger rounded-lg hover:bg-white/5 transition-colors"
+                            title="Delete Pass Record"
+                          >
+                            <Trash2 size={16} />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {section === "trakt" && (
+          <div className="max-w-2xl space-y-8">
+            <div>
+              <h3 className="font-display text-2xl text-bright mb-1">TRAKT & DISCOVERY</h3>
+              <p className="text-subtle font-body text-sm">
+                Optional scrobbling and curated discovery shelves powered by Trakt.tv.
+              </p>
+            </div>
+
+            {/* Privacy & Anti-Phone-Home Callout */}
+            <div className="p-4 rounded-xl bg-panel border border-accent/30 flex items-start gap-3.5">
+              <Shield className="text-accent shrink-0 mt-0.5" size={20} />
+              <div className="text-xs font-body text-text space-y-1">
+                <p className="font-semibold text-bright text-sm">Zero Forced Telemetry Guarantee</p>
+                <p className="text-subtle leading-relaxed">
+                  Unlike Plex, RcloneFlix does <span className="text-white font-medium">not</span> phone home, inject unwanted recommendation algorithms, or track your media.
+                  All Trakt.tv features and discovery shelves are <span className="text-accent font-medium">100% opt-in</span> and disabled by default. If disabled, zero network requests are ever made.
+                </p>
+              </div>
+            </div>
+
+            {/* Master Toggle */}
+            <div className="p-5 rounded-xl bg-panel border border-border flex items-center justify-between">
+              <div>
+                <p className="text-sm font-body font-semibold text-bright">Enable Trakt.tv Integration</p>
+                <p className="text-xs text-subtle font-body mt-0.5">
+                  Allows scrobbling watch progress and enabling 48-hour discovery shelves.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTraktSettings({ enabled: !traktSettings?.enabled })}
+                className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
+                  traktSettings?.enabled ? "bg-accent" : "bg-white/10"
+                }`}
+              >
+                <span
+                  className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
+                    traktSettings?.enabled ? "translate-x-5 bg-void" : "translate-x-0"
+                  }`}
+                />
+              </button>
+            </div>
+
+            {traktSettings?.enabled && (
+              <div className="space-y-6">
+                {/* Credentials */}
+                <div className="p-5 rounded-xl bg-panel border border-border space-y-4">
+                  <h4 className="text-sm font-body font-semibold text-bright">API Credentials</h4>
+                  <div>
+                    <label className="block text-xs font-body text-subtle mb-1.5">
+                      Trakt Client ID
+                    </label>
+                    <input
+                      type="text"
+                      value={traktClientIdInput}
+                      onChange={(e) => setTraktClientIdInput(e.target.value)}
+                      placeholder="e.g. 5f8a2..."
+                      className="input-field w-full text-sm font-mono"
+                    />
+                    <p className="text-[11px] text-subtle mt-1">
+                      Create an application at{" "}
+                      <a
+                        href="https://trakt.tv/oauth/applications"
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-accent hover:underline"
+                      >
+                        trakt.tv/oauth/applications
+                      </a>{" "}
+                      to obtain your Client ID.
+                    </p>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-body text-subtle mb-1.5">
+                      Trakt Access Token (Required for Scrobbling)
+                    </label>
+                    <input
+                      type="password"
+                      value={traktTokenInput}
+                      onChange={(e) => setTraktTokenInput(e.target.value)}
+                      placeholder="Personal OAuth access token"
+                      className="input-field w-full text-sm font-mono"
+                    />
+                  </div>
+
+                  <div className="pt-2 flex justify-end">
+                    <button
+                      onClick={handleSaveTraktCredentials}
+                      className="btn-accent text-xs py-2 px-4 flex items-center gap-1.5"
+                    >
+                      {savedTrakt ? <Check size={14} /> : <Save size={14} />}
+                      {savedTrakt ? "Saved" : "Save Credentials"}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Sub-features: Scrobbler & Discovery */}
+                <div className="p-5 rounded-xl bg-panel border border-border space-y-5">
+                  <h4 className="text-sm font-body font-semibold text-bright">Features</h4>
+
+                  {/* Scrobbler Toggle */}
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <p className="text-sm font-body font-medium text-text">Playback Scrobbler</p>
+                      <p className="text-xs text-subtle font-body mt-0.5">
+                        Automatically report movie and TV episode watch states to your Trakt account.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setTraktSettings({ scrobbleEnabled: !traktSettings?.scrobbleEnabled })
+                      }
+                      className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
+                        traktSettings?.scrobbleEnabled ? "bg-accent" : "bg-white/10"
+                      }`}
+                    >
+                      <span
+                        className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
+                          traktSettings?.scrobbleEnabled ? "translate-x-5 bg-void" : "translate-x-0"
+                        }`}
+                      />
+                    </button>
+                  </div>
+
+                  {/* 48-Hour Discovery Shelves Toggle */}
+                  <div className="flex items-center justify-between border-t border-border pt-4">
+                    <div>
+                      <p className="text-sm font-body font-medium text-text">
+                        48-Hour Discovery Shelves on Home
+                      </p>
+                      <p className="text-xs text-subtle font-body mt-0.5">
+                        Adds Trending & Anticipated movies and TV shows to your Home page. Strictly refreshed at most once every 48 hours to preserve rate limits.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setTraktSettings({
+                          discoveryShelvesEnabled: !traktSettings?.discoveryShelvesEnabled,
+                        })
+                      }
+                      className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
+                        traktSettings?.discoveryShelvesEnabled ? "bg-accent" : "bg-white/10"
+                      }`}
+                    >
+                      <span
+                        className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
+                          traktSettings?.discoveryShelvesEnabled
+                            ? "translate-x-5 bg-void"
+                            : "translate-x-0"
+                        }`}
+                      />
+                    </button>
+                  </div>
+
+                  {/* Manual Refresh Discovery Button */}
+                  {traktSettings?.discoveryShelvesEnabled && (
+                    <div className="pt-2 flex items-center justify-between border-t border-border">
+                      <span className="text-xs text-subtle font-body">
+                        Last refreshed:{" "}
+                        {traktSettings.lastDiscoveryFetchAt
+                          ? new Date(traktSettings.lastDiscoveryFetchAt).toLocaleString()
+                          : "Never"}
+                      </span>
+                      <button
+                        onClick={handleRefreshTraktDiscoveryNow}
+                        disabled={refreshingTrakt || !traktClientIdInput.trim()}
+                        className="btn-secondary text-xs py-1.5 px-3 flex items-center gap-1.5 disabled:opacity-50"
+                      >
+                        <RefreshCw size={13} className={refreshingTrakt ? "animate-spin text-accent" : ""} />
+                        {refreshingTrakt ? "Refreshing…" : "Refresh Discovery Now"}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Cloud Transcoder (Kaggle) */}
+        {section === "transcoder" && (
+          <div className="max-w-2xl space-y-6">
+            <div>
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-lg bg-accent/15 border border-accent/30 flex items-center justify-center text-accent">
+                  <Zap size={18} />
+                </div>
+                <h2 className="font-display text-3xl text-bright tracking-wide">CLOUD TRANSCODER</h2>
+              </div>
+              <p className="text-subtle font-body text-sm mt-1">
+                Offload CPU-intensive SVT-AV1 video encoding to free 4-vCPU Kaggle cloud instances (12 hours runtime, 30 GB RAM).
+                Archive directly to <code className="text-accent font-mono text-xs">odrivecrypt</code> without taxing your local machine.
+              </p>
+            </div>
+
+            {/* Guided 3-Step Setup */}
+            <div className="bg-panel border border-border rounded-xl p-5 space-y-5">
+              <h3 className="font-heading font-semibold text-white text-sm flex items-center gap-2">
+                <span className="w-5 h-5 rounded-full bg-accent/20 border border-accent/40 text-accent flex items-center justify-center text-xs">
+                  1
+                </span>
+                Kaggle Account Setup &amp; Prerequisite Checklist
+              </h3>
+
+              <div className="space-y-3 text-xs text-subtle font-body">
+                <div className="p-3 rounded-lg bg-surface/50 border border-border/80 flex items-center justify-between">
+                  <div>
+                    <strong className="text-white block">Step 1: Free Kaggle Account</strong>
+                    <span>Sign up at Kaggle if you haven't already.</span>
+                  </div>
+                  <a
+                    href="https://www.kaggle.com"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="btn-secondary text-[11px] py-1 px-2.5 flex items-center gap-1 shrink-0"
+                  >
+                    <span>kaggle.com</span>
+                    <ExternalLink size={11} />
+                  </a>
+                </div>
+
+                <div className="p-3 rounded-lg bg-surface/50 border border-border/80 flex items-center justify-between">
+                  <div>
+                    <strong className="text-white block">Step 2: One-Time Phone Verification (Required)</strong>
+                    <span>Kaggle requires 1-time SMS verification to grant internet access to download/upload videos.</span>
+                  </div>
+                  <a
+                    href="https://www.kaggle.com/settings"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="btn-secondary text-[11px] py-1 px-2.5 flex items-center gap-1 shrink-0 text-accent border-accent/30"
+                  >
+                    <span>Verify Phone</span>
+                    <ExternalLink size={11} />
+                  </a>
+                </div>
+
+                <div className="p-3 rounded-lg bg-surface/50 border border-border/80 flex items-center justify-between">
+                  <div>
+                    <strong className="text-white block">Step 3: Generate API Token</strong>
+                    <span>In Kaggle Settings, scroll to "API" and click "Create New Token" to download kaggle.json.</span>
+                  </div>
+                  <a
+                    href="https://www.kaggle.com/settings"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="btn-secondary text-[11px] py-1 px-2.5 flex items-center gap-1 shrink-0"
+                  >
+                    <span>API Settings</span>
+                    <ExternalLink size={11} />
+                  </a>
+                </div>
+              </div>
+
+              {/* Credentials Form */}
+              <div className="pt-3 border-t border-border space-y-4">
+                <div>
+                  <label className="text-xs font-heading font-medium text-white mb-1.5 block">
+                    Kaggle Username
+                  </label>
+                  <input
+                    type="text"
+                    value={kaggleUserInput}
+                    onChange={(e) => setKaggleUserInput(e.target.value)}
+                    placeholder="e.g. clarkkent872"
+                    className="input-field text-xs font-mono"
+                  />
+                </div>
+
+                <div>
+                  <label className="text-xs font-heading font-medium text-white mb-1.5 block">
+                    Kaggle API Key
+                  </label>
+                  <input
+                    type="password"
+                    value={kaggleKeyInput}
+                    onChange={(e) => setKaggleKeyInput(e.target.value)}
+                    placeholder="Paste 32-character key from kaggle.json"
+                    className="input-field text-xs font-mono"
+                  />
+                  <p className="text-[11px] text-subtle font-body mt-1">
+                    🔒 Kept strictly in the OS-level local secure store; never saved to localStorage.
+                  </p>
+                </div>
+
+                {/* Test Result Message */}
+                {kaggleTestResult && (
+                  <div
+                    className={`p-3 rounded-xl border flex items-start gap-2.5 text-xs font-body ${
+                      kaggleTestResult.ok
+                        ? "bg-emerald-950/40 border-emerald-800/40 text-emerald-200"
+                        : "bg-red-950/40 border-red-800/40 text-red-200"
+                    }`}
+                  >
+                    {kaggleTestResult.ok ? (
+                      <Check size={15} className="text-emerald-400 shrink-0 mt-0.5" />
+                    ) : (
+                      <AlertCircle size={15} className="text-red-400 shrink-0 mt-0.5" />
+                    )}
+                    <span>{kaggleTestResult.message}</span>
+                  </div>
+                )}
+
+                <div className="flex items-center gap-3 pt-2">
+                  <button
+                    onClick={handleSaveKaggle}
+                    className="btn-primary text-xs py-2 px-4 flex items-center gap-1.5"
+                  >
+                    {savedKaggle ? <Check size={14} className="text-emerald-300" /> : <Save size={14} />}
+                    <span>{savedKaggle ? "Saved" : "Save Credentials"}</span>
+                  </button>
+
+                  <button
+                    onClick={handleTestKaggle}
+                    disabled={testingKaggle || !kaggleUserInput.trim() || !kaggleKeyInput.trim()}
+                    className="btn-secondary text-xs py-2 px-4 flex items-center gap-1.5 disabled:opacity-50"
+                  >
+                    {testingKaggle ? (
+                      <Loader2 size={14} className="animate-spin text-accent" />
+                    ) : (
+                      <RefreshCw size={14} />
+                    )}
+                    <span>{testingKaggle ? "Testing..." : "Test Connection"}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleImportKaggleJson}
+                    title="Read credentials directly from ~/kaggle.json or ~/.kaggle/kaggle.json"
+                    className="btn-secondary text-xs py-2 px-3 flex items-center gap-1.5"
+                  >
+                    <Folder size={14} />
+                    <span>Import ~/kaggle.json</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Cloud Transcode Activity List */}
+            <div className="bg-panel border border-border rounded-xl p-5 space-y-4">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h3 className="font-heading font-semibold text-white text-sm">
+                    Recent Cloud Transcode Jobs
+                  </h3>
+                  <p className="text-subtle font-body text-xs mt-0.5">
+                    Jobs execute in Google/Kaggle's cloud even if RcloneFlix is closed.
+                  </p>
+                </div>
+              </div>
+
+              <CloudJobsActivityList />
             </div>
           </div>
         )}
@@ -1076,6 +1985,211 @@ export function SettingsPage() {
           onClose={() => setShowBrowserFor(null)}
         />
       )}
+
+      <CreateAccessPassModal
+        isOpen={showCreatePassModal}
+        onClose={() => setShowCreatePassModal(false)}
+      />
+
+      <ImportAccessPassModal
+        isOpen={showImportPassModal}
+        onClose={() => setShowImportPassModal(false)}
+      />
+
+      {/* Telegram Drive WebDAV Modal */}
+      {showTelegramModal && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-panel border border-accent/40 rounded-2xl w-full max-w-md p-6 shadow-2xl relative font-body">
+            <button
+              onClick={() => setShowTelegramModal(false)}
+              className="absolute top-4 right-4 p-1.5 rounded-lg text-subtle hover:text-white hover:bg-surface/50 transition-colors"
+            >
+              <X size={18} />
+            </button>
+            <div className="flex items-center gap-3 mb-4">
+              <div className="p-2.5 rounded-xl bg-accent/15 text-accent border border-accent/30">
+                <HardDrive size={20} />
+              </div>
+              <div>
+                <h3 className="font-heading font-semibold text-lg text-white">Add Telegram Drive (WebDAV)</h3>
+                <p className="text-xs text-subtle">Connect local Telegram Drive via WebDAV loopback</p>
+              </div>
+            </div>
+
+            <div className="p-3 rounded-lg bg-surface/40 border border-border/70 mb-4 text-xs text-subtle space-y-1">
+              <p className="font-medium text-white/90">Requires Telegram-Drive Desktop</p>
+              <p>
+                Launch <span className="text-accent font-semibold">Telegram-Drive</span> and enable desktop WebDAV access. RcloneFlix mounts your Telegram files directly as a remote.
+              </p>
+            </div>
+
+            {telegramError && (
+              <div className="p-3 mb-4 rounded-lg bg-red-950/40 border border-red-800/40 text-red-300 text-xs flex items-center gap-2">
+                <AlertCircle size={14} className="shrink-0" />
+                <span>{telegramError}</span>
+              </div>
+            )}
+
+            <form onSubmit={handleConnectTelegram} className="space-y-3.5">
+              <div>
+                <label className="block text-xs font-medium text-white mb-1">Remote Name in Rclone</label>
+                <input
+                  type="text"
+                  value={telegramRemoteName}
+                  onChange={(e) => setTelegramRemoteName(e.target.value)}
+                  placeholder="telegram"
+                  className="input-field text-sm"
+                  required
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-white mb-1">WebDAV URL</label>
+                <input
+                  type="text"
+                  value={telegramUrl}
+                  onChange={(e) => setTelegramUrl(e.target.value)}
+                  placeholder="http://127.0.0.1:8080/webdav"
+                  className="input-field text-sm font-mono text-xs"
+                  required
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-xs font-medium text-white mb-1">Username (Optional)</label>
+                  <input
+                    type="text"
+                    value={telegramUser}
+                    onChange={(e) => setTelegramUser(e.target.value)}
+                    placeholder="user"
+                    className="input-field text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-white mb-1">Password / Key (Optional)</label>
+                  <input
+                    type="password"
+                    value={telegramPass}
+                    onChange={(e) => setTelegramPass(e.target.value)}
+                    placeholder="••••••••"
+                    className="input-field text-sm"
+                  />
+                </div>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-3">
+                <button
+                  type="button"
+                  onClick={() => setShowTelegramModal(false)}
+                  className="btn-secondary text-xs py-2 px-4"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isConnectingTelegram}
+                  className="btn-primary text-xs py-2 px-4 flex items-center gap-1.5"
+                >
+                  {isConnectingTelegram && <Loader2 size={14} className="animate-spin" />}
+                  <span>{isConnectingTelegram ? "Connecting…" : "Mount Remote"}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function CloudJobsActivityList() {
+  const jobsMap = useCloudTranscodeStore((s) => s.jobs);
+  const clearCompleted = useCloudTranscodeStore((s) => s.clearCompletedJobs);
+  const clearAll = useCloudTranscodeStore((s) => s.clearAllJobs);
+  const removeJob = useCloudTranscodeStore((s) => s.removeJob);
+  const jobs = useMemo(() => Object.values(jobsMap), [jobsMap]);
+
+  if (jobs.length === 0) {
+    return (
+      <div className="p-4 rounded-lg bg-surface/30 border border-border text-center text-xs text-subtle">
+        No active or recent cloud transcode jobs.
+      </div>
+    );
+  }
+
+  const sorted = [...jobs].sort((a, b) => b.startedAt - a.startedAt);
+
+  return (
+    <div className="space-y-2">
+      <div className="divide-y divide-border/40 rounded-lg border border-border overflow-hidden bg-surface/20">
+        {sorted.map((job) => (
+          <div key={job.id} className="p-3 flex items-center justify-between text-xs gap-3">
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2">
+                <span className="font-semibold text-white truncate max-w-xs">{job.title}</span>
+                <span
+                  className={`text-[10px] uppercase font-mono px-1.5 py-0.5 rounded border ${
+                    job.status === "complete"
+                      ? "bg-emerald-950/40 text-emerald-400 border-emerald-800/40"
+                      : job.status === "error"
+                      ? "bg-red-950/40 text-red-400 border-red-800/40"
+                      : "bg-accent/15 text-accent border-accent/30 animate-pulse"
+                  }`}
+                >
+                  {job.status}
+                </span>
+              </div>
+              <p className="text-[11px] font-mono text-subtle truncate mt-0.5">
+                {job.destRemoteFolder}/{job.targetFilename}
+              </p>
+              {job.failureMessage && (
+                <p className="text-[11px] text-danger/80 truncate mt-0.5">
+                  {job.failureMessage}
+                </p>
+              )}
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {job.kernelUrl && (
+                <a
+                  href={job.kernelUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="btn-secondary text-[11px] py-1 px-2.5 flex items-center gap-1"
+                >
+                  <span>Kaggle</span>
+                  <ExternalLink size={11} />
+                </a>
+              )}
+              <button
+                onClick={() => removeJob(job.id)}
+                className="p-1.5 text-subtle hover:text-danger rounded hover:bg-white/5 transition-colors"
+                title="Remove job"
+              >
+                <Trash2 size={13} />
+              </button>
+            </div>
+          </div>
+        ))}
+      </div>
+      <div className="flex justify-end gap-3 pt-1">
+        <button
+          onClick={clearCompleted}
+          className="text-xs text-subtle hover:text-white transition-colors"
+        >
+          Clear Finished
+        </button>
+        <button
+          onClick={() => {
+            if (confirm("Clear all cloud transcode jobs from history?")) {
+              clearAll();
+            }
+          }}
+          className="text-xs text-danger/80 hover:text-danger transition-colors"
+        >
+          Clear All
+        </button>
+      </div>
     </div>
   );
 }

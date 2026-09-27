@@ -13,6 +13,25 @@ export type WebStreamInfo = {
   media_type: string;
   year?: number | null;
   format?: string | null;
+  season?: number | null;
+  episode?: number | null;
+};
+
+export type DiscoveredRelease = {
+  title: string;
+  post_url: string;
+  thumbnail?: string | null;
+  date?: string | null;
+  site_domain: string;
+  media_type: string;
+  season?: number | null;
+  episode?: number | null;
+};
+
+export type SiteDiscoveryFeed = {
+  site_url: string;
+  site_title: string;
+  releases: DiscoveredRelease[];
 };
 
 export type MatchedMetadata = {
@@ -61,6 +80,41 @@ export async function resolveWebStreamUrl(url: string): Promise<string> {
     console.warn("Failed to resolve stream URL JIT, falling back to original:", err);
     return url;
   }
+}
+
+/**
+ * Crawl website releases feed for in-app Stremio-style discovery.
+ */
+export async function crawlWebsiteReleases(url: string): Promise<SiteDiscoveryFeed> {
+  return invoke<SiteDiscoveryFeed>("crawl_website_releases", { url: url.trim() });
+}
+
+/**
+ * Search or browse live US radio stations via iHeartRadio.
+ */
+export async function searchIheartRadio(query?: string): Promise<SiteDiscoveryFeed> {
+  return invoke<SiteDiscoveryFeed>("search_iheart_radio", { query: query?.trim() || null });
+}
+
+/**
+ * Search songs and complete albums on JioSaavn with high-efficiency AAC (.m4a).
+ */
+export async function searchJiosaavnStreams(query: string): Promise<SiteDiscoveryFeed> {
+  return invoke<SiteDiscoveryFeed>("search_jiosaavn_streams", { query: query.trim() });
+}
+
+/**
+ * Search or browse live sports events and PPV via streamed.pk API.
+ */
+export async function searchStreamedSports(query?: string): Promise<SiteDiscoveryFeed> {
+  return invoke<SiteDiscoveryFeed>("search_streamed_sports", { query: query?.trim() || null });
+}
+
+/**
+ * Search shadow library books on LibGen (epubs, pdfs, mobi).
+ */
+export async function searchLibgenBooks(query: string): Promise<SiteDiscoveryFeed> {
+  return invoke<SiteDiscoveryFeed>("search_libgen_books", { query: query.trim() });
 }
 
 /**
@@ -156,3 +210,53 @@ export async function matchMetadataForStream(
 
   return fallback;
 }
+
+/**
+ * Check if a URL points to a specific video/audio file or specific watch page,
+ * rather than a site root or catalog to crawl.
+ */
+export function isSpecificStreamOrFile(url: string): boolean {
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  const clean = trimmed.split("?")[0].split("#")[0].toLowerCase();
+
+  // Direct media extensions
+  if (
+    clean.endsWith(".mp4") ||
+    clean.endsWith(".mkv") ||
+    clean.endsWith(".webm") ||
+    clean.endsWith(".m3u8") ||
+    clean.endsWith(".mpd") ||
+    clean.endsWith(".avi") ||
+    clean.endsWith(".mov") ||
+    clean.endsWith(".flv") ||
+    clean.endsWith(".ts") ||
+    clean.endsWith(".m4v") ||
+    clean.endsWith(".mp3") ||
+    clean.endsWith(".m4a") ||
+    clean.endsWith(".aac") ||
+    clean.endsWith(".flac") ||
+    clean.endsWith(".wav") ||
+    clean.endsWith(".ogg") ||
+    clean.endsWith(".opus") ||
+    clean.endsWith(".epub") ||
+    clean.endsWith(".pdf") ||
+    clean.endsWith(".mobi")
+  ) {
+    return true;
+  }
+
+  // Specific watch / episode pages on video platforms & hosters
+  return (
+    trimmed.includes("/watch/") ||
+    trimmed.includes("/watch?") ||
+    trimmed.includes("/episode-") ||
+    trimmed.includes("/details/") ||
+    trimmed.includes("/view_video.php") ||
+    trimmed.includes("/post/") ||
+    trimmed.includes("/video/") ||
+    trimmed.includes("/e/") ||
+    trimmed.includes("/v/")
+  );
+}
+

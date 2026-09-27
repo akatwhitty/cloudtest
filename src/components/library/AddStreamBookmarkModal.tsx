@@ -4,8 +4,9 @@ import { useNavigate } from "react-router-dom";
 import {
   X, Globe, Link2, Sparkles, Film, Tv, Music, BookOpen,
   CheckCircle2, AlertCircle, Loader2, ArrowRight, HardDrive,
-  DownloadCloud, Star, Play, Copy, Check, Search, ExternalLink,
+  DownloadCloud, Star, Play, Copy, Check, Search, ExternalLink, Zap,
 } from "lucide-react";
+import { CloudTranscodeModal } from "./CloudTranscodeModal";
 import {
   useAppStore,
   type LibraryType,
@@ -27,6 +28,10 @@ type Props = {
   onClose: () => void;
   defaultLibraryType?: LibraryType;
   defaultLibraryId?: string;
+  initialUrl?: string;
+  initialTitle?: string;
+  initialPoster?: string;
+  autoInspect?: boolean;
 };
 
 type FixMatchResult = {
@@ -46,12 +51,16 @@ export function AddStreamBookmarkModal({
   onClose,
   defaultLibraryType = "movies",
   defaultLibraryId,
+  initialUrl,
+  initialTitle,
+  initialPoster,
+  autoInspect,
 }: Props) {
   const navigate = useNavigate();
   const { libraries, addLibrary, upsertMediaItem, tmdbApiKey, thePornDbApiKey, rcloneConfigPath } = useAppStore();
   const addToast = useToastStore((s) => s.addToast);
 
-  const [url, setUrl] = useState("");
+  const [url, setUrl] = useState(initialUrl || "");
   const [isInspecting, setIsInspecting] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
   const [successMsg, setSuccessMsg] = useState("");
@@ -62,9 +71,10 @@ export function AddStreamBookmarkModal({
   const [editableTitle, setEditableTitle] = useState("");
   const [selectedLibraryId, setSelectedLibraryId] = useState<string>("");
   const [libraryType, setLibraryType] = useState<LibraryType>(defaultLibraryType);
-  const [ingestMode, setIngestMode] = useState<"bookmark" | "download">("bookmark");
-  const [downloadTarget, setDownloadTarget] = useState<"local" | "remote">("local");
+  const [ingestMode, setIngestMode] = useState<"bookmark" | "download_local" | "download_remote">("bookmark");
+  const [localDownloadPath, setLocalDownloadPath] = useState<string>("~/Downloads/RcloneFlix");
   const [selectedRemotePath, setSelectedRemotePath] = useState<string>("");
+  const [showCloudTranscode, setShowCloudTranscode] = useState(false);
 
   // Fix Match Drawer state
   const [showFixMatch, setShowFixMatch] = useState(false);
@@ -72,33 +82,8 @@ export function AddStreamBookmarkModal({
   const [fixMatchResults, setFixMatchResults] = useState<FixMatchResult[]>([]);
   const [isSearchingFixMatch, setIsSearchingFixMatch] = useState(false);
 
-  // Sync library selection
-  useEffect(() => {
-    if (defaultLibraryId) {
-      setSelectedLibraryId(defaultLibraryId);
-      const found = libraries.find((l) => l.id === defaultLibraryId);
-      if (found) {
-        setLibraryType(found.type);
-        if (found.remotePaths?.length) setSelectedRemotePath(found.remotePaths[0]);
-      }
-    } else {
-      const match = libraries.find((l) => l.type === defaultLibraryType);
-      if (match) {
-        setSelectedLibraryId(match.id);
-        setLibraryType(match.type);
-        if (match.remotePaths?.length) setSelectedRemotePath(match.remotePaths[0]);
-      } else if (libraries.length > 0) {
-        setSelectedLibraryId(libraries[0].id);
-        setLibraryType(libraries[0].type);
-        if (libraries[0].remotePaths?.length) setSelectedRemotePath(libraries[0].remotePaths[0]);
-      }
-    }
-  }, [defaultLibraryId, defaultLibraryType, libraries, isOpen]);
-
-  if (!isOpen) return null;
-
-  const handleInspectUrl = async () => {
-    const trimmed = url.trim();
+  const runInspect = async (targetUrl: string) => {
+    const trimmed = targetUrl.trim();
     if (!trimmed) {
       setErrorMsg("Please enter or paste a valid web URL or media stream link.");
       return;
@@ -117,7 +102,28 @@ export function AddStreamBookmarkModal({
 
       // Auto-switch library type if detected
       let targetType = libraryType;
-      if (info.media_type === "tv" || info.media_type === "adult" || info.media_type === "music") {
+      const isAudioDetected =
+        info.media_type === "music" ||
+        trimmed.includes("iheart") ||
+        trimmed.includes("ihrhls") ||
+        trimmed.includes("revma") ||
+        trimmed.includes("saavn");
+
+      const isSportsDetected =
+        info.media_type === "sports" ||
+        info.provider?.toLowerCase().includes("sports") ||
+        trimmed.includes("streamed.pk") ||
+        trimmed.includes("streamed");
+
+      if (isAudioDetected) {
+        targetType = "music";
+        setLibraryType("music");
+        const match = libraries.find((l) => l.type === "music");
+        if (match) {
+          setSelectedLibraryId(match.id);
+          if (match.remotePaths?.length) setSelectedRemotePath(match.remotePaths[0]);
+        }
+      } else if (info.media_type === "tv" || info.media_type === "adult") {
         targetType = info.media_type as LibraryType;
         setLibraryType(targetType);
         const match = libraries.find((l) => l.type === targetType);
@@ -127,16 +133,31 @@ export function AddStreamBookmarkModal({
         }
       }
 
-      // Query Cinemeta / TMDB for rich metadata
-      const meta = await matchMetadataForStream(
-        info.clean_title,
-        targetType,
-        info.year,
-        tmdbApiKey
-      );
-      setMatchedMeta(meta);
-      setEditableTitle(meta.title || info.clean_title);
-      setFixMatchQuery(meta.title || info.clean_title);
+      if (isSportsDetected) {
+        // Sports streams retain their clean live event title directly without Cinemeta/TMDB movie matching
+        const sportsTitle = initialTitle || info.clean_title;
+        const sportsPoster = initialPoster || info.poster_url || undefined;
+        setMatchedMeta({
+          title: sportsTitle,
+          posterUrl: sportsPoster,
+          overview: info.description || "Live Sports Broadcast",
+          metadataSource: "manual",
+          genres: ["Sports"],
+        });
+        setEditableTitle(sportsTitle);
+        setFixMatchQuery(sportsTitle);
+      } else {
+        // Query Cinemeta / TMDB for rich metadata
+        const meta = await matchMetadataForStream(
+          info.clean_title,
+          targetType,
+          info.year,
+          tmdbApiKey
+        );
+        setMatchedMeta(meta);
+        setEditableTitle(meta.title || info.clean_title);
+        setFixMatchQuery(meta.title || info.clean_title);
+      }
     } catch (err: any) {
       console.error("Inspect error:", err);
       setErrorMsg(err.message || String(err) || "Failed to inspect URL");
@@ -145,12 +166,66 @@ export function AddStreamBookmarkModal({
     }
   };
 
+  useEffect(() => {
+    if (isOpen && initialUrl) {
+      setUrl(initialUrl);
+      if (initialTitle) {
+        setEditableTitle(initialTitle);
+      }
+      if (autoInspect) {
+        runInspect(initialUrl);
+      }
+    } else if (!isOpen) {
+      setUrl("");
+      setStreamInfo(null);
+      setMatchedMeta(null);
+      setErrorMsg("");
+      setSuccessMsg("");
+    }
+  }, [isOpen, initialUrl, initialTitle, autoInspect]);
+
+  // Sync library selection
+  useEffect(() => {
+    if (defaultLibraryId) {
+      setSelectedLibraryId(defaultLibraryId);
+      const found = libraries.find((l) => l.id === defaultLibraryId);
+      if (found) {
+        setLibraryType(found.type);
+        if (found.remotePaths?.length) setSelectedRemotePath(found.remotePaths[0]);
+      }
+    } else if (defaultLibraryType) {
+      setLibraryType(defaultLibraryType);
+      const match = libraries.find((l) => l.type === defaultLibraryType);
+      if (match) {
+        setSelectedLibraryId(match.id);
+        if (match.remotePaths?.length) setSelectedRemotePath(match.remotePaths[0]);
+      }
+    } else if (libraries.length > 0) {
+      setSelectedLibraryId(libraries[0].id);
+      setLibraryType(libraries[0].type);
+      if (libraries[0].remotePaths?.length) setSelectedRemotePath(libraries[0].remotePaths[0]);
+    }
+  }, [defaultLibraryId, defaultLibraryType, libraries, isOpen]);
+
+  if (!isOpen) return null;
+
+  const handleInspectUrl = () => {
+    runInspect(url);
+  };
+
   // Instant Playback without adding to Library
   const handleInstantPlay = () => {
     if (!streamInfo) return;
 
     const streamLocation = streamInfo.direct_stream_url || streamInfo.original_url;
-    const title = editableTitle.trim() || streamInfo.clean_title || "DirectPlay Stream";
+    const isSports =
+      streamInfo.media_type === "sports" ||
+      streamInfo.provider?.toLowerCase().includes("sports") ||
+      streamInfo.original_url.includes("streamed");
+    const title = editableTitle.trim() || streamInfo.clean_title || (isSports ? "Live Sports Stream" : "DirectPlay Stream");
+    const isTv = !isSports && (libraryType === "tv" || streamInfo.season != null || streamInfo.episode != null);
+    const seasonNum = streamInfo.season || 1;
+    const episodeNum = streamInfo.episode || 1;
 
     const instantItem: MediaItem = {
       id: `dp-instant-${Date.now()}`,
@@ -162,9 +237,9 @@ export function AddStreamBookmarkModal({
       year: matchedMeta?.year ?? streamInfo.year ?? undefined,
       posterUrl: matchedMeta?.posterUrl || streamInfo.poster_url || undefined,
       backdropUrl: matchedMeta?.backdropUrl || undefined,
-      overview: matchedMeta?.overview || streamInfo.description || undefined,
+      overview: matchedMeta?.overview || streamInfo.description || (isSports ? "Live Sports Stream" : undefined),
       rating: matchedMeta?.rating ?? undefined,
-      genres: matchedMeta?.genres,
+      genres: isSports ? (matchedMeta?.genres || ["Sports"]) : matchedMeta?.genres,
       metadataSource: matchedMeta?.metadataSource || "manual",
       metadataId: matchedMeta?.metadataId,
       addedAt: Date.now(),
@@ -172,10 +247,50 @@ export function AddStreamBookmarkModal({
       isSourceBookmark: true,
       sourceUrl: streamInfo.original_url,
       sourceProvider: streamInfo.provider,
+      ...(isTv ? {
+        season: seasonNum,
+        episode: episodeNum,
+        episodeTitle: streamInfo.raw_title,
+        showTitle: matchedMeta?.title || streamInfo.clean_title,
+        showId: matchedMeta?.metadataId || streamInfo.clean_title,
+      } : {}),
     };
 
     onClose();
-    navigate("/play/video", { state: { item: instantItem } });
+
+    // STRICTLY SITE-SPECIFIC AUDIO ROUTING:
+    // Only iHeartRadio stations (.m3u8 audio) and direct audio files (.mp3, .m4a, JioSaavn)
+    // route to AudioMiniPlayer. All other streams (HLS .m3u8 video, mp4, etc.) route to VLC.
+    const isIheartStream =
+      streamInfo.original_url.includes("iheart") ||
+      streamInfo.original_url.includes("ihrhls") ||
+      streamInfo.original_url.includes("revma") ||
+      (streamInfo.direct_stream_url != null && (
+        streamInfo.direct_stream_url.includes("iheart") ||
+        streamInfo.direct_stream_url.includes("ihrhls") ||
+        streamInfo.direct_stream_url.includes("revma")
+      ));
+
+    const isDirectAudioFile =
+      streamLocation.endsWith(".mp3") ||
+      streamLocation.endsWith(".flac") ||
+      streamLocation.endsWith(".m4a") ||
+      streamLocation.endsWith(".aac") ||
+      streamLocation.endsWith(".ogg") ||
+      streamLocation.endsWith(".wav") ||
+      streamInfo.original_url.includes("saavn");
+
+    const isAudio = isIheartStream || (streamInfo.media_type === "music" && isDirectAudioFile);
+
+    if (isAudio) {
+      window.dispatchEvent(
+        new CustomEvent("rcloneflix:play-audio", {
+          detail: { playlist: [instantItem], playlistIndex: 0 },
+        })
+      );
+    } else {
+      navigate("/play/video", { state: { item: instantItem } });
+    }
   };
 
   // Fix Match search handler
@@ -292,13 +407,17 @@ export function AddStreamBookmarkModal({
   const handleSaveAction = async () => {
     if (!streamInfo) return;
 
-    const title = editableTitle.trim() || streamInfo.clean_title || "Web Stream";
+    const isSports =
+      streamInfo.media_type === "sports" ||
+      streamInfo.provider?.toLowerCase().includes("sports") ||
+      streamInfo.original_url.includes("streamed");
+    const title = editableTitle.trim() || streamInfo.clean_title || (isSports ? "Live Sports Stream" : "Web Stream");
     const streamLocation = streamInfo.direct_stream_url || streamInfo.original_url;
 
-    if (ingestMode === "download") {
+    if (ingestMode === "download_local" || ingestMode === "download_remote") {
       // Trigger yt-dlp download & remux to .mp4
       const downloadId = `stream-dl-${Date.now()}`;
-      const filename = `${title}.mp4`;
+      const filename = `${title}.${streamInfo.format || "mp4"}`;
 
       try {
         await downloadWebStream({
@@ -306,13 +425,13 @@ export function AddStreamBookmarkModal({
           stream_url: streamLocation,
           original_url: streamInfo.original_url,
           filename,
-          destination_dir: downloadTarget === "local" ? undefined : undefined,
-          remote_upload_path: downloadTarget === "remote" ? selectedRemotePath : undefined,
+          destination_dir: ingestMode === "download_local" ? localDownloadPath : undefined,
+          remote_upload_path: ingestMode === "download_remote" ? selectedRemotePath : undefined,
           config_path: rcloneConfigPath,
         });
 
         addToast(
-          `Started yt-dlp download for "${title}" (${downloadTarget === "local" ? "Local" : "Remote"})`,
+          `Queued ${ingestMode === "download_local" ? "local download" : "cloud upload"} for "${title}"`,
           "info",
           5000
         );
@@ -337,6 +456,10 @@ export function AddStreamBookmarkModal({
     }
 
     const itemId = `bm-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+    const isTv = !isSports && (libraryType === "tv" || streamInfo.season != null || streamInfo.episode != null);
+    const seasonNum = streamInfo.season || 1;
+    const episodeNum = streamInfo.episode || 1;
+
     const newItem: MediaItem = {
       id: itemId,
       libraryId: targetLibId,
@@ -347,9 +470,9 @@ export function AddStreamBookmarkModal({
       year: matchedMeta?.year ?? streamInfo.year ?? undefined,
       posterUrl: matchedMeta?.posterUrl || streamInfo.poster_url || undefined,
       backdropUrl: matchedMeta?.backdropUrl || undefined,
-      overview: matchedMeta?.overview || streamInfo.description || undefined,
+      overview: matchedMeta?.overview || streamInfo.description || (isSports ? "Live Sports Stream" : undefined),
       rating: matchedMeta?.rating ?? undefined,
-      genres: matchedMeta?.genres,
+      genres: isSports ? (matchedMeta?.genres || ["Sports"]) : matchedMeta?.genres,
       metadataSource: matchedMeta?.metadataSource || "manual",
       metadataId: matchedMeta?.metadataId,
       addedAt: Date.now(),
@@ -357,6 +480,16 @@ export function AddStreamBookmarkModal({
       isSourceBookmark: true,
       sourceUrl: streamInfo.original_url,
       sourceProvider: streamInfo.provider,
+      ...(isTv ? {
+        season: seasonNum,
+        episode: episodeNum,
+        episodeTitle: streamInfo.raw_title,
+        showTitle: matchedMeta?.title || streamInfo.clean_title,
+        showId: matchedMeta?.metadataId || streamInfo.clean_title,
+        showPosterUrl: matchedMeta?.posterUrl || streamInfo.poster_url || undefined,
+        showBackdropUrl: matchedMeta?.backdropUrl || undefined,
+        showOverview: matchedMeta?.overview || streamInfo.description || undefined,
+      } : {}),
     };
 
     try {
@@ -708,38 +841,82 @@ export function AddStreamBookmarkModal({
                       <span className="text-xs font-semibold text-text">Ingestion Action</span>
                     </div>
                     <span className="text-[11px] text-teal font-medium">
-                      {ingestMode === "bookmark" ? "0 MB Storage Overhead" : "yt-dlp Rebuilds .mp4"}
+                      {ingestMode === "bookmark"
+                        ? "0 MB Storage Overhead"
+                        : ingestMode === "download_local"
+                        ? "Saves directly to computer"
+                        : "yt-dlp uploads to remote cloud"}
                     </span>
                   </div>
 
-                  <div className="grid grid-cols-2 gap-2">
+                  {/* 4 Explicit Action Tabs */}
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                     <button
                       type="button"
                       onClick={() => setIngestMode("bookmark")}
                       className={`p-2.5 rounded-lg border text-left transition-all ${
                         ingestMode === "bookmark"
-                          ? "bg-accent/15 border-accent text-accent"
-                          : "bg-surface border-border text-subtle hover:text-text"
+                          ? "bg-accent/15 border-accent text-accent shadow-sm"
+                          : "bg-surface border-border text-subtle hover:text-text hover:bg-surface/80"
                       }`}
                     >
-                      <div className="text-xs font-semibold">Source Bookmark</div>
+                      <div className="text-xs font-semibold flex items-center gap-1.5">
+                        <HardDrive size={13} />
+                        <span>Source Bookmark</span>
+                      </div>
                       <div className="text-[10px] opacity-80 mt-0.5">
-                        Stream on demand (0 MB Storage)
+                        Stream on demand (0 MB)
                       </div>
                     </button>
 
                     <button
                       type="button"
-                      onClick={() => setIngestMode("download")}
+                      onClick={() => setIngestMode("download_local")}
                       className={`p-2.5 rounded-lg border text-left transition-all ${
-                        ingestMode === "download"
-                          ? "bg-accent/15 border-accent text-accent"
-                          : "bg-surface border-border text-subtle hover:text-text"
+                        ingestMode === "download_local"
+                          ? "bg-accent/15 border-accent text-accent shadow-sm"
+                          : "bg-surface border-border text-subtle hover:text-text hover:bg-surface/80"
                       }`}
                     >
-                      <div className="text-xs font-semibold">Download (.mp4)</div>
+                      <div className="text-xs font-semibold flex items-center gap-1.5">
+                        <DownloadCloud size={13} />
+                        <span>Download Local</span>
+                      </div>
                       <div className="text-[10px] opacity-80 mt-0.5">
-                        Stitch & save video via yt-dlp
+                        Save .mp4 to computer
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setIngestMode("download_remote")}
+                      className={`p-2.5 rounded-lg border text-left transition-all ${
+                        ingestMode === "download_remote"
+                          ? "bg-accent/15 border-accent text-accent shadow-sm"
+                          : "bg-surface border-border text-subtle hover:text-text hover:bg-surface/80"
+                      }`}
+                    >
+                      <div className="text-xs font-semibold flex items-center gap-1.5">
+                        <Globe size={13} />
+                        <span>Save to Remote</span>
+                      </div>
+                      <div className="text-[10px] opacity-80 mt-0.5">
+                        Upload to cloud remote
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setShowCloudTranscode(true)}
+                      className="p-2.5 rounded-lg border text-left transition-all bg-accent/10 hover:bg-accent/20 border-accent/30 text-accent hover:border-accent"
+                      title="Encode stream to AV1 on Kaggle cloud and archive to odrivecrypt"
+                    >
+                      <div className="text-xs font-semibold flex items-center gap-1.5">
+                        <Zap size={13} />
+                        <span>Cloud Transcode</span>
+                      </div>
+                      <div className="text-[10px] opacity-80 mt-0.5">
+                        Kaggle 4-vCPU AV1 Archive
                       </div>
                     </button>
                   </div>
@@ -790,47 +967,41 @@ export function AddStreamBookmarkModal({
                     </div>
                   )}
 
-                  {/* Download destination selection */}
-                  {ingestMode === "download" && (
-                    <div className="space-y-2 pt-1">
-                      <div className="flex items-center gap-3 text-xs">
-                        <label className="flex items-center gap-1.5 cursor-pointer text-text">
-                          <input
-                            type="radio"
-                            name="dlTarget"
-                            checked={downloadTarget === "local"}
-                            onChange={() => setDownloadTarget("local")}
-                            className="accent-accent"
-                          />
-                          <span>Save Locally (Downloads/RcloneFlix)</span>
-                        </label>
+                  {/* Download to Local Folder selection */}
+                  {ingestMode === "download_local" && (
+                    <div className="pt-1">
+                      <label className="block text-[11px] font-medium text-subtle mb-1">
+                        Local Save Directory
+                      </label>
+                      <input
+                        type="text"
+                        value={localDownloadPath}
+                        onChange={(e) => setLocalDownloadPath(e.target.value)}
+                        placeholder="~/Downloads/RcloneFlix"
+                        className="w-full px-3 py-1.5 rounded-lg bg-surface border border-border text-xs text-text font-mono focus:border-accent focus:outline-none"
+                      />
+                      <p className="text-[10px] text-subtle mt-1">
+                        Stitches stream into standalone .mp4 using bundled yt-dlp.
+                      </p>
+                    </div>
+                  )}
 
-                        <label className="flex items-center gap-1.5 cursor-pointer text-text">
-                          <input
-                            type="radio"
-                            name="dlTarget"
-                            checked={downloadTarget === "remote"}
-                            onChange={() => setDownloadTarget("remote")}
-                            className="accent-accent"
-                          />
-                          <span>Upload to Remote Cloud</span>
-                        </label>
-                      </div>
-
-                      {downloadTarget === "remote" && (
-                        <div>
-                          <label className="block text-[11px] font-medium text-subtle mb-1">
-                            Destination Remote Directory
-                          </label>
-                          <input
-                            type="text"
-                            value={selectedRemotePath}
-                            onChange={(e) => setSelectedRemotePath(e.target.value)}
-                            placeholder="e.g. gdrive:Movies or onedrive:Videos"
-                            className="w-full px-3 py-1.5 rounded-lg bg-surface border border-border text-xs text-text font-mono focus:border-accent focus:outline-none"
-                          />
-                        </div>
-                      )}
+                  {/* Save to Cloud Remote selection */}
+                  {ingestMode === "download_remote" && (
+                    <div className="pt-1">
+                      <label className="block text-[11px] font-medium text-subtle mb-1">
+                        Destination Cloud Remote Directory
+                      </label>
+                      <input
+                        type="text"
+                        value={selectedRemotePath}
+                        onChange={(e) => setSelectedRemotePath(e.target.value)}
+                        placeholder="e.g. drivemine:Movies or odrivecrypt:TV Shows"
+                        className="w-full px-3 py-1.5 rounded-lg bg-surface border border-border text-xs text-text font-mono focus:border-accent focus:outline-none"
+                      />
+                      <p className="text-[10px] text-subtle mt-1">
+                        Remuxes stream and uploads encrypted to cloud via Rclone.
+                      </p>
                     </div>
                   )}
                 </div>
@@ -851,15 +1022,26 @@ export function AddStreamBookmarkModal({
           <div className="flex items-center gap-2.5">
             {/* Play Now (Instant stream without saving) */}
             {streamInfo && (
-              <button
-                type="button"
-                onClick={handleInstantPlay}
-                className="px-4 py-2 rounded-xl bg-teal/15 hover:bg-teal/25 border border-teal/40 text-teal text-xs font-semibold flex items-center gap-2 transition-all shadow-md"
-                title="Play stream immediately without saving to library"
-              >
-                <Play size={14} fill="currentColor" />
-                <span>Play Now</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => setShowCloudTranscode(true)}
+                  className="px-4 py-2 rounded-xl bg-accent/15 hover:bg-accent/25 border border-accent/40 text-accent text-xs font-semibold flex items-center gap-2 transition-all shadow-md"
+                  title="Encode stream to AV1 on Kaggle cloud and save to odrivecrypt"
+                >
+                  <Zap size={14} />
+                  <span>Cloud Transcode</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleInstantPlay}
+                  className="px-4 py-2 rounded-xl bg-teal/15 hover:bg-teal/25 border border-teal/40 text-teal text-xs font-semibold flex items-center gap-2 transition-all shadow-md"
+                  title="Play stream immediately without saving to library"
+                >
+                  <Play size={14} fill="currentColor" />
+                  <span>Play Now</span>
+                </button>
+              </>
             )}
 
             {/* Save / Ingest action */}
@@ -873,10 +1055,15 @@ export function AddStreamBookmarkModal({
                   <HardDrive size={14} />
                   <span>Bookmark (0 MB)</span>
                 </>
-              ) : (
+              ) : ingestMode === "download_local" ? (
                 <>
                   <DownloadCloud size={14} />
-                  <span>Start Download (.mp4)</span>
+                  <span>Download Local (.mp4)</span>
+                </>
+              ) : (
+                <>
+                  <Globe size={14} />
+                  <span>Upload to Remote</span>
                 </>
               )}
               <ArrowRight size={14} />
@@ -884,6 +1071,21 @@ export function AddStreamBookmarkModal({
           </div>
         </div>
       </motion.div>
+
+      {/* Cloud Transcode Modal */}
+      {showCloudTranscode && (
+        <CloudTranscodeModal
+          isOpen={true}
+          onClose={() => {
+            setShowCloudTranscode(false);
+            onClose();
+          }}
+          sourceInput={streamInfo ? (streamInfo.direct_stream_url || streamInfo.original_url) : url}
+          initialTitle={editableTitle || streamInfo?.clean_title || initialTitle}
+          initialPoster={matchedMeta?.posterUrl || streamInfo?.poster_url || initialPoster}
+          mediaType={libraryType}
+        />
+      )}
     </div>
   );
 }

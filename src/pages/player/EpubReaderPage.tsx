@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { AnimatePresence, motion } from "framer-motion";
 import { ChevronLeft, ChevronRight, ArrowLeft, Type, BookOpen, Loader2 } from "lucide-react";
-import { invoke, convertFileSrc } from "@tauri-apps/api/core";
+import { invoke } from "@tauri-apps/api/core";
 import type { MediaItem } from "../../store/appStore";
 import { useAppStore } from "../../store/appStore";
 import { getDownloadedFilePath } from "../../lib/downloadManager";
@@ -72,10 +72,7 @@ export function EpubReaderPage() {
         if (!mounted) return;
         setDownloading(false);
 
-        const assetUrl = convertFileSrc(localPath);
-        const resp = await fetch(assetUrl);
-        if (!resp.ok) throw new Error(`HTTP ${resp.status} reading local EPUB`);
-        const buffer = await resp.arrayBuffer();
+        const buffer = await invoke<ArrayBuffer>("read_binary_file", { filePath: localPath });
 
         if (!mounted || !containerRef.current) return;
 

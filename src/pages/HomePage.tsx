@@ -1,24 +1,22 @@
+import { useEffect } from "react";
 import { motion } from "framer-motion";
+import { useNavigate } from "react-router-dom";
 import {
   useAppStore,
   selectInProgress,
-  selectRecentlyAdded,
+  selectRecentlyAddedGrouped,
   selectFavoriteItems,
+  selectTvShows,
+  AUDIO_EXTENSIONS,
+  type MediaItem,
 } from "../store/appStore";
 import { MediaShelf } from "../components/library/MediaShelf";
 import { ScanBar } from "../components/common/ScanBar";
 import { scanAllLibraries } from "../lib/scanner";
-
-const LIBRARY_LABELS: Record<string, string> = {
-  movies: "Movies",
-  tv: "TV Shows",
-  music: "Music",
-  audiobooks: "Audiobooks",
-  books: "Books",
-  adult: "Adult",
-};
+import { refreshTraktDiscovery } from "../lib/trakt";
 
 export function HomePage() {
+  const navigate = useNavigate();
   const {
     libraries,
     mediaItems,
@@ -26,10 +24,18 @@ export function HomePage() {
     favorites,
     scanState,
     adultSettings,
+    traktSettings,
   } = useAppStore();
 
   const inProgress = selectInProgress(mediaItems, watchProgress);
   const favoriteItems = selectFavoriteItems(mediaItems, favorites);
+
+  // Check 48-hour Trakt discovery window if enabled
+  useEffect(() => {
+    if (traktSettings?.enabled && traktSettings?.discoveryShelvesEnabled) {
+      refreshTraktDiscovery(false);
+    }
+  }, [traktSettings?.enabled, traktSettings?.discoveryShelvesEnabled]);
 
   // Filter out adult if hidden
   const visibleLibraries = libraries.filter(
@@ -41,6 +47,48 @@ export function HomePage() {
     hour < 12 ? "Good morning" : hour < 18 ? "Good afternoon" : "Good evening";
 
   const hasAnyContent = Object.keys(mediaItems).length > 0;
+
+  const handleCardClick = (item: MediaItem) => {
+    if (item.groupType === "show") {
+      const allShows = selectTvShows(mediaItems, item.libraryId);
+      const matchedShow = allShows.find(
+        (s) => s.showId === item.showId || s.title.toLowerCase() === item.title.toLowerCase()
+      );
+      if (matchedShow) {
+        navigate(`/tv/show/${encodeURIComponent(matchedShow.showId)}`, {
+          state: { show: matchedShow },
+        });
+      } else {
+        navigate("/tv");
+      }
+      return;
+    }
+
+    const ext = item.filename?.split(".").pop()?.toLowerCase() ?? "";
+    if (item.groupType === "album" || item.libraryType === "music" || (AUDIO_EXTENSIONS.includes(ext) && item.libraryType !== "audiobooks")) {
+      navigate("/music", {
+        state: {
+          artistName: item.artist,
+          albumName: item.album,
+          trackId: item.id,
+        },
+      });
+      return;
+    }
+
+    if (item.groupType === "book" || item.libraryType === "audiobooks") {
+      navigate("/audiobooks");
+      return;
+    }
+
+    if (item.libraryType === "books") {
+      navigate("/books");
+      return;
+    }
+
+    // Default: detail page for movies or standard video
+    navigate("/detail", { state: { item } });
+  };
 
   return (
     <div className="flex flex-col h-full">
@@ -72,9 +120,7 @@ export function HomePage() {
             <p className="text-subtle font-body">
               No media found yet. A scan will run automatically, or you can{" "}
               <button
-                onClick={() =>
-                  scanAllLibraries()
-                }
+                onClick={() => scanAllLibraries()}
                 className="text-accent hover:text-accent-glow underline underline-offset-2 transition-colors"
               >
                 scan now
@@ -97,6 +143,7 @@ export function HomePage() {
               items={inProgress}
               progressMap={watchProgress}
               showProgress
+              onItemClick={handleCardClick}
             />
           </motion.div>
         )}
@@ -114,13 +161,14 @@ export function HomePage() {
               items={favoriteItems}
               progressMap={watchProgress}
               showProgress
+              onItemClick={handleCardClick}
             />
           </motion.div>
         )}
 
-        {/* Recently Added rows per library */}
+        {/* Recently Added rows per library (Grouped Cards) */}
         {visibleLibraries.map((lib, i) => {
-          const recent = selectRecentlyAdded(mediaItems, lib.id);
+          const recent = selectRecentlyAddedGrouped(mediaItems, lib);
           if (recent.length === 0) return null;
           return (
             <motion.div
@@ -135,10 +183,72 @@ export function HomePage() {
                 items={recent}
                 progressMap={watchProgress}
                 showProgress
+                onItemClick={handleCardClick}
               />
             </motion.div>
           );
         })}
+
+        {/* Opt-In Trakt Discovery Shelves (Strictly off by default, 0 telemetry) */}
+        {traktSettings?.enabled && traktSettings?.discoveryShelvesEnabled && (
+          <>
+            {traktSettings.trendingMovies && traktSettings.trendingMovies.length > 0 && (
+              <motion.div
+                initial={{ opacity: 0, y: 12 }}
+                animate={{ opacity: 1, y: 0 }}
+                className="mb-8"
+              >
+                <MediaShelf
+                  title="Trending Movies · Trakt Discovery"
+                  items={traktSettings.trendingMovies}
+                  onItemClick={handleCardClick}
+                />
+              </motion.div>
+            )}
+
+            {traktSettings.trendingShows && traktSettings.trendingShows.length > 0 && (
+              <motion.div
+                initial={{ opacity: 0, y: 12 }}
+                animate={{ opacity: 1, y: 0 }}
+                className="mb-8"
+              >
+                <MediaShelf
+                  title="Trending TV Shows · Trakt Discovery"
+                  items={traktSettings.trendingShows}
+                  onItemClick={handleCardClick}
+                />
+              </motion.div>
+            )}
+
+            {traktSettings.anticipatedMovies && traktSettings.anticipatedMovies.length > 0 && (
+              <motion.div
+                initial={{ opacity: 0, y: 12 }}
+                animate={{ opacity: 1, y: 0 }}
+                className="mb-8"
+              >
+                <MediaShelf
+                  title="Anticipated Movies · Trakt Discovery"
+                  items={traktSettings.anticipatedMovies}
+                  onItemClick={handleCardClick}
+                />
+              </motion.div>
+            )}
+
+            {traktSettings.anticipatedShows && traktSettings.anticipatedShows.length > 0 && (
+              <motion.div
+                initial={{ opacity: 0, y: 12 }}
+                animate={{ opacity: 1, y: 0 }}
+                className="mb-8"
+              >
+                <MediaShelf
+                  title="Anticipated TV Shows · Trakt Discovery"
+                  items={traktSettings.anticipatedShows}
+                  onItemClick={handleCardClick}
+                />
+              </motion.div>
+            )}
+          </>
+        )}
 
         <div className="h-8" />
       </div>

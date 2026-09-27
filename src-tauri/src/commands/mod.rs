@@ -9,3 +9,6 @@ pub mod artwork;
 pub mod rclone_sync;
 pub mod download;
 pub mod stream_ingest;
+pub mod vault_crypto;
+pub mod kaggle;
+pub mod iptv;

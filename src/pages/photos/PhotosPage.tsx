@@ -1,12 +1,16 @@
 import { useState, useEffect } from "react";
+import { useNavigate } from "react-router-dom";
 import { motion, AnimatePresence } from "framer-motion";
 import {
   Images, Plus, Lock, Unlock, Shield, ShieldAlert,
   HardDrive, Trash2, Calendar, FileText, Image as ImageIcon,
-  ExternalLink, Sparkles
+  ExternalLink, Sparkles, RefreshCw, FolderPlus, Folder, Settings
 } from "lucide-react";
-import { useAppStore, type PhotoGallery } from "../../store/appStore";
+import { useAppStore, type PhotoGallery, isLocalPath } from "../../store/appStore";
+import { useToastStore } from "../../store/toastStore";
+import { scanLibrary } from "../../lib/scanner";
 import { PhotoUploadModal } from "../../components/photos/PhotoUploadModal";
+import { PhotoSetupModal } from "../../components/photos/PhotoSetupModal";
 import { PhotoGalleryViewer } from "../../components/photos/PhotoGalleryViewer";
 import { AdultPinLock } from "../../components/adult/AdultPinLock";
 import { loadAndDecryptVaultPhoto } from "../../lib/photoVault";
@@ -58,7 +62,7 @@ function GalleryCard({
     return () => {
       cancelled = true;
     };
-  }, [gallery.id, gallery.photos, isLockedAdult, gallery.isAdult, rcloneConfigPath, localStorageCapMb]);
+  }, [gallery.id, gallery.photos[0]?.id, isLockedAdult, gallery.isAdult, rcloneConfigPath, localStorageCapMb]);
 
   return (
     <div
@@ -73,7 +77,7 @@ function GalleryCard({
               <Lock size={22} />
             </div>
             <span className="font-display text-sm tracking-wider text-danger uppercase">
-              Locked Adult Vault
+              Locked Adult Photos
             </span>
             <span className="text-[11px] font-body text-subtle">
               Click to unlock with PIN
@@ -89,7 +93,7 @@ function GalleryCard({
           <div className="flex flex-col items-center justify-center text-subtle/50">
             <ImageIcon size={36} />
             <span className="text-[11px] font-mono mt-1">
-              {loadingCover ? "Decrypting..." : "No cover photo"}
+              {loadingCover ? "Loading..." : "No cover photo"}
             </span>
           </div>
         )}
@@ -102,7 +106,15 @@ function GalleryCard({
                 ADULT
               </span>
             )}
-            {gallery.photos[0]?.remotePath || gallery.remotePath ? (
+            {gallery.remoteName === "LOCAL" || (gallery.photos[0]?.remotePath && isLocalPath(gallery.photos[0]?.remotePath)) ? (
+              <span className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-void/70 text-emerald-400 border border-emerald-500/30 backdrop-blur-md">
+                LOCAL
+              </span>
+            ) : gallery.remoteName?.toLowerCase().includes("crypt") ? (
+              <span className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-void/70 text-accent border border-accent/30 backdrop-blur-md">
+                RCLONE CRYPT
+              </span>
+            ) : gallery.photos[0]?.remotePath || gallery.remotePath ? (
               <span className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-void/70 text-teal border border-teal/30 backdrop-blur-md">
                 {gallery.remoteName ? gallery.remoteName.toUpperCase() : "CLOUD"}
               </span>
@@ -166,19 +178,35 @@ function GalleryCard({
 }
 
 export function PhotosPage() {
+  const navigate = useNavigate();
   const {
     galleries,
+    libraries,
+    tmdbApiKey,
+    thePornDbApiKey,
+    scanState,
     adultSettings,
+    photoSettings,
     removeGallery,
     setAdultUnlocked,
   } = useAppStore();
 
+  const photoLibraries = libraries.filter((l) => l.type === "photos");
+
   const [activeFilter, setActiveFilter] = useState<"all" | "public" | "adult">("all");
   const [isUploadModalOpen, setIsUploadModalOpen] = useState(false);
+  const [isSetupModalOpen, setIsSetupModalOpen] = useState(false);
   const [targetGalleryId, setTargetGalleryId] = useState<string | undefined>(undefined);
   const [uploadInitialAdult, setUploadInitialAdult] = useState(false);
   const [activeViewerGallery, setActiveViewerGallery] = useState<PhotoGallery | null>(null);
   const [pinPromptGallery, setPinPromptGallery] = useState<PhotoGallery | null>(null);
+
+  // Automatically prompt for storage setup if not yet configured and no photo libraries exist
+  useEffect(() => {
+    if (!photoSettings.configured && photoLibraries.length === 0) {
+      setIsSetupModalOpen(true);
+    }
+  }, [photoSettings.configured, photoLibraries.length]);
 
   const galleryList = Object.values(galleries || {}).sort((a, b) => b.createdAt - a.createdAt);
 
@@ -194,6 +222,20 @@ export function PhotosPage() {
   });
 
   const totalPhotos = galleryList.reduce((acc, g) => acc + g.photos.length, 0);
+
+  const handleScanPhotoLibraries = async () => {
+    if (photoLibraries.length === 0) {
+      useToastStore
+        .getState()
+        .addToast("No photo libraries configured yet. Add a local or cloud folder in Settings > Libraries.", "info");
+      navigate("/settings");
+      return;
+    }
+
+    for (const lib of photoLibraries) {
+      await scanLibrary(lib, { tmdb: tmdbApiKey, theporndb: thePornDbApiKey });
+    }
+  };
 
   const handleOpenGallery = (gallery: PhotoGallery) => {
     if (gallery.isAdult && isAdultLocked) {
@@ -241,28 +283,54 @@ export function PhotosPage() {
         <div>
           <div className="flex items-center gap-3">
             <h1 className="font-display text-4xl text-bright tracking-wider">
-              PHOTO VAULT
+              PHOTOS
             </h1>
             <span className="px-3 py-1 rounded-full text-xs font-mono font-bold bg-accent/10 text-accent border border-accent/20 flex items-center gap-1.5">
-              <Sparkles size={13} />
-              Encrypted Photo Vault
+              {photoSettings.isEncrypted ? <Lock size={13} /> : <HardDrive size={13} />}
+              {photoSettings.configured
+                ? photoSettings.isEncrypted
+                  ? `Encrypted (${photoSettings.remoteName})`
+                  : `Storage: ${photoSettings.remoteName}`
+                : "Photo Library"}
             </span>
           </div>
           <p className="text-subtle font-body text-sm mt-1">
-            Universal Client-Side AES-256-GCM Zero-Knowledge Encryption
+            Organize, view, and back up your personal photos with optional Rclone Crypt protection
           </p>
         </div>
 
         {/* Top Actions */}
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-3 flex-wrap">
+          <button
+            onClick={() => setIsSetupModalOpen(true)}
+            className="px-4 py-2.5 rounded-xl bg-panel hover:bg-muted border border-border text-subtle hover:text-bright text-xs font-body flex items-center gap-2 transition-all"
+            title="Configure Photo Storage Remote"
+          >
+            <Folder size={14} className="text-accent" />
+            <span>Storage Setup</span>
+          </button>
+
+          <button
+            onClick={handleScanPhotoLibraries}
+            disabled={scanState.status === "scanning"}
+            className="px-4 py-2.5 rounded-xl bg-panel hover:bg-muted border border-border text-subtle hover:text-bright text-xs font-body flex items-center gap-2 transition-all disabled:opacity-50"
+            title="Scan configured photo folders"
+          >
+            <RefreshCw
+              size={14}
+              className={scanState.status === "scanning" && photoLibraries.some((l) => l.name === scanState.currentLibrary) ? "animate-spin text-accent" : ""}
+            />
+            <span>Scan Libraries</span>
+          </button>
+
           {adultSettings.pinEnabled && adultSettings.unlocked && (
             <button
               onClick={() => setAdultUnlocked(false)}
               className="px-4 py-2.5 rounded-xl bg-panel hover:bg-muted border border-border text-subtle hover:text-bright text-xs font-body flex items-center gap-2 transition-all"
-              title="Lock Adult Vault"
+              title="Lock Adult Photos"
             >
               <Lock size={14} className="text-danger" />
-              <span>Lock Vault</span>
+              <span>Lock Adult</span>
             </button>
           )}
 
@@ -320,7 +388,14 @@ export function PhotosPage() {
         <div className="flex items-center gap-4 text-xs font-mono text-subtle">
           <span>Total Photos: <strong className="text-bright">{totalPhotos}</strong></span>
           <span>•</span>
-          <span>Security: <strong className="text-teal">AES-256-GCM Encrypted</strong></span>
+          <span>
+            Storage:{" "}
+            <strong className="text-teal">
+              {photoSettings.configured
+                ? `${photoSettings.remoteName} (${photoSettings.isEncrypted ? "Encrypted" : "Direct"})`
+                : "Unconfigured"}
+            </strong>
+          </span>
         </div>
       </div>
 
@@ -331,18 +406,37 @@ export function PhotosPage() {
             <Images size={36} />
           </div>
           <h3 className="font-display text-2xl text-bright tracking-wide mb-1">
-            NO VAULT GALLERIES FOUND
+            NO PHOTO GALLERIES FOUND
           </h3>
           <p className="font-body text-sm text-subtle max-w-md mb-6">
-            Upload single photos or an entire folder. Every image is client-side encrypted with AES-256-GCM and stored securely in your private vault.
+            Configure your photo storage or local folder, or upload photos directly to your library.
           </p>
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-3 flex-wrap justify-center">
+            <button
+              onClick={() => setIsSetupModalOpen(true)}
+              className="px-5 py-2.5 rounded-xl bg-panel hover:bg-muted border border-border text-bright text-xs font-body flex items-center gap-2 transition-all"
+            >
+              <Folder size={15} className="text-accent" />
+              <span>Configure Storage</span>
+            </button>
+
+            {photoLibraries.length > 0 && (
+              <button
+                onClick={handleScanPhotoLibraries}
+                disabled={scanState.status === "scanning"}
+                className="px-5 py-2.5 rounded-xl bg-panel hover:bg-muted border border-border text-bright text-xs font-body flex items-center gap-2 transition-all disabled:opacity-50"
+              >
+                <RefreshCw size={14} className={scanState.status === "scanning" ? "animate-spin text-accent" : "text-accent"} />
+                <span>Scan Configured Libraries</span>
+              </button>
+            )}
+
             <button
               onClick={() => handleOpenNewUpload(false)}
               className="px-6 py-2.5 rounded-xl bg-accent hover:bg-accent-glow text-void font-body text-sm font-semibold flex items-center gap-2 transition-all shadow-accent-glow"
             >
               <Plus size={16} />
-              <span>Create First Gallery</span>
+              <span>Upload First Gallery</span>
             </button>
             {!adultSettings.hidden && (
               <button
@@ -350,7 +444,7 @@ export function PhotosPage() {
                 className="px-4 py-2.5 rounded-xl bg-panel hover:bg-muted border border-border text-subtle hover:text-danger text-sm font-body flex items-center gap-2 transition-all"
               >
                 <Shield size={15} className="text-danger" />
-                <span>Create Adult Vault</span>
+                <span>Upload Adult Gallery</span>
               </button>
             )}
           </div>
@@ -369,6 +463,17 @@ export function PhotosPage() {
           ))}
         </div>
       )}
+
+      {/* Storage Setup Modal */}
+      <AnimatePresence>
+        {isSetupModalOpen && (
+          <PhotoSetupModal
+            isOpen={isSetupModalOpen}
+            onClose={() => setIsSetupModalOpen(false)}
+            onConfigured={() => handleScanPhotoLibraries()}
+          />
+        )}
+      </AnimatePresence>
 
       {/* Upload Modal */}
       <AnimatePresence>

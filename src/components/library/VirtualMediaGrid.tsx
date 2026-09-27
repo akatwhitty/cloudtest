@@ -7,6 +7,7 @@ type Props = {
   items: MediaItem[];
   progressMap: Record<string, WatchProgress>;
   onPlay?: (item: MediaItem) => void;
+  tracksByCardId?: Map<string, MediaItem[]>;
   /** The page's scrolling element. The grid sits inside it, below other content. */
   scrollRef: RefObject<HTMLElement | null>;
   /** Minimum card width in px; column count is derived from container width. */
@@ -28,6 +29,7 @@ export function VirtualMediaGrid({
   items,
   progressMap,
   onPlay,
+  tracksByCardId,
   scrollRef,
   minCardWidth = 150,
   gap = 16,
@@ -99,6 +101,7 @@ export function VirtualMediaGrid({
                   item={item}
                   progress={progressMap[item.id]}
                   onPlay={onPlay}
+                  groupTracks={tracksByCardId?.get(item.id)}
                   // Stagger within the row only, so scrolling doesn't replay a
                   // long entry animation.
                   index={i}

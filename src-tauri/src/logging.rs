@@ -8,16 +8,51 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 use tauri::{AppHandle, Manager};
 
 /// Roll the log over at this size so it can't grow without bound.
 const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
 
+#[derive(Clone)]
 pub struct Logger {
     path: PathBuf,
-    file: Mutex<Option<File>>,
+    file: Arc<Mutex<Option<File>>>,
 }
+
+pub static GLOBAL_LOGGER: OnceLock<Logger> = OnceLock::new();
+
+struct StandardLogBridge;
+
+impl log::Log for StandardLogBridge {
+    fn enabled(&self, _metadata: &log::Metadata) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record) {
+        if let Some(logger) = GLOBAL_LOGGER.get() {
+            let level = match record.level() {
+                log::Level::Error => "error",
+                log::Level::Warn => "warn",
+                log::Level::Info => "info",
+                log::Level::Debug => "debug",
+                log::Level::Trace => "trace",
+            };
+            logger.log(level, record.target(), &format!("{}", record.args()));
+        }
+    }
+
+    fn flush(&self) {
+        if let Some(logger) = GLOBAL_LOGGER.get() {
+            let mut guard = logger.file.lock().unwrap();
+            if let Some(file) = guard.as_mut() {
+                let _ = file.flush();
+            }
+        }
+    }
+}
+
+static BRIDGE: StandardLogBridge = StandardLogBridge;
 
 impl Logger {
     pub fn new(log_dir: PathBuf) -> Self {
@@ -25,10 +60,13 @@ impl Logger {
         let path = log_dir.join("rcloneflix.log");
         let logger = Logger {
             path: path.clone(),
-            file: Mutex::new(None),
+            file: Arc::new(Mutex::new(None)),
         };
         logger.rotate_if_needed();
         logger.open();
+        let _ = GLOBAL_LOGGER.set(logger.clone());
+        let _ = log::set_logger(&BRIDGE);
+        log::set_max_level(log::LevelFilter::Debug);
         logger
     }
 
@@ -107,7 +145,9 @@ fn now_iso8601() -> String {
 
 /// Log from anywhere with an `AppHandle`.
 pub fn log(app: &AppHandle, level: &str, target: &str, message: impl AsRef<str>) {
-    if let Some(logger) = app.try_state::<Logger>() {
+    if let Some(logger) = GLOBAL_LOGGER.get() {
+        logger.log(level, target, message.as_ref());
+    } else if let Some(logger) = app.try_state::<Logger>() {
         logger.log(level, target, message.as_ref());
     }
 }

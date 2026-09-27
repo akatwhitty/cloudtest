@@ -1,18 +1,29 @@
 import { useState, useMemo } from "react";
 import { useNavigate } from "react-router-dom";
 import { motion, AnimatePresence } from "framer-motion";
-import { Search, RefreshCw, Sparkles } from "lucide-react";
+import { Search, RefreshCw, Sparkles, SortAsc } from "lucide-react";
 import { useAppStore, selectTvShows, type TvShow } from "../../store/appStore";
 import { ScanBar } from "../../components/common/ScanBar";
+import { ExpiredPassBanner } from "../../components/accessPass/ExpiredPassBanner";
 import { MediaShelf } from "../../components/library/MediaShelf";
 import { scanLibrary, refreshLibraryMetadata } from "../../lib/scanner";
 import { selectInProgress } from "../../store/appStore";
+
+type TvSortKey = "addedAt" | "year" | "title" | "rating";
 
 export function TvLibraryPage() {
   const { libraries, mediaItems, watchProgress, scanState, tmdbApiKey, thePornDbApiKey } =
     useAppStore();
   const [search, setSearch] = useState("");
+  const [sort, setSort] = useState<TvSortKey>(() => {
+    return (localStorage.getItem("rcloneflix_sort_tv") as TvSortKey) || "addedAt";
+  });
   const navigate = useNavigate();
+
+  const handleSortChange = (newSort: TvSortKey) => {
+    setSort(newSort);
+    localStorage.setItem("rcloneflix_sort_tv", newSort);
+  };
 
   const tvLibraries = useMemo(
     () => libraries.filter((l) => l.type === "tv"),
@@ -28,11 +39,40 @@ export function TvLibraryPage() {
     return selectTvShows(tvItems);
   }, [mediaItems, tvLibraries]);
 
+  const showAddedAtMap = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const s of shows) {
+      let maxAdded = 0;
+      for (const season of Object.values(s.seasons)) {
+        for (const ep of season.episodes) {
+          if (ep.addedAt > maxAdded) maxAdded = ep.addedAt;
+        }
+      }
+      map.set(s.showId, maxAdded);
+    }
+    return map;
+  }, [shows]);
+
   const filtered = useMemo(() => {
-    if (!search.trim()) return shows;
-    const q = search.toLowerCase();
-    return shows.filter((s) => s.title.toLowerCase().includes(q));
-  }, [shows, search]);
+    let list = shows;
+    if (search.trim()) {
+      const q = search.toLowerCase();
+      list = list.filter((s) => s.title.toLowerCase().includes(q));
+    }
+    return [...list].sort((a, b) => {
+      switch (sort) {
+        case "title":
+          return a.title.localeCompare(b.title);
+        case "year":
+          return (b.year ?? 0) - (a.year ?? 0);
+        case "rating":
+          return (b.rating ?? 0) - (a.rating ?? 0);
+        case "addedAt":
+        default:
+          return (showAddedAtMap.get(b.showId) ?? 0) - (showAddedAtMap.get(a.showId) ?? 0);
+      }
+    });
+  }, [shows, search, sort, showAddedAtMap]);
 
   // Continue watching - TV episodes only
   const inProgress = useMemo(() => {
@@ -44,6 +84,7 @@ export function TvLibraryPage() {
   return (
     <div className="flex flex-col h-full">
       <ScanBar libraryId={library?.id} />
+      <ExpiredPassBanner />
       <div className="flex-1 overflow-y-auto">
         {/* Header */}
         <div className="px-8 pt-8 pb-4 flex items-end justify-between">
@@ -107,9 +148,9 @@ export function TvLibraryPage() {
           </div>
         )}
 
-        {/* Search */}
-        <div className="px-8 mb-6">
-          <div className="relative max-w-xs">
+        {/* Search & Sort */}
+        <div className="px-8 mb-6 flex items-center gap-3">
+          <div className="relative flex-1 max-w-xs">
             <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-subtle" />
             <input
               type="text"
@@ -118,6 +159,22 @@ export function TvLibraryPage() {
               placeholder="Search shows..."
               className="input-field pl-9 py-2 text-sm"
             />
+          </div>
+          <div className="relative">
+            <SortAsc
+              size={14}
+              className="absolute left-3 top-1/2 -translate-y-1/2 text-subtle pointer-events-none"
+            />
+            <select
+              value={sort}
+              onChange={(e) => handleSortChange(e.target.value as TvSortKey)}
+              className="input-field pl-9 py-2 text-sm appearance-none pr-8 cursor-pointer"
+            >
+              <option value="addedAt">Recently Added</option>
+              <option value="year">Recently Released</option>
+              <option value="title">Title (A → Z)</option>
+              <option value="rating">Highest Rated</option>
+            </select>
           </div>
         </div>
 

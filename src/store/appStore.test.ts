@@ -6,6 +6,7 @@ import {
   selectInProgress,
   selectFavoriteItems,
   selectPlaylistItems,
+  selectRecentlyAddedGrouped,
   isItemFavorited,
   isLocalPath,
   deduplicateMediaItems,
@@ -412,3 +413,184 @@ describe("deduplicateMediaItems & defer to local", () => {
     expect(progress["rem-prog"]?.position).toBe(120);
   });
 });
+
+describe("Music Cover Art Inheritance", () => {
+  it("strictly propagates album posterUrl to all tracks in the album", () => {
+    const items = asMap([
+      item({
+        id: "tr1",
+        libraryType: "music",
+        artist: "Radiohead",
+        album: "OK Computer",
+        title: "Airbag",
+        posterUrl: "https://example.com/ok-computer.jpg",
+      }),
+      item({
+        id: "tr2",
+        libraryType: "music",
+        artist: "Radiohead",
+        album: "OK Computer",
+        title: "Paranoid Android",
+        posterUrl: "https://example.com/single-artwork.jpg", // Single release artwork
+      }),
+      item({
+        id: "tr3",
+        libraryType: "music",
+        artist: "Radiohead",
+        album: "OK Computer",
+        title: "Subterranean Homesick Alien",
+        posterUrl: undefined,
+      }),
+    ]);
+
+    const artists = selectMusicArtists(items, "lib1");
+    expect(artists).toHaveLength(1);
+    const album = artists[0].albums["OK Computer"];
+    expect(album).toBeDefined();
+    // All tracks must strictly inherit the album's artwork
+    for (const track of album.tracks) {
+      expect(track.posterUrl).toBe(album.posterUrl);
+    }
+  });
+});
+
+describe("selectRecentlyAddedGrouped", () => {
+  it("groups recently added TV episodes by show with season/episode count badges", () => {
+    const items = asMap([
+      item({
+        id: "ep1",
+        libraryType: "tv",
+        showId: "show-breaking-bad",
+        showTitle: "Breaking Bad",
+        season: 1,
+        episode: 1,
+        addedAt: 100,
+        showPosterUrl: "https://example.com/bb.jpg",
+      }),
+      item({
+        id: "ep2",
+        libraryType: "tv",
+        showId: "show-breaking-bad",
+        showTitle: "Breaking Bad",
+        season: 1,
+        episode: 2,
+        addedAt: 200,
+        showPosterUrl: "https://example.com/bb.jpg",
+      }),
+      item({
+        id: "ep3",
+        libraryType: "tv",
+        showId: "show-breaking-bad",
+        showTitle: "Breaking Bad",
+        season: 1,
+        episode: 3,
+        addedAt: 300,
+        showPosterUrl: "https://example.com/bb.jpg",
+      }),
+    ]);
+
+    const grouped = selectRecentlyAddedGrouped(items, { id: "lib1", name: "TV", type: "tv", remotePaths: [] });
+    expect(grouped).toHaveLength(1);
+    const showCard = grouped[0];
+    expect(showCard.title).toBe("Breaking Bad");
+    expect(showCard.badge).toBe("Season 1 Added");
+    expect(showCard.itemCount).toBe(3);
+    expect(showCard.groupType).toBe("show");
+    expect(showCard.addedAt).toBe(300);
+  });
+
+  it("groups recently added music tracks by album with track count badge", () => {
+    const items = asMap([
+      item({
+        id: "m1",
+        libraryType: "music",
+        artist: "Daft Punk",
+        album: "Discovery",
+        title: "One More Time",
+        addedAt: 100,
+        posterUrl: "https://example.com/discovery.jpg",
+      }),
+      item({
+        id: "m2",
+        libraryType: "music",
+        artist: "Daft Punk",
+        album: "Discovery",
+        title: "Aerodynamic",
+        addedAt: 150,
+        posterUrl: "https://example.com/discovery.jpg",
+      }),
+    ]);
+
+    const grouped = selectRecentlyAddedGrouped(items, { id: "lib1", name: "Music", type: "music", remotePaths: [] });
+    expect(grouped).toHaveLength(1);
+    const albumCard = grouped[0];
+    expect(albumCard.title).toBe("Discovery");
+    expect(albumCard.badge).toBe("2 Tracks");
+    expect(albumCard.groupType).toBe("album");
+    expect(albumCard.posterUrl).toBe("https://example.com/discovery.jpg");
+  });
+
+  it("groups multi-file audiobooks into a single book card with chapter count badge", () => {
+    const items = asMap([
+      item({
+        id: "ch1",
+        libraryType: "audiobooks",
+        title: "Chapter 1",
+        album: "Project Hail Mary",
+        author: "Andy Weir",
+        addedAt: 100,
+        posterUrl: "https://example.com/phm.jpg",
+      }),
+      item({
+        id: "ch2",
+        libraryType: "audiobooks",
+        title: "Chapter 2",
+        album: "Project Hail Mary",
+        author: "Andy Weir",
+        addedAt: 200,
+        posterUrl: "https://example.com/phm.jpg",
+      }),
+    ]);
+
+    const grouped = selectRecentlyAddedGrouped(items, { id: "lib1", name: "Audiobooks", type: "audiobooks", remotePaths: [] });
+    expect(grouped).toHaveLength(1);
+    const bookCard = grouped[0];
+    expect(bookCard.title).toBe("Project Hail Mary");
+    expect(bookCard.badge).toBe("2 Chapters");
+    expect(bookCard.groupType).toBe("book");
+    expect(bookCard.addedAt).toBe(200);
+  });
+});
+
+describe("Audio Bookmarks Store Actions", () => {
+  it("adds, sorts, and removes bookmarks for a media item", () => {
+    const store = useAppStore.getState();
+    store.addAudioBookmark({
+      id: "bm2",
+      itemId: "track1",
+      timestamp: 120,
+      title: "Climax",
+      createdAt: Date.now(),
+    });
+    store.addAudioBookmark({
+      id: "bm1",
+      itemId: "track1",
+      timestamp: 30,
+      title: "Intro",
+      createdAt: Date.now(),
+    });
+
+    const bms = useAppStore.getState().audioBookmarks["track1"];
+    expect(bms).toHaveLength(2);
+    // Should be sorted ascending by timestamp
+    expect(bms[0].id).toBe("bm1");
+    expect(bms[1].id).toBe("bm2");
+
+    // Remove one
+    useAppStore.getState().removeAudioBookmark("track1", "bm1");
+    const updated = useAppStore.getState().audioBookmarks["track1"];
+    expect(updated).toHaveLength(1);
+    expect(updated[0].id).toBe("bm2");
+  });
+});
+

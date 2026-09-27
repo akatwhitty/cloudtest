@@ -1,7 +1,8 @@
 import { useMemo, useState, useRef, useEffect } from "react";
+import { useLocation } from "react-router-dom";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { motion } from "framer-motion";
-import { ChevronLeft, Search, Music, Disc3, Clock, RefreshCw, Play, Download, Sparkles } from "lucide-react";
+import { ChevronLeft, Search, Music, Disc3, Clock, RefreshCw, Play, Download, Sparkles, SortAsc } from "lucide-react";
 import {
   useAppStore,
   selectMusicArtists,
@@ -18,6 +19,7 @@ import { FavoriteButton } from "../../components/common/FavoriteButton";
 import { AddToPlaylistButton } from "../../components/playlist/AddToPlaylistButton";
 
 type View = "artists" | "albums" | "tracks";
+type MusicSortKey = "name" | "addedAt" | "year";
 
 const PALETTE = [
   "from-indigo-900 to-indigo-800",
@@ -36,13 +38,22 @@ function formatDuration(seconds: number | undefined) {
 }
 
 export function MusicLibraryPage() {
+  const location = useLocation();
   const { libraries, mediaItems, tmdbApiKey, thePornDbApiKey, scanState } = useAppStore();
   const scrollRef = useRef<HTMLDivElement>(null);
   const [view, setView] = useState<View>("artists");
+  const [sort, setSort] = useState<MusicSortKey>(() => {
+    return (localStorage.getItem("rcloneflix_sort_music") as MusicSortKey) || "name";
+  });
   const [selectedArtist, setSelectedArtist] = useState<MusicArtist | null>(null);
   const [selectedAlbum, setSelectedAlbum] = useState<MusicAlbum | null>(null);
   const [search, setSearch] = useState("");
   const [fixMatchTarget, setFixMatchTarget] = useState<MediaItem | null>(null);
+
+  const handleSortChange = (newSort: MusicSortKey) => {
+    setSort(newSort);
+    localStorage.setItem("rcloneflix_sort_music", newSort);
+  };
 
   const musicLibraries = useMemo(
     () => libraries.filter((l) => l.type === "music"),
@@ -60,19 +71,59 @@ export function MusicLibraryPage() {
     return selectMusicArtists(musicItems);
   }, [mediaItems, musicLibraries]);
 
+  const artistAddedAtMap = useMemo(() => {
+    const map = new Map<string, { newestAddedAt: number; newestYear: number }>();
+    for (const a of artists) {
+      let maxAdded = 0;
+      let maxYear = 0;
+      for (const alb of Object.values(a.albums)) {
+        if (alb.year && alb.year > maxYear) maxYear = alb.year;
+        for (const t of alb.tracks) {
+          if (t.addedAt > maxAdded) maxAdded = t.addedAt;
+          if (t.year && t.year > maxYear) maxYear = t.year;
+        }
+      }
+      map.set(a.name, { newestAddedAt: maxAdded, newestYear: maxYear });
+    }
+    return map;
+  }, [artists]);
+
   const filteredArtists = useMemo(() => {
-    if (!search.trim()) return artists;
-    const q = search.toLowerCase();
-    return artists.filter((a) => a.name.toLowerCase().includes(q));
-  }, [artists, search]);
+    let list = artists;
+    if (search.trim()) {
+      const q = search.toLowerCase();
+      list = list.filter((a) => a.name.toLowerCase().includes(q));
+    }
+    return [...list].sort((a, b) => {
+      if (sort === "addedAt") {
+        return (artistAddedAtMap.get(b.name)?.newestAddedAt ?? 0) - (artistAddedAtMap.get(a.name)?.newestAddedAt ?? 0);
+      }
+      if (sort === "year") {
+        return (artistAddedAtMap.get(b.name)?.newestYear ?? 0) - (artistAddedAtMap.get(a.name)?.newestYear ?? 0);
+      }
+      return a.name.localeCompare(b.name);
+    });
+  }, [artists, search, sort, artistAddedAtMap]);
 
   const filteredAlbums = useMemo(() => {
     if (!selectedArtist) return [];
-    const albums = Object.values(selectedArtist.albums);
-    if (!search.trim()) return albums;
-    const q = search.toLowerCase();
-    return albums.filter((a) => a.name.toLowerCase().includes(q));
-  }, [selectedArtist, search]);
+    let albums = Object.values(selectedArtist.albums);
+    if (search.trim()) {
+      const q = search.toLowerCase();
+      albums = albums.filter((a) => a.name.toLowerCase().includes(q));
+    }
+    return [...albums].sort((a, b) => {
+      if (sort === "year") {
+        return (b.year ?? 0) - (a.year ?? 0);
+      }
+      if (sort === "addedAt") {
+        const bAdded = Math.max(...b.tracks.map((t) => t.addedAt), 0);
+        const aAdded = Math.max(...a.tracks.map((t) => t.addedAt), 0);
+        return bAdded - aAdded;
+      }
+      return a.name.localeCompare(b.name);
+    });
+  }, [selectedArtist, search, sort]);
 
   const filteredTracks = useMemo(() => {
     if (!selectedAlbum) return [];
@@ -87,6 +138,63 @@ export function MusicLibraryPage() {
     if (album !== undefined) setSelectedAlbum(album);
     setView(next);
   };
+
+  // Automatically navigate directly to album details if passed in location.state (e.g. from Continue Playing)
+  useEffect(() => {
+    const state = location.state as {
+      artistName?: string;
+      albumName?: string;
+      trackId?: string;
+    } | null;
+
+    if (!state || artists.length === 0) return;
+
+    let targetArtist: MusicArtist | undefined;
+    if (state.artistName) {
+      targetArtist = artists.find(
+        (a) => a.name.toLowerCase() === state.artistName?.toLowerCase()
+      );
+    }
+
+    // If artist not found by name, search across all artists for the matching album or track
+    if (!targetArtist) {
+      for (const a of artists) {
+        if (state.albumName && Object.keys(a.albums).some((alb) => alb.toLowerCase() === state.albumName?.toLowerCase())) {
+          targetArtist = a;
+          break;
+        }
+        if (state.trackId && Object.values(a.albums).some((alb) => alb.tracks.some((t) => t.id === state.trackId))) {
+          targetArtist = a;
+          break;
+        }
+      }
+    }
+
+    if (targetArtist) {
+      setSelectedArtist(targetArtist);
+      let targetAlbum: MusicAlbum | undefined;
+      if (state.albumName) {
+        targetAlbum = Object.values(targetArtist.albums).find(
+          (alb) => alb.name.toLowerCase() === state.albumName?.toLowerCase()
+        );
+      }
+      if (!targetAlbum && state.trackId) {
+        targetAlbum = Object.values(targetArtist.albums).find(
+          (alb) => alb.tracks.some((t) => t.id === state.trackId)
+        );
+      }
+      if (!targetAlbum) {
+        targetAlbum = Object.values(targetArtist.albums)[0];
+      }
+
+      if (targetAlbum) {
+        setSelectedAlbum(targetAlbum);
+        setView("tracks");
+      } else {
+        setView("albums");
+      }
+    }
+  }, [location.state, artists]);
 
   const handleBack = () => {
     setSearch("");
@@ -223,9 +331,9 @@ export function MusicLibraryPage() {
             {/* Breadcrumb */}
             {view !== "artists" && breadcrumb}
 
-            {/* Search */}
-            <div className="mb-6 max-w-xs">
-              <div className="relative">
+            {/* Search & Sort */}
+            <div className="mb-6 flex items-center gap-3">
+              <div className="relative flex-1 max-w-xs">
                 <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-subtle" />
                 <input
                   type="text"
@@ -238,6 +346,23 @@ export function MusicLibraryPage() {
                   className="input-field pl-9 py-2 text-sm w-full"
                 />
               </div>
+              {view !== "tracks" && (
+                <div className="relative">
+                  <SortAsc
+                    size={14}
+                    className="absolute left-3 top-1/2 -translate-y-1/2 text-subtle pointer-events-none"
+                  />
+                  <select
+                    value={sort}
+                    onChange={(e) => handleSortChange(e.target.value as MusicSortKey)}
+                    className="input-field pl-9 py-2 text-sm appearance-none pr-8 cursor-pointer"
+                  >
+                    <option value="name">Name (A → Z)</option>
+                    <option value="addedAt">Recently Added</option>
+                    <option value="year">Recently Released</option>
+                  </select>
+                </div>
+              )}
             </div>
 
             {/* Artists grid */}

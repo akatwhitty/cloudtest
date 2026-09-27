@@ -54,6 +54,7 @@ pub async fn scan_library_files(
     remote_path: String,
     library_id: String,
     known_paths: Vec<String>,
+    library_type: Option<String>,
 ) -> Result<LibraryScanResult, String> {
     let rclone = rclone_binary(&app);
     let started = std::time::Instant::now();
@@ -126,25 +127,33 @@ pub async fn scan_library_files(
 
     let mut new_files = Vec::new();
     let mut found_paths = std::collections::HashSet::new();
+    let is_photos = library_type.as_deref() == Some("photos");
 
     for item in &items {
         if item.is_dir { continue; }
 
-        // Only include media file extensions
+        // Filter extensions based on library type
         let ext = item.name.rsplit('.').next().unwrap_or("").to_lowercase();
-        let is_media = matches!(
-            ext.as_str(),
-            // video
-            "mkv" | "mp4" | "avi" | "mov" | "wmv" | "m4v" | "ts" | "m2ts" | "mts"
-            | "webm" | "mpg" | "mpeg" | "flv" | "3gp" | "ogv" | "divx" | "vob"
-            // audio
-            | "mp3" | "flac" | "aac" | "ogg" | "oga" | "m4a" | "wav" | "opus"
-            | "wma" | "aiff" | "alac" | "ape"
-            // books
-            | "epub" | "pdf"
-            // audiobooks
-            | "m4b" | "aax" | "aa"
-        );
+        let is_media = if is_photos {
+            matches!(
+                ext.as_str(),
+                "jpg" | "jpeg" | "png" | "webp" | "gif" | "avif" | "heic" | "heif" | "bmp" | "tiff" | "svg" | "enc"
+            )
+        } else {
+            matches!(
+                ext.as_str(),
+                // video
+                "mkv" | "mp4" | "avi" | "mov" | "wmv" | "m4v" | "ts" | "m2ts" | "mts"
+                | "webm" | "mpg" | "mpeg" | "flv" | "3gp" | "ogv" | "divx" | "vob"
+                // audio
+                | "mp3" | "flac" | "aac" | "ogg" | "oga" | "m4a" | "wav" | "opus"
+                | "wma" | "aiff" | "alac" | "ape"
+                // books
+                | "epub" | "pdf"
+                // audiobooks
+                | "m4b" | "aax" | "aa"
+            )
+        };
 
         if !is_media { continue; }
 

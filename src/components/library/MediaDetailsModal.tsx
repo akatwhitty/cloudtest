@@ -1,4 +1,5 @@
 import { useState, useEffect } from "react";
+import { createPortal } from "react-dom";
 import { motion, AnimatePresence } from "framer-motion";
 import {
   X,
@@ -14,13 +15,19 @@ import {
   Star,
   ExternalLink,
   Info,
+  Trash2,
+  Zap,
+  BookOpen,
 } from "lucide-react";
+import { CloudTranscodeModal } from "./CloudTranscodeModal";
+import { AudiobookConverterModal } from "../audiobooks/AudiobookConverterModal";
 import {
   useAppStore,
   isItemFavorited,
   type MediaItem,
   type WatchProgress,
 } from "../../store/appStore";
+import { useToastStore } from "../../store/toastStore";
 import { useArtwork } from "../../lib/artwork";
 import { resolveTrailer } from "../../lib/trailer";
 import { invoke } from "@tauri-apps/api/core";
@@ -70,12 +77,18 @@ export function MediaDetailsModal({
   const [showFixMatch, setShowFixMatch] = useState(false);
   const [showPlaylistModal, setShowPlaylistModal] = useState(false);
   const [isDownloaded, setIsDownloaded] = useState(false);
+  const [showCloudTranscode, setShowCloudTranscode] = useState(false);
+  const [showAudiobookConvert, setShowAudiobookConvert] = useState(false);
 
-  const posterSrc = useArtwork(item.posterUrl);
+  const [posterError, setPosterError] = useState(false);
+  const [backdropError, setBackdropError] = useState(false);
+  const posterSrc = useArtwork(item.showPosterUrl || item.posterUrl);
   const backdropSrc = useArtwork(item.backdropUrl || item.showBackdropUrl || item.posterUrl);
 
   const isFavorite = useAppStore((s) => isItemFavorited(item, s.favorites, s.mediaItems));
   const toggleFavorite = useAppStore((s) => s.toggleFavorite);
+  const removeMediaItem = useAppStore((s) => s.removeMediaItem);
+  const addToast = useToastStore((s) => s.addToast);
 
   const downloads = useDownloadStore((s) => s.downloads);
   const isDownloading = Object.values(downloads).some(
@@ -94,9 +107,15 @@ export function MediaDetailsModal({
     };
   }, [item, downloads]);
 
-  // Preload trailer when modal opens
+  const isVideo =
+    item.libraryType === "movies" ||
+    item.libraryType === "tv" ||
+    item.groupType === "show" ||
+    (!item.libraryType && !item.author && !item.artist);
+
+  // Preload trailer when modal opens (video content only)
   useEffect(() => {
-    if (!isOpen) {
+    if (!isOpen || !isVideo) {
       setShowTrailerPlayer(false);
       return;
     }
@@ -123,7 +142,7 @@ export function MediaDetailsModal({
     return () => {
       active = false;
     };
-  }, [isOpen, item.id, item.metadataId]);
+  }, [isOpen, item.id, item.metadataId, isVideo]);
 
   if (!isOpen) return null;
 
@@ -152,7 +171,7 @@ export function MediaDetailsModal({
 
   const hasResume = progress && !progress.completed && progress.position > 15;
 
-  return (
+  return createPortal(
     <AnimatePresence>
       <div className="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6 overflow-y-auto">
         {/* Backdrop overlay */}
@@ -170,7 +189,7 @@ export function MediaDetailsModal({
           animate={{ opacity: 1, scale: 1, y: 0 }}
           exit={{ opacity: 0, scale: 0.95, y: 15 }}
           transition={{ type: "spring", duration: 0.4, bounce: 0.1 }}
-          className="relative w-full max-w-4xl max-h-[90vh] bg-surface border border-border/80 rounded-2xl shadow-2xl overflow-hidden z-10 flex flex-col my-auto"
+          className="relative w-full max-w-4xl max-h-[88vh] bg-surface border border-border/80 rounded-2xl shadow-2xl overflow-y-auto z-10 flex flex-col my-auto"
           onClick={(e) => e.stopPropagation()}
         >
           {/* Close button */}
@@ -182,12 +201,13 @@ export function MediaDetailsModal({
           </button>
 
           {/* Hero Banner with Backdrop and Quick Trailer Launcher */}
-          <div className="relative w-full h-64 sm:h-80 md:h-96 bg-panel overflow-hidden flex-shrink-0">
-            {backdropSrc ? (
+          <div className="relative w-full h-44 sm:h-56 md:h-64 bg-panel overflow-hidden flex-shrink-0">
+            {backdropSrc && !backdropError ? (
               <img
                 src={backdropSrc}
-                alt={item.title}
+                alt=""
                 className="w-full h-full object-cover object-top opacity-50 filter saturate-125"
+                onError={() => setBackdropError(true)}
               />
             ) : (
               <div className="w-full h-full bg-gradient-to-tr from-violet-950/80 via-panel to-slate-900/60" />
@@ -196,36 +216,45 @@ export function MediaDetailsModal({
             <div className="absolute inset-0 bg-gradient-to-t from-surface via-surface/60 to-transparent" />
             <div className="absolute inset-0 bg-gradient-to-r from-surface/90 via-surface/30 to-transparent" />
 
-            {/* Quick trailer badge on hero */}
-            <div className="absolute bottom-4 right-4 z-20">
-              <button
-                onClick={handleLaunchTrailer}
-                disabled={loadingTrailer}
-                className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-black/80 hover:bg-red-600 text-white text-xs font-semibold backdrop-blur-md border border-white/20 transition-all shadow-lg group active:scale-95 disabled:opacity-50"
-                title="Open official trailer in default browser"
-              >
-                {loadingTrailer ? (
-                  <Loader2 size={15} className="animate-spin text-white" />
-                ) : (
-                  <Film size={15} className="text-red-500 group-hover:text-white" />
-                )}
-                <span>{trailerId ? "Watch Official Trailer" : "Search Trailer"}</span>
-                <ExternalLink size={13} className="text-white/70 group-hover:text-white" />
-              </button>
-            </div>
+            {/* Quick trailer badge on hero - video content only */}
+            {isVideo && (
+              <div className="absolute bottom-4 right-4 z-20">
+                <button
+                  onClick={handleLaunchTrailer}
+                  disabled={loadingTrailer}
+                  className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-black/80 hover:bg-red-600 text-white text-xs font-semibold backdrop-blur-md border border-white/20 transition-all shadow-lg group active:scale-95 disabled:opacity-50"
+                  title="Open official trailer in default browser"
+                >
+                  {loadingTrailer ? (
+                    <Loader2 size={15} className="animate-spin text-white" />
+                  ) : (
+                    <Film size={15} className="text-red-500 group-hover:text-white" />
+                  )}
+                  <span>{trailerId ? "Watch Official Trailer" : "Search Trailer"}</span>
+                  <ExternalLink size={13} className="text-white/70 group-hover:text-white" />
+                </button>
+              </div>
+            )}
           </div>
 
-          {/* Details Content (Scrollable) */}
-          <div className="p-6 sm:p-8 -mt-20 sm:-mt-28 relative z-20 flex flex-col gap-6 overflow-y-auto max-h-[calc(90vh-16rem)]">
+          {/* Details Content */}
+          <div className="p-6 sm:p-8 -mt-16 sm:-mt-20 relative z-20 flex flex-col gap-6">
             {/* Top row: Poster + Title and Badges */}
             <div className="flex flex-col sm:flex-row gap-6 items-start">
               {/* Poster */}
               <div className="w-32 sm:w-44 flex-shrink-0 aspect-[2/3] rounded-xl overflow-hidden bg-panel border-2 border-border shadow-2xl">
-                {posterSrc ? (
+                {posterSrc && !posterError ? (
                   <img
                     src={posterSrc}
-                    alt={item.title}
+                    alt=""
                     className="w-full h-full object-cover"
+                    onError={(e) => {
+                      if (item.showPosterUrl && e.currentTarget.src !== item.showPosterUrl) {
+                        e.currentTarget.src = item.showPosterUrl;
+                      } else {
+                        setPosterError(true);
+                      }
+                    }}
                   />
                 ) : (
                   <div className="w-full h-full bg-panel flex items-center justify-center p-3 text-center text-xs text-subtle">
@@ -310,7 +339,17 @@ export function MediaDetailsModal({
                     className="flex items-center gap-2 px-5 py-2.5 rounded-xl bg-accent hover:bg-accent/90 text-void font-semibold text-sm transition-all shadow-md hover:shadow-accent/25 hover:scale-[1.02]"
                   >
                     <Play size={16} fill="currentColor" />
-                    {hasResume ? `Resume (${formatTime(progress.position)})` : "Play Now"}
+                    {hasResume
+                      ? (item.libraryType === "books"
+                          ? "Resume Reading"
+                          : item.libraryType === "music"
+                          ? "Resume Album"
+                          : `Resume (${formatTime(progress.position)})`)
+                      : (item.libraryType === "books"
+                          ? "Read Now"
+                          : item.libraryType === "music"
+                          ? "Play Album"
+                          : "Play Now")}
                   </button>
 
                   {hasResume && (
@@ -321,25 +360,31 @@ export function MediaDetailsModal({
                       }}
                       className="flex items-center gap-1.5 px-3 py-2.5 rounded-xl bg-panel hover:bg-muted text-subtle hover:text-text text-sm transition-colors border border-border"
                     >
-                      Start from Beginning
+                      {item.libraryType === "books"
+                        ? "Read from Beginning"
+                        : item.libraryType === "music"
+                        ? "Play from Start"
+                        : "Start from Beginning"}
                     </button>
                   )}
 
-                  {/* Trailer Button */}
-                  <button
-                    onClick={handleLaunchTrailer}
-                    disabled={loadingTrailer}
-                    className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-panel hover:bg-muted text-text text-sm font-medium transition-colors border border-border group"
-                    title={trailerId ? "Watch official trailer in default browser" : "Search YouTube for trailer"}
-                  >
-                    {loadingTrailer ? (
-                      <Loader2 size={15} className="animate-spin text-accent" />
-                    ) : (
-                      <Film size={15} className="text-red-500 group-hover:scale-110 transition-transform" />
-                    )}
-                    <span>{trailerId ? "Watch Trailer" : "Find Trailer"}</span>
-                    <ExternalLink size={12} className="text-subtle group-hover:text-text" />
-                  </button>
+                  {/* Trailer Button - video content only */}
+                  {isVideo && (
+                    <button
+                      onClick={handleLaunchTrailer}
+                      disabled={loadingTrailer}
+                      className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-panel hover:bg-muted text-text text-sm font-medium transition-colors border border-border group"
+                      title={trailerId ? "Watch official trailer in default browser" : "Search YouTube for trailer"}
+                    >
+                      {loadingTrailer ? (
+                        <Loader2 size={15} className="animate-spin text-accent" />
+                      ) : (
+                        <Film size={15} className="text-red-500 group-hover:scale-110 transition-transform" />
+                      )}
+                      <span>{trailerId ? "Watch Trailer" : "Find Trailer"}</span>
+                      <ExternalLink size={12} className="text-subtle group-hover:text-text" />
+                    </button>
+                  )}
 
                   {/* Favorite Button */}
                   <button
@@ -385,6 +430,29 @@ export function MediaDetailsModal({
                     )}
                   </button>
 
+                  {/* Cloud Transcode */}
+                  <button
+                    onClick={() => setShowCloudTranscode(true)}
+                    className="flex items-center justify-center w-10 h-10 rounded-xl bg-panel border border-border text-accent hover:text-bright hover:bg-accent/20 hover:border-accent/40 transition-colors"
+                    title="Cloud Transcode to AV1 (Kaggle)"
+                  >
+                    <Zap size={16} />
+                  </button>
+
+                  {/* Audiobook M4B Converter */}
+                  {(item.libraryType === "audiobooks" ||
+                    item.filename.toLowerCase().endsWith(".mp3") ||
+                    item.filename.toLowerCase().endsWith(".m4b") ||
+                    item.filename.toLowerCase().endsWith(".m4a")) && (
+                    <button
+                      onClick={() => setShowAudiobookConvert(true)}
+                      className="flex items-center justify-center w-10 h-10 rounded-xl bg-panel border border-border text-accent hover:text-bright hover:bg-accent/20 hover:border-accent/40 transition-colors"
+                      title="Convert / Chapterize to M4B"
+                    >
+                      <BookOpen size={16} />
+                    </button>
+                  )}
+
                   {/* Fix Match */}
                   <button
                     onClick={() => setShowFixMatch(true)}
@@ -392,6 +460,28 @@ export function MediaDetailsModal({
                     title="Fix Incorrect Metadata Match"
                   >
                     <Wrench size={15} />
+                  </button>
+
+                  {/* Delete Bookmark / Remove from Library */}
+                  <button
+                    onClick={() => {
+                      removeMediaItem(item.id);
+                      onClose();
+                      addToast(
+                        item.isSourceBookmark
+                          ? `Deleted stream bookmark "${item.title}"`
+                          : `Removed "${item.title}" from library (cloud file retained)`,
+                        "info"
+                      );
+                    }}
+                    className="flex items-center justify-center w-10 h-10 rounded-xl bg-panel border border-border text-subtle hover:text-danger hover:border-danger/30 hover:bg-danger/10 transition-colors"
+                    title={
+                      item.isSourceBookmark
+                        ? "Delete Stream Bookmark (0 MB)"
+                        : "Remove from Library View (Cloud File Retained)"
+                    }
+                  >
+                    <Trash2 size={15} />
                   </button>
                 </div>
               </div>
@@ -460,7 +550,27 @@ export function MediaDetailsModal({
           onClose={() => setShowPlaylistModal(false)}
           items={[item]}
         />
+        {showCloudTranscode && (
+          <CloudTranscodeModal
+            isOpen={true}
+            onClose={() => setShowCloudTranscode(false)}
+            sourceInput={item.remotePath}
+            initialTitle={item.showTitle ? `${item.showTitle} S${String(item.season || 1).padStart(2, "0")}E${String(item.episode || 1).padStart(2, "0")}` : item.title}
+            initialPoster={item.posterUrl || item.showPosterUrl}
+            mediaType={item.libraryType}
+          />
+        )}
+        {showAudiobookConvert && (
+          <AudiobookConverterModal
+            items={[item]}
+            onClose={() => setShowAudiobookConvert(false)}
+            onSuccess={() => {
+              setShowAudiobookConvert(false);
+            }}
+          />
+        )}
       </div>
-    </AnimatePresence>
+    </AnimatePresence>,
+    document.body
   );
 }

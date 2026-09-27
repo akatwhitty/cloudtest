@@ -1,44 +1,133 @@
-import { useState } from "react";
-import { useLocation, useNavigate } from "react-router-dom";
+import { useState, useMemo, useEffect } from "react";
+import { useLocation, useNavigate, useParams } from "react-router-dom";
 import { motion, AnimatePresence } from "framer-motion";
-import { ArrowLeft, Star, Play, ChevronDown, ChevronUp, Download } from "lucide-react";
-import { useAppStore, type TvShow, type TvEpisode } from "../../store/appStore";
+import { ArrowLeft, Star, Play, ChevronDown, ChevronUp, Download, Trash2, CheckCircle2 } from "lucide-react";
+import { useAppStore, selectTvShows, type TvShow, type TvEpisode } from "../../store/appStore";
+import { useToastStore } from "../../store/toastStore";
 import { downloadSingleItem, downloadSeason } from "../../lib/downloadManager";
 import { FavoriteButton } from "../../components/common/FavoriteButton";
 import { AddToPlaylistButton } from "../../components/playlist/AddToPlaylistButton";
 
 export function TvShowPage() {
+  const { showId } = useParams<{ showId: string }>();
   const location = useLocation();
   const navigate = useNavigate();
-  const { watchProgress } = useAppStore();
-  const show = location.state?.show as TvShow | undefined;
+  const { mediaItems, watchProgress } = useAppStore();
 
-  const [expandedSeason, setExpandedSeason] = useState<number | null>(() => {
-    if (!show) return null;
-    const seasons = Object.keys(show.seasons).map(Number).sort((a, b) => a - b);
-    return seasons[0] ?? null;
-  });
+  const show = useMemo(() => {
+    const locShow = location.state?.show as TvShow | undefined;
+    if (locShow && (!showId || locShow.showId === showId)) {
+      return locShow;
+    }
+    if (showId) {
+      const shows = selectTvShows(mediaItems);
+      const decoded = decodeURIComponent(showId);
+      const found = shows.find(
+        (s) =>
+          s.showId === showId ||
+          s.showId === decoded ||
+          s.title.toLowerCase() === decoded.toLowerCase()
+      );
+      if (found) return found;
+    }
+    return locShow;
+  }, [showId, location.state, mediaItems]);
+
+  const seasons = useMemo(() => {
+    if (!show) return [];
+    return Object.values(show.seasons).sort((a, b) => a.seasonNumber - b.seasonNumber);
+  }, [show]);
+
+  const allEpisodes = useMemo(() => {
+    if (!show) return [];
+    // Sort seasons 1..N first, then Season 0 (specials)
+    const sortedSeasons = Object.values(show.seasons).sort((a, b) => {
+      if (a.seasonNumber === 0) return 1;
+      if (b.seasonNumber === 0) return -1;
+      return a.seasonNumber - b.seasonNumber;
+    });
+    return sortedSeasons.flatMap((s) => s.episodes);
+  }, [show]);
+
+  const watchNext = useMemo(() => {
+    if (!allEpisodes.length) return null;
+
+    // 1. Look for in-progress episode
+    const inProgress = allEpisodes.find((ep) => {
+      const p = watchProgress[ep.id];
+      return p && !p.completed && p.position > 10 && (p.duration <= 0 || p.position < p.duration - 15);
+    });
+
+    if (inProgress) {
+      const p = watchProgress[inProgress.id];
+      return {
+        episode: inProgress,
+        isResume: true,
+        position: p?.position ?? 0,
+        allCompleted: false,
+      };
+    }
+
+    // 2. Look for first unwatched episode
+    const unwatched = allEpisodes.find((ep) => {
+      const p = watchProgress[ep.id];
+      return !p || !p.completed;
+    });
+
+    if (unwatched) {
+      return {
+        episode: unwatched,
+        isResume: false,
+        position: 0,
+        allCompleted: false,
+      };
+    }
+
+    // 3. Fallback: all completed
+    return {
+      episode: allEpisodes[0],
+      isResume: false,
+      position: 0,
+      allCompleted: true,
+    };
+  }, [allEpisodes, watchProgress]);
+
+  const [expandedSeason, setExpandedSeason] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (expandedSeason === null && show) {
+      if (watchNext?.episode?.season !== undefined) {
+        setExpandedSeason(watchNext.episode.season);
+      } else {
+        const sortedNums = Object.keys(show.seasons).map(Number).sort((a, b) => a - b);
+        setExpandedSeason(sortedNums[0] ?? null);
+      }
+    }
+  }, [show, watchNext, expandedSeason]);
+
+  const [posterError, setPosterError] = useState(false);
 
   if (!show) {
     return (
-      <div className="flex items-center justify-center h-full">
-        <p className="text-subtle font-body">Show not found.</p>
+      <div className="flex flex-col items-center justify-center h-full gap-3">
+        <p className="text-subtle font-body text-base">Show not found.</p>
+        <button onClick={() => navigate("/tv")} className="btn-secondary text-xs py-2 px-4">
+          Back to TV Shows
+        </button>
       </div>
     );
   }
 
-  const seasons = Object.values(show.seasons).sort((a, b) => a.seasonNumber - b.seasonNumber);
-
   return (
     <div className="flex flex-col h-full overflow-y-auto">
       {/* Backdrop hero */}
-      <div className="relative h-64 flex-shrink-0">
+      <div className="relative h-72 flex-shrink-0">
         {show.backdropUrl ? (
           <img src={show.backdropUrl} alt={show.title} className="w-full h-full object-cover" />
         ) : (
           <div className="w-full h-full bg-gradient-to-br from-panel to-muted" />
         )}
-        <div className="absolute inset-0 bg-gradient-to-t from-void via-void/60 to-transparent" />
+        <div className="absolute inset-0 bg-gradient-to-t from-void via-void/70 to-transparent" />
 
         {/* Back button */}
         <button
@@ -50,29 +139,67 @@ export function TvShowPage() {
         </button>
 
         {/* Show info overlay */}
-        <div className="absolute bottom-4 left-6 right-6 flex items-end gap-4">
-          {show.posterUrl && (
-            <img
-              src={show.posterUrl}
-              alt={show.title}
-              className="w-20 rounded-lg border border-border shadow-lg flex-shrink-0 -mb-8"
-            />
-          )}
-          <div className="pb-1">
-            <h1 className="font-display text-4xl text-white tracking-wide">{show.title.toUpperCase()}</h1>
-            <div className="flex items-center gap-3 mt-1">
-              {show.year && <span className="text-white/60 font-body text-sm">{show.year}</span>}
-              {show.rating && (
-                <span className="flex items-center gap-1 text-white/60 font-body text-sm">
-                  <Star size={12} className="text-accent" fill="currentColor" />
-                  {show.rating.toFixed(1)}
+        <div className="absolute bottom-4 left-6 right-6 flex items-end justify-between gap-4">
+          <div className="flex items-end gap-4 min-w-0">
+            {show.posterUrl && !posterError ? (
+              <img
+                src={show.posterUrl}
+                alt=""
+                className="w-24 rounded-lg border border-border shadow-2xl flex-shrink-0 -mb-8 object-cover aspect-[2/3] bg-panel"
+                onError={() => setPosterError(true)}
+              />
+            ) : null}
+            <div className="pb-1 min-w-0">
+              <h1 className="font-display text-3xl sm:text-4xl text-white tracking-wide truncate">{show.title.toUpperCase()}</h1>
+              <div className="flex items-center gap-3 mt-1.5 flex-wrap">
+                {show.year && <span className="text-white/60 font-body text-sm">{show.year}</span>}
+                {show.rating && (
+                  <span className="flex items-center gap-1 text-white/60 font-body text-sm">
+                    <Star size={12} className="text-accent" fill="currentColor" />
+                    {show.rating.toFixed(1)}
+                  </span>
+                )}
+                <span className="text-white/60 font-body text-sm">
+                  {seasons.length} Season{seasons.length !== 1 ? "s" : ""} · {show.episodeCount} Episodes
                 </span>
-              )}
-              <span className="text-white/60 font-body text-sm">
-                {seasons.length} Season{seasons.length !== 1 ? "s" : ""} · {show.episodeCount} Episodes
-              </span>
+              </div>
             </div>
           </div>
+
+          {/* Watch Next / Play Next Hero Action Button */}
+          {watchNext && (
+            <div className="flex items-center gap-2 shrink-0 pb-1">
+              <button
+                onClick={() =>
+                  navigate("/play/video", {
+                    state: {
+                      item: watchNext.episode,
+                      resumeAt: watchNext.isResume ? watchNext.position : 0,
+                      seriesEpisodes: allEpisodes,
+                    },
+                  })
+                }
+                className="btn-primary flex items-center gap-2.5 px-5 py-3 shadow-xl shadow-accent/25 hover:scale-[1.03] transition-all cursor-pointer"
+                title={watchNext.isResume ? "Resume playback" : "Start next episode"}
+              >
+                <Play size={18} fill="currentColor" />
+                <div className="text-left font-body">
+                  <div className="font-bold text-sm leading-none">
+                    {watchNext.isResume
+                      ? `Resume S${String(watchNext.episode.season ?? 1).padStart(2, "0")}E${String(watchNext.episode.episode ?? 1).padStart(2, "0")}`
+                      : watchNext.allCompleted
+                      ? "Watch Again (S01E01)"
+                      : `Watch Next: S${String(watchNext.episode.season ?? 1).padStart(2, "0")}E${String(watchNext.episode.episode ?? 1).padStart(2, "0")}`}
+                  </div>
+                  {watchNext.episode.episodeTitle && (
+                    <div className="text-[11px] text-void/80 truncate max-w-[220px] mt-0.5 leading-none">
+                      {watchNext.episode.episodeTitle}
+                    </div>
+                  )}
+                </div>
+              </button>
+            </div>
+          )}
         </div>
       </div>
 
@@ -142,6 +269,7 @@ export function TvShowPage() {
                       episode={episode}
                       index={i}
                       progress={watchProgress[episode.id]}
+                      allEpisodes={allEpisodes}
                     />
                   ))}
                 </motion.div>
@@ -158,13 +286,19 @@ function EpisodeRow({
   episode,
   index,
   progress,
+  allEpisodes,
 }: {
   episode: TvEpisode;
   index: number;
   progress?: { position: number; duration: number; completed: boolean };
+  allEpisodes?: TvEpisode[];
 }) {
   const navigate = useNavigate();
+  const removeMediaItem = useAppStore((s) => s.removeMediaItem);
+  const addToast = useToastStore((s) => s.addToast);
   const pct = progress && progress.duration ? (progress.position / progress.duration) * 100 : 0;
+  const isCompleted = progress?.completed || (progress && progress.duration > 0 && progress.position / progress.duration > 0.9);
+  const [thumbError, setThumbError] = useState(false);
 
   return (
     <motion.div
@@ -172,19 +306,38 @@ function EpisodeRow({
       animate={{ opacity: 1 }}
       transition={{ delay: index * 0.03 }}
       className="flex items-start gap-4 px-5 py-4 hover:bg-muted transition-colors cursor-pointer border-b border-border/50 last:border-0 group"
-      onClick={() => navigate("/play/video", { state: { item: episode, resumeAt: progress?.position } })}
+      onClick={() =>
+        navigate("/play/video", {
+          state: {
+            item: episode,
+            resumeAt: progress?.position,
+            seriesEpisodes: allEpisodes,
+          },
+        })
+      }
     >
       {/* Thumbnail */}
       <div className="relative w-28 h-16 rounded-lg overflow-hidden bg-muted flex-shrink-0">
-        {episode.thumbUrl ? (
-          <img src={episode.thumbUrl} alt={episode.episodeTitle ?? ""} className="w-full h-full object-cover" />
+        {episode.thumbUrl && !thumbError ? (
+          <img
+            src={episode.thumbUrl}
+            alt=""
+            className="w-full h-full object-cover"
+            onError={() => setThumbError(true)}
+          />
         ) : (
           <div className="w-full h-full bg-gradient-to-br from-panel to-muted flex items-center justify-center">
             <Play size={20} className="text-subtle" />
           </div>
         )}
+        {/* Completed indicator */}
+        {isCompleted && (
+          <div className="absolute top-1.5 right-1.5 z-10 p-0.5 rounded-full bg-black/70 text-emerald-400 backdrop-blur-sm border border-emerald-500/30">
+            <CheckCircle2 size={13} />
+          </div>
+        )}
         {/* Progress bar */}
-        {pct > 0 && !progress?.completed && (
+        {pct > 0 && !isCompleted && (
           <div className="absolute bottom-0 left-0 right-0 h-1 bg-black/60">
             <div className="h-full bg-accent" style={{ width: `${pct}%` }} />
           </div>
@@ -231,6 +384,19 @@ function EpisodeRow({
         >
           <Download size={15} />
         </button>
+        {episode.isSourceBookmark && (
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              removeMediaItem(episode.id);
+              addToast(`Deleted bookmark "${episode.episodeTitle ?? episode.title}"`, "info");
+            }}
+            title="Delete Bookmark"
+            className="p-2 rounded-lg bg-surface/80 hover:bg-danger/20 text-subtle hover:text-danger transition-colors"
+          >
+            <Trash2 size={15} />
+          </button>
+        )}
       </div>
     </motion.div>
   );

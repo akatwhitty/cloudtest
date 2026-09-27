@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 
 export type RcloneRemote = {
   name: string;
@@ -44,6 +44,41 @@ export async function parseRcloneConfig(
   configPath: string
 ): Promise<RcloneRemote[]> {
   return invoke<RcloneRemote[]>("parse_rclone_config", { configPath });
+}
+
+// Create a new rclone crypt remote (AES-256 encrypted storage on top of any remote)
+export async function rcloneCreateCryptRemote(
+  configPath: string,
+  remoteName: string,
+  baseRemotePath: string,
+  password: string,
+  password2?: string
+): Promise<RcloneRemote[]> {
+  return invoke<RcloneRemote[]>("rclone_create_crypt_remote", {
+    configPath,
+    remoteName,
+    baseRemotePath,
+    password,
+    password2: password2 || null,
+  });
+}
+
+// Create a new rclone WebDAV remote (e.g. for Telegram Drive local endpoint)
+export async function rcloneCreateWebdavRemote(
+  configPath: string,
+  remoteName: string,
+  url: string,
+  user?: string,
+  pass?: string
+): Promise<RcloneRemote[]> {
+  return invoke<RcloneRemote[]>("rclone_create_webdav_remote", {
+    configPath,
+    remoteName,
+    url,
+    vendor: "other",
+    user: user || null,
+    pass: pass || null,
+  });
 }
 
 // List directory contents via rclone
@@ -146,6 +181,13 @@ export async function rcloneReadBytes(
   return new Uint8Array(bytes);
 }
 
+export async function rcloneReadBackup(
+  configPath: string,
+  remotePath: string
+): Promise<string> {
+  return invoke<string>("rclone_read_backup", { configPath, remotePath });
+}
+
 export async function getCachedVaultPhoto(photoId: string): Promise<Uint8Array | null> {
   const bytes = await invoke<number[] | null>("get_cached_vault_photo", { photoId });
   return bytes ? new Uint8Array(bytes) : null;
@@ -168,6 +210,46 @@ export async function vaultPhotoCacheStats(): Promise<{ files: number; bytes: nu
   return invoke("vault_photo_cache_stats");
 }
 
+export interface VaultPhotoRequest {
+  id: string;
+  filename: string;
+  remote_path?: string;
+  storage_mode?: string;
+  is_adult?: boolean;
+}
+
+export interface PreparedPhotoResult {
+  path: string;
+  mime_type: string;
+  bytes: number[];
+}
+
+export async function prepareVaultPhoto(
+  photoId: string,
+  pin?: string,
+  remotePath?: string,
+  configPath?: string
+): Promise<PreparedPhotoResult> {
+  return invoke<PreparedPhotoResult>("prepare_vault_photo", {
+    photoId,
+    pin,
+    remotePath,
+    configPath,
+  });
+}
+
+export async function batchPrepareVaultPhotos(
+  photos: VaultPhotoRequest[],
+  pin?: string,
+  configPath?: string
+): Promise<Record<string, string>> {
+  return invoke<Record<string, string>>("batch_prepare_vault_photos", {
+    photos,
+    pin,
+    configPath,
+  });
+}
+
 export async function startFolderDownload(
   configPath: string,
   downloadId: string,
@@ -182,6 +264,67 @@ export async function startFolderDownload(
     folderName,
     destinationDir,
   });
+}
+
+export interface MergeScopedConfigResult {
+  config_path: string;
+  remotes: RcloneRemote[];
+}
+
+export async function rcloneMergeScopedConfig(
+  configPath: string,
+  scopedContent: string
+): Promise<MergeScopedConfigResult> {
+  return invoke<MergeScopedConfigResult>("rclone_merge_scoped_config", {
+    configPath,
+    scopedContent,
+  });
+}
+
+export async function rcloneRemoveScopedRemotes(
+  configPath: string,
+  remoteNames: string[]
+): Promise<RcloneRemote[]> {
+  return invoke<RcloneRemote[]>("rclone_remove_scoped_remotes", {
+    configPath,
+    remoteNames,
+  });
+}
+
+export async function writeLocalFileBytes(
+  path: string,
+  bytes: Uint8Array | number[]
+): Promise<void> {
+  const byteArr = bytes instanceof Uint8Array ? Array.from(bytes) : bytes;
+  return invoke("write_local_file_bytes", { path, bytes: byteArr });
+}
+
+export async function pickAccessPassFile(): Promise<string | null> {
+  const selected = await open({
+    multiple: false,
+    filters: [
+      {
+        name: "RcloneFlix Access Pass",
+        extensions: ["rflix"],
+      },
+    ],
+    title: "Select .rflix Access Pass File",
+  });
+  return selected as string | null;
+}
+
+export async function saveAccessPassFile(defaultName: string): Promise<string | null> {
+  const selected = await save({
+    defaultPath: `${defaultName}.rflix`,
+    filters: [
+      {
+        name: "RcloneFlix Access Pass",
+        extensions: ["rflix"],
+      },
+    ],
+    title: "Save .rflix Access Pass File",
+  });
+  return selected as string | null;
 }
 
 

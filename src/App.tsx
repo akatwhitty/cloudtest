@@ -4,7 +4,9 @@ import { useAppStore } from "./store/appStore";
 import { scanAllLibraries } from "./lib/scanner";
 import { loadSecrets, startSecretSync } from "./lib/secrets";
 import { log } from "./lib/log";
+import { checkPassExpiry, syncIssuedPasses } from "./lib/accessPass";
 import { loadLibrary, startLibrarySync, pruneLegacyLocalStorage } from "./lib/libraryDb";
+import { initCloudTranscodePoller } from "./lib/kaggleTranscode";
 import { SetupPage } from "./pages/SetupPage";
 import { AppShell } from "./components/layout/AppShell";
 import { HomePage } from "./pages/HomePage";
@@ -21,6 +23,8 @@ import { PlaylistsPage } from "./pages/playlist/PlaylistsPage";
 import { PlaylistDetailPage } from "./pages/playlist/PlaylistDetailPage";
 import { PhotosPage } from "./pages/photos/PhotosPage";
 import { CloudExplorerPage } from "./pages/explorer/CloudExplorerPage";
+import { DirectPlayPage } from "./pages/DirectPlayPage";
+import { LiveTvPage } from "./pages/iptv/LiveTvPage";
 import { ToastContainer } from "./components/ToastContainer";
 
 /** How stale the library may get before a launch triggers a rescan. */
@@ -42,6 +46,7 @@ export default function App() {
       await loadLibrary().catch(() => {});
       await pruneLegacyLocalStorage();
       stops.push(startSecretSync(), startLibrarySync());
+      initCloudTranscodePoller();
       setSecretsReady(true);
     })();
     return () => stops.forEach((fn) => fn());
@@ -71,6 +76,18 @@ export default function App() {
     }
     scanAllLibraries().catch(() => {});
   }, [setupComplete, secretsReady]);
+
+  // Periodic check for expired shared passes and sync of issued passes
+  useEffect(() => {
+    if (!secretsReady || !setupComplete) return;
+    checkPassExpiry().catch(() => {});
+    syncIssuedPasses().catch(() => {});
+    const interval = setInterval(() => {
+      checkPassExpiry().catch(() => {});
+      syncIssuedPasses().catch(() => {});
+    }, 60_000);
+    return () => clearInterval(interval);
+  }, [secretsReady, setupComplete]);
 
   if (!secretsReady) {
     return <div className="h-screen w-screen bg-void" />;
@@ -102,6 +119,8 @@ export default function App() {
           <Route path="/detail" element={<MediaDetailPage />} />
           <Route path="/playlists" element={<PlaylistsPage />} />
           <Route path="/playlist/:playlistId" element={<PlaylistDetailPage />} />
+          <Route path="/directplay" element={<DirectPlayPage />} />
+          <Route path="/livetv" element={<LiveTvPage />} />
           <Route path="/settings" element={<SettingsPage />} />
         </Route>
       </Routes>

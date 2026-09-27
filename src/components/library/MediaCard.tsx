@@ -1,11 +1,14 @@
 import { memo, useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { Play, MoreVertical, Wrench, CheckCircle2, Clock, Heart, ListPlus, Info, Star, Film, Globe } from "lucide-react";
+import { Play, MoreVertical, Wrench, CheckCircle2, Clock, Heart, ListPlus, Info, Star, Film, Globe, Trash2, Zap, BookOpen } from "lucide-react";
 import { useNavigate } from "react-router-dom";
-import { useAppStore, isItemFavorited, type MediaItem, type WatchProgress } from "../../store/appStore";
+import { useAppStore, isItemFavorited, findAlbumAndTracksForTrack, type MediaItem, type WatchProgress } from "../../store/appStore";
+import { useToastStore } from "../../store/toastStore";
 import { FixMatchModal } from "./FixMatchModal";
 import { AddToPlaylistModal } from "../playlist/AddToPlaylistModal";
 import { MediaDetailsModal } from "./MediaDetailsModal";
+import { CloudTranscodeModal } from "./CloudTranscodeModal";
+import { AudiobookConverterModal } from "../audiobooks/AudiobookConverterModal";
 import { AUDIO_EXTENSIONS } from "../../lib/mediaTypes";
 import { useArtwork } from "../../lib/artwork";
 
@@ -14,7 +17,9 @@ type Props = {
   progress?: WatchProgress;
   onPlay?: (item: MediaItem) => void;
   onFixMatch?: (item: MediaItem) => void;
+  onClick?: (item: MediaItem) => void;
   index?: number;
+  groupTracks?: MediaItem[];
 };
 
 const PLACEHOLDER_COLORS = [
@@ -40,18 +45,44 @@ function ProgressBar({ progress }: { progress: WatchProgress }) {
   );
 }
 
-export const MediaCard = memo(function MediaCard({ item, progress, onPlay, onFixMatch, index = 0 }: Props) {
+export const MediaCard = memo(function MediaCard({ item, progress, onPlay, onFixMatch, onClick, index = 0, groupTracks }: Props) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [imgError, setImgError] = useState(false);
   const [showFixMatch, setShowFixMatch] = useState(false);
   const [showPlaylistModal, setShowPlaylistModal] = useState(false);
   const [showDetails, setShowDetails] = useState(false);
+  const [showCloudTranscode, setShowCloudTranscode] = useState(false);
+  const [showAudiobookConvert, setShowAudiobookConvert] = useState(false);
+  const mediaItems = useAppStore((s) => s.mediaItems);
   const isFavorite = useAppStore((s) => isItemFavorited(item, s.favorites, s.mediaItems));
   const toggleFavorite = useAppStore((s) => s.toggleFavorite);
+  const removeMediaItem = useAppStore((s) => s.removeMediaItem);
+  const addToast = useToastStore((s) => s.addToast);
   const colorClass = PLACEHOLDER_COLORS[index % PLACEHOLDER_COLORS.length];
   const isLowConfidence = item.metadataConfidence === "low";
   const navigate = useNavigate();
-  const posterSrc = useArtwork(item.posterUrl);
+  const posterSrc = useArtwork(item.showPosterUrl || item.posterUrl);
+
+  const handleCardClick = () => {
+    if (onClick) {
+      onClick(item);
+      return;
+    }
+
+    const ext = item.filename?.split(".").pop()?.toLowerCase() ?? "";
+    if (item.libraryType === "music" || item.groupType === "album" || (AUDIO_EXTENSIONS.includes(ext) && item.libraryType !== "audiobooks")) {
+      navigate("/music", {
+        state: {
+          artistName: item.artist,
+          albumName: item.album,
+          trackId: item.id,
+        },
+      });
+      return;
+    }
+
+    setShowDetails(true);
+  };
 
   const ratingScore = item.rating
     ? item.rating > 10
@@ -76,9 +107,12 @@ export const MediaCard = memo(function MediaCard({ item, progress, onPlay, onFix
       navigate("/play/epub", { state: { item: mediaItem } });
     } else if (ext === "pdf") {
       navigate("/play/pdf", { state: { item: mediaItem } });
-    } else if (AUDIO_EXTENSIONS.includes(ext)) {
+    } else if (AUDIO_EXTENSIONS.includes(ext) || mediaItem.libraryType === "music") {
+      const albumInfo = findAlbumAndTracksForTrack(mediaItems, mediaItem);
+      const playlist = albumInfo?.tracks && albumInfo.tracks.length > 0 ? albumInfo.tracks : [mediaItem];
+      const playlistIndex = albumInfo ? albumInfo.trackIndex : 0;
       window.dispatchEvent(new CustomEvent("rcloneflix:play-audio", {
-        detail: { playlist: [mediaItem], playlistIndex: 0 },
+        detail: { playlist, playlistIndex },
       }));
     } else {
       navigate("/play/video", {
@@ -100,7 +134,7 @@ export const MediaCard = memo(function MediaCard({ item, progress, onPlay, onFix
       {/* Poster */}
       <div
         className="relative rounded-xl overflow-hidden aspect-[2/3] cursor-pointer bg-panel border border-border hover:border-muted transition-all duration-300 hover:shadow-card-hover hover:scale-[1.03]"
-        onClick={() => setShowDetails(true)}
+        onClick={handleCardClick}
       >
         {posterSrc && !imgError ? (
           <img
@@ -108,7 +142,9 @@ export const MediaCard = memo(function MediaCard({ item, progress, onPlay, onFix
             alt={item.title}
             className="w-full h-full object-cover"
             onError={(e) => {
-              if (item.posterUrl && e.currentTarget.src !== item.posterUrl) {
+              if (item.showPosterUrl && e.currentTarget.src !== item.showPosterUrl) {
+                e.currentTarget.src = item.showPosterUrl;
+              } else if (item.posterUrl && e.currentTarget.src !== item.posterUrl) {
                 e.currentTarget.src = item.posterUrl;
               } else {
                 setImgError(true);
@@ -119,7 +155,7 @@ export const MediaCard = memo(function MediaCard({ item, progress, onPlay, onFix
         ) : (
           <div className={`w-full h-full bg-gradient-to-br ${colorClass} flex items-center justify-center p-3`}>
             <span className="text-white/60 font-display text-center text-sm leading-tight line-clamp-4">
-              {item.title}
+              {item.showTitle ? `${item.showTitle}` : item.title}
             </span>
           </div>
         )}
@@ -135,7 +171,7 @@ export const MediaCard = memo(function MediaCard({ item, progress, onPlay, onFix
               handlePlay(item);
             }}
             className="w-12 h-12 rounded-full bg-accent/90 hover:bg-accent flex items-center justify-center opacity-0 group-hover:opacity-100 transition-all duration-200 shadow-xl cursor-pointer"
-            title="Quick Play"
+            title={item.libraryType === "books" ? "Read Now" : "Quick Play"}
           >
             <Play size={20} className="text-void ml-1" fill="currentColor" />
           </motion.div>
@@ -172,6 +208,13 @@ export const MediaCard = memo(function MediaCard({ item, progress, onPlay, onFix
           </div>
         )}
 
+        {/* Group / Status badge (e.g. "8 New Episodes", "12 Tracks", "15 Chapters") */}
+        {item.badge && !item.isSourceBookmark && (
+          <div className="absolute top-2 left-2 z-10 px-2 py-0.5 rounded-md bg-accent text-void text-[10px] font-bold tracking-wider shadow-md uppercase">
+            {item.badge}
+          </div>
+        )}
+
         {/* Web Stream Bookmark badge */}
         {item.isSourceBookmark && (
           <div className="absolute top-2 left-2 z-10 px-1.5 py-0.5 rounded-md bg-blue-600/90 backdrop-blur-sm border border-blue-400/30 flex items-center gap-1 text-white text-[10px] font-bold tracking-wider uppercase shadow-md">
@@ -181,17 +224,32 @@ export const MediaCard = memo(function MediaCard({ item, progress, onPlay, onFix
         )}
 
         {/* Low confidence badge */}
-        {isLowConfidence && !isFavorite && !item.isSourceBookmark && (
+        {isLowConfidence && !isFavorite && !item.isSourceBookmark && !item.badge && (
           <div className="absolute top-2 left-2 bg-black/70 rounded px-1.5 py-0.5">
             <span className="text-yellow-400 text-xs font-body">?</span>
           </div>
         )}
 
         {/* Favorite indicator badge */}
-        {isFavorite && (
+        {isFavorite && !item.badge && (
           <div className="absolute top-2 left-2 z-10 w-6 h-6 rounded-full bg-black/60 backdrop-blur-sm flex items-center justify-center text-rose-500 border border-rose-500/30">
             <Heart size={12} className="fill-rose-500" />
           </div>
+        )}
+
+        {/* Quick delete stream bookmark button on hover */}
+        {item.isSourceBookmark && (
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              removeMediaItem(item.id);
+              addToast(`Deleted stream bookmark "${item.title}"`, "info");
+            }}
+            title="Delete Stream Bookmark (0 MB)"
+            className="absolute top-2 right-10 w-7 h-7 rounded-lg bg-black/60 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity hover:bg-danger text-white z-10"
+          >
+            <Trash2 size={13} />
+          </button>
         )}
 
         {/* Context menu button */}
@@ -229,7 +287,7 @@ export const MediaCard = memo(function MediaCard({ item, progress, onPlay, onFix
                   className="flex items-center gap-2.5 w-full px-4 py-2.5 text-text hover:bg-muted text-sm font-body transition-colors"
                 >
                   <Play size={14} />
-                  Play
+                  {item.libraryType === "books" ? "Read Now" : "Play"}
                 </button>
                 {progress && !progress.completed && (
                   <button
@@ -237,7 +295,7 @@ export const MediaCard = memo(function MediaCard({ item, progress, onPlay, onFix
                     className="flex items-center gap-2.5 w-full px-4 py-2.5 text-text hover:bg-muted text-sm font-body transition-colors"
                   >
                     <Clock size={14} />
-                    Resume ({formatTime(progress.position)})
+                    {item.libraryType === "books" ? "Resume Reading" : `Resume (${formatTime(progress.position)})`}
                   </button>
                 )}
                 <div className="border-t border-border" />
@@ -264,6 +322,31 @@ export const MediaCard = memo(function MediaCard({ item, progress, onPlay, onFix
                   <ListPlus size={14} className="text-subtle" />
                   Add to Playlist
                 </button>
+                <button
+                  onClick={() => {
+                    setMenuOpen(false);
+                    setShowCloudTranscode(true);
+                  }}
+                  className="flex items-center gap-2.5 w-full px-4 py-2.5 text-accent hover:bg-muted text-sm font-body transition-colors"
+                >
+                  <Zap size={14} />
+                  Cloud Transcode (AV1)
+                </button>
+                {(item.libraryType === "audiobooks" ||
+                  item.filename.toLowerCase().endsWith(".mp3") ||
+                  item.filename.toLowerCase().endsWith(".m4b") ||
+                  item.filename.toLowerCase().endsWith(".m4a")) && (
+                  <button
+                    onClick={() => {
+                      setMenuOpen(false);
+                      setShowAudiobookConvert(true);
+                    }}
+                    className="flex items-center gap-2.5 w-full px-4 py-2.5 text-accent hover:bg-muted text-sm font-body transition-colors"
+                  >
+                    <BookOpen size={14} />
+                    Convert / Chapterize M4B
+                  </button>
+                )}
                 <div className="border-t border-border" />
                 <button
                   onClick={() => { setMenuOpen(false); openFixMatch(item); }}
@@ -271,6 +354,28 @@ export const MediaCard = memo(function MediaCard({ item, progress, onPlay, onFix
                 >
                   <Wrench size={14} />
                   Fix incorrect match
+                </button>
+                <div className="border-t border-border" />
+                <button
+                  onClick={() => {
+                    removeMediaItem(item.id);
+                    setMenuOpen(false);
+                    addToast(
+                      item.isSourceBookmark
+                        ? `Deleted bookmark "${item.title}"`
+                        : `Removed "${item.title}" from library (cloud file retained)`,
+                      "info"
+                    );
+                  }}
+                  className="flex items-center gap-2.5 w-full px-4 py-2.5 text-danger hover:bg-danger/10 text-sm font-body transition-colors"
+                  title={
+                    item.isSourceBookmark
+                      ? "Delete Stream Bookmark (0 MB)"
+                      : "Remove from Library View (Cloud File Retained)"
+                  }
+                >
+                  <Trash2 size={14} />
+                  <span>{item.isSourceBookmark ? "Delete Bookmark (0 MB)" : "Remove from Library"}</span>
                 </button>
               </motion.div>
             </>
@@ -296,26 +401,95 @@ export const MediaCard = memo(function MediaCard({ item, progress, onPlay, onFix
       {/* Title + meta */}
       <div
         className="px-0.5 cursor-pointer"
-        onClick={() => setShowDetails(true)}
+        onClick={handleCardClick}
       >
-        <p className="text-text font-body text-sm font-medium truncate leading-tight hover:text-accent transition-colors">
-          {item.title}
-        </p>
-        <p className="text-subtle font-body text-xs mt-0.5">
-          {item.year && <span>{item.year}</span>}
-          {item.season && item.episode && (
-            <span>
-              {item.year ? " · " : ""}S{String(item.season).padStart(2, "0")}E
-              {String(item.episode).padStart(2, "0")}
-            </span>
-          )}
-          {item.artist && <span>{item.artist}</span>}
-          {item.author && <span>{item.author}</span>}
-        </p>
+        {item.groupType === "show" ? (
+          <>
+            <p
+              className="text-text font-body text-sm font-medium truncate leading-tight hover:text-accent transition-colors"
+              title={item.showTitle || item.title}
+            >
+              {item.showTitle || item.title}
+            </p>
+            <p className="text-subtle font-body text-xs mt-0.5 truncate flex items-center gap-1.5">
+              {item.year && <span>{item.year}</span>}
+              {item.year && item.subtitle && <span>·</span>}
+              {item.subtitle && <span>{item.subtitle}</span>}
+            </p>
+          </>
+        ) : item.libraryType === "tv" || item.season != null ? (
+          <>
+            <p
+              className="text-text font-body text-sm font-medium truncate leading-tight hover:text-accent transition-colors"
+              title={`${item.showTitle || item.title}${item.episodeTitle ? ` - ${item.episodeTitle}` : ""}`}
+            >
+              {item.showTitle || item.title}
+            </p>
+            <p className="text-subtle font-body text-xs mt-0.5 truncate flex items-center gap-1">
+              {item.season != null && item.episode != null && (
+                <span className="text-accent/90 font-semibold shrink-0">
+                  S{String(item.season).padStart(2, "0")}E{String(item.episode).padStart(2, "0")}
+                </span>
+              )}
+              <span className="truncate">
+                {item.season != null && item.episode != null ? "· " : ""}
+                {item.episodeTitle || (item.showTitle && item.title !== item.showTitle ? item.title : "")}
+              </span>
+            </p>
+          </>
+        ) : (
+          <>
+            <p
+              className="text-text font-body text-sm font-medium truncate leading-tight hover:text-accent transition-colors"
+              title={item.title}
+            >
+              {item.title}
+            </p>
+            <p className="text-subtle font-body text-xs mt-0.5 truncate">
+              {item.subtitle ? (
+                <span>{item.subtitle}{item.year ? ` · ${item.year}` : ""}</span>
+              ) : (
+                <>
+                  {item.year && <span>{item.year}</span>}
+                  {item.season && item.episode && (
+                    <span>
+                      {item.year ? " · " : ""}S{String(item.season).padStart(2, "0")}E
+                      {String(item.episode).padStart(2, "0")}
+                    </span>
+                  )}
+                  {item.artist && <span>{item.artist}</span>}
+                  {item.author && <span>{item.author}</span>}
+                </>
+              )}
+            </p>
+          </>
+        )}
       </div>
 
       {showFixMatch && (
         <FixMatchModal item={item} onClose={() => setShowFixMatch(false)} />
+      )}
+
+      {showCloudTranscode && (
+        <CloudTranscodeModal
+          isOpen={true}
+          onClose={() => setShowCloudTranscode(false)}
+          sourceInput={item.remotePath}
+          initialTitle={item.showTitle ? `${item.showTitle} S${String(item.season || 1).padStart(2, "0")}E${String(item.episode || 1).padStart(2, "0")}` : item.title}
+          initialPoster={item.posterUrl || item.showPosterUrl}
+          mediaType={item.libraryType}
+        />
+      )}
+
+      {showAudiobookConvert && (
+        <AudiobookConverterModal
+          items={groupTracks && groupTracks.length > 0 ? groupTracks : [item]}
+          onClose={() => setShowAudiobookConvert(false)}
+          onSuccess={(out) => {
+            setShowAudiobookConvert(false);
+            addToast(`Saved audiobook M4B to ${out}`, "success");
+          }}
+        />
       )}
     </motion.div>
   );

@@ -1,6 +1,8 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
+import { AUDIO_EXTENSIONS } from "../lib/mediaTypes";
 
+export { AUDIO_EXTENSIONS };
 export type LibraryType = "movies" | "tv" | "music" | "audiobooks" | "books" | "adult" | "photos";
 
 // ─── Photo Vault ─────────────────────────────────────────────────────────────
@@ -45,6 +47,34 @@ export type Library = {
   name: string;
   type: LibraryType;
   remotePaths: string[];  // one or more remote paths for this library
+  isSharedPass?: boolean;
+  passId?: string;
+  expiresAt?: number;
+  isExpired?: boolean;
+  grantorLabel?: string;
+};
+
+export type AccessPassDuration = "1d" | "7d" | "60d" | "lifetime";
+
+export type IssuedPass = {
+  passId: string;
+  label: string;
+  remoteName: string;
+  duration: AccessPassDuration;
+  createdAt: number;
+  sharedLibraries: { id: string; name: string; type: LibraryType }[];
+  tokenPath: string;
+  status?: "unclaimed" | "claimed" | "revoked" | "expired";
+  claimedAt?: number;
+};
+
+export type AudioBookmark = {
+  id: string;
+  itemId: string;
+  timestamp: number; // in seconds
+  title?: string;
+  note?: string;
+  createdAt: number;
 };
 
 export type RcloneRemote = {
@@ -70,7 +100,7 @@ export type MediaItem = {
   genres?: string[];
   duration?: number;
   metadataId?: string;
-  metadataSource?: "cinemeta" | "tmdb" | "musicbrainz" | "openlibrary" | "audnexus" | "theporndb" | "manual" | "itunes" | "deezer";
+  metadataSource?: "cinemeta" | "tmdb" | "musicbrainz" | "openlibrary" | "audnexus" | "theporndb" | "manual" | "itunes" | "deezer" | "googlebooks";
   metadataConfidence?: "high" | "low" | "manual";
   addedAt: number;
   lastScannedAt: number;
@@ -93,6 +123,11 @@ export type MediaItem = {
   isSourceBookmark?: boolean;
   sourceUrl?: string;
   sourceProvider?: string;
+  // Grouping & Badges
+  badge?: string;
+  subtitle?: string;
+  itemCount?: number;
+  groupType?: "show" | "album" | "book" | "single";
 };
 
 // ─── TV Show grouping ─────────────────────────────────────────────────────────
@@ -206,6 +241,43 @@ export type AppConfig = {
   playback: PlaybackSettings;
   localStorageCapMb: number; // local cache cap in MB, defaults to 200 MB
   artworkRemoteMirrorEnabled: boolean; // mirror covers to remote
+  photoSettings: PhotoSettings;
+  issuedPasses: IssuedPass[];
+  traktSettings: TraktSettings;
+  kaggleUsername: string;
+  kaggleKey: string;
+  iptvConfig: IptvConfig;
+};
+
+export type IptvConfig = {
+  provider: "apollo" | "generic";
+  username?: string;
+  password?: string;
+  domain?: string;
+  m3uUrl?: string;
+  epgUrl?: string;
+  favoriteChannels: string[];
+};
+
+export type TraktSettings = {
+  enabled: boolean;
+  clientId: string;
+  clientSecret?: string;
+  accessToken?: string;
+  scrobbleEnabled: boolean;
+  discoveryShelvesEnabled: boolean;
+  lastDiscoveryFetchAt?: number;
+  trendingMovies?: MediaItem[];
+  anticipatedMovies?: MediaItem[];
+  trendingShows?: MediaItem[];
+  anticipatedShows?: MediaItem[];
+};
+
+export type PhotoSettings = {
+  configured: boolean;
+  remoteName: string;
+  folder: string;
+  isEncrypted: boolean;
 };
 
 type AppStore = AppConfig & {
@@ -214,6 +286,7 @@ type AppStore = AppConfig & {
   playlists: Record<string, Playlist>;
   favorites: Record<string, number>; // itemId -> favoritedAt timestamp
   galleries: Record<string, PhotoGallery>;
+  audioBookmarks: Record<string, AudioBookmark[]>;
   scanState: ScanState;
   adultSettings: AdultSettings;
   syncState: SyncState;
@@ -229,11 +302,24 @@ type AppStore = AppConfig & {
   addLibrary: (lib: Library) => void;
   removeLibrary: (id: string) => void;
   updateLibrary: (id: string, updates: Partial<Library>) => void;
+  addIssuedPass: (pass: IssuedPass) => void;
+  removeIssuedPass: (passId: string) => void;
+  updateIssuedPass: (passId: string, updates: Partial<IssuedPass>) => void;
+  markLibraryExpired: (passId: string) => void;
   completeSetup: () => void;
   setGoogleAccount: (account: GoogleAccount | null) => void;
   setPlaybackSettings: (updates: Partial<PlaybackSettings>) => void;
   setLocalStorageCapMb: (mb: number) => void;
   setArtworkRemoteMirrorEnabled: (enabled: boolean) => void;
+  setPhotoSettings: (settings: PhotoSettings) => void;
+  setTraktSettings: (settings: Partial<TraktSettings>) => void;
+  setTraktDiscoveryData: (data: {
+    trendingMovies?: MediaItem[];
+    anticipatedMovies?: MediaItem[];
+    trendingShows?: MediaItem[];
+    anticipatedShows?: MediaItem[];
+    lastDiscoveryFetchAt?: number;
+  }) => void;
   resetConfig: () => void;
   importConfig: (config: Partial<AppConfig> & {
     mediaItems?: Record<string, MediaItem>;
@@ -241,7 +327,12 @@ type AppStore = AppConfig & {
     playlists?: Record<string, Playlist>;
     favorites?: Record<string, number>;
     galleries?: Record<string, PhotoGallery>;
+    audioBookmarks?: Record<string, AudioBookmark[]>;
   }) => void;
+
+  // Audio Bookmarks
+  addAudioBookmark: (bookmark: AudioBookmark) => void;
+  removeAudioBookmark: (itemId: string, bookmarkId: string) => void;
 
   // Photo Galleries
   upsertGallery: (gallery: PhotoGallery) => void;
@@ -292,6 +383,14 @@ type AppStore = AppConfig & {
 
   // Sync
   setSyncState: (state: Partial<SyncState>) => void;
+
+  // Kaggle Cloud Transcoder
+  setKaggleUsername: (username: string) => void;
+  setKaggleKey: (key: string) => void;
+
+  // IPTV & Live TV
+  setIptvConfig: (config: Partial<IptvConfig>) => void;
+  toggleIptvFavorite: (channelId: string) => void;
 };
 
 const defaultAdultSettings: AdultSettings = {
@@ -313,6 +412,45 @@ const defaultConfig: AppConfig = {
   playback: defaultPlayback,
   localStorageCapMb: 200,
   artworkRemoteMirrorEnabled: true,
+  kaggleUsername: "",
+  kaggleKey: "",
+  photoSettings: {
+    configured: false,
+    remoteName: "",
+    folder: "Photos",
+    isEncrypted: false,
+  },
+  issuedPasses: [],
+  traktSettings: {
+    enabled: false,
+    clientId: "",
+    scrobbleEnabled: false,
+    discoveryShelvesEnabled: false,
+    lastDiscoveryFetchAt: 0,
+    trendingMovies: [],
+    anticipatedMovies: [],
+    trendingShows: [],
+    anticipatedShows: [],
+  },
+  iptvConfig: {
+    provider: "apollo",
+    username: "akatwhitty",
+    password: "143532",
+    domain: "tvnow.best",
+    m3uUrl: "",
+    epgUrl: "",
+    favoriteChannels: [],
+  },
+};
+
+const defaultIptvConfig: IptvConfig = {
+  provider: "apollo",
+  username: "akatwhitty",
+  password: "143532",
+  domain: "tvnow.best",
+  m3uUrl: "",
+  epgUrl: "",
+  favoriteChannels: [],
 };
 
 export const useAppStore = create<AppStore>()(
@@ -324,12 +462,36 @@ export const useAppStore = create<AppStore>()(
       playlists: {},
       favorites: {},
       galleries: {},
+      audioBookmarks: {},
       scanState: defaultScanState,
       adultSettings: defaultAdultSettings,
       syncState: { syncing: false },
 
       setTmdbApiKey: (key) => set({ tmdbApiKey: key }),
       setThePornDbApiKey: (key) => set({ thePornDbApiKey: key }),
+      setKaggleUsername: (username) => set({ kaggleUsername: username }),
+      setKaggleKey: (key) => set({ kaggleKey: key }),
+      setIptvConfig: (cfg) =>
+        set((s) => ({
+          iptvConfig: {
+            ...(s.iptvConfig || defaultIptvConfig),
+            ...cfg,
+          },
+        })),
+      toggleIptvFavorite: (channelId) =>
+        set((s) => {
+          const base = s.iptvConfig || defaultIptvConfig;
+          const current = base.favoriteChannels || [];
+          const exists = current.includes(channelId);
+          return {
+            iptvConfig: {
+              ...base,
+              favoriteChannels: exists
+                ? current.filter((id) => id !== channelId)
+                : [...current, channelId],
+            },
+          };
+        }),
       setGoogleClientId: (id) => set({ googleClientId: id }),
       setRcloneConfigPath: (path) => set({ rcloneConfigPath: path }),
       setRcloneConfigContent: (content) => set({ rcloneConfigContent: content }),
@@ -339,12 +501,36 @@ export const useAppStore = create<AppStore>()(
       removeLibrary: (id) => set((s) => ({ libraries: s.libraries.filter((l) => l.id !== id) })),
       updateLibrary: (id, updates) =>
         set((s) => ({ libraries: s.libraries.map((l) => l.id === id ? { ...l, ...updates } : l) })),
+      addIssuedPass: (pass) =>
+        set((s) => ({ issuedPasses: [...(s.issuedPasses || []), pass] })),
+      removeIssuedPass: (passId) =>
+        set((s) => ({ issuedPasses: (s.issuedPasses || []).filter((p) => p.passId !== passId) })),
+      updateIssuedPass: (passId, updates) =>
+        set((s) => ({
+          issuedPasses: (s.issuedPasses || []).map((p) =>
+            p.passId === passId ? { ...p, ...updates } : p
+          ),
+        })),
+      markLibraryExpired: (passId) =>
+        set((s) => ({
+          libraries: (s.libraries || []).map((l) =>
+            l.passId === passId ? { ...l, isExpired: true } : l
+          ),
+          issuedPasses: (s.issuedPasses || []).map((p) =>
+            p.passId === passId ? { ...p, status: "expired" } : p
+          ),
+        })),
       completeSetup: () => set({ setupComplete: true }),
       setGoogleAccount: (account) => set({ googleAccount: account }),
       setPlaybackSettings: (updates) =>
         set((s) => ({ playback: { ...s.playback, ...updates } })),
       setLocalStorageCapMb: (localStorageCapMb) => set({ localStorageCapMb }),
       setArtworkRemoteMirrorEnabled: (artworkRemoteMirrorEnabled) => set({ artworkRemoteMirrorEnabled }),
+      setPhotoSettings: (photoSettings) => set({ photoSettings }),
+      setTraktSettings: (updates) =>
+        set((s) => ({ traktSettings: { ...s.traktSettings, ...updates } })),
+      setTraktDiscoveryData: (data) =>
+        set((s) => ({ traktSettings: { ...s.traktSettings, ...data } })),
       resetConfig: () => set({
         ...defaultConfig,
         mediaItems: {},
@@ -352,6 +538,7 @@ export const useAppStore = create<AppStore>()(
         playlists: {},
         favorites: {},
         galleries: {},
+        audioBookmarks: {},
         scanState: defaultScanState,
         adultSettings: defaultAdultSettings,
         syncState: { syncing: false },
@@ -364,7 +551,33 @@ export const useAppStore = create<AppStore>()(
         playlists: config.playlists ?? s.playlists,
         favorites: config.favorites ?? s.favorites,
         galleries: config.galleries ?? s.galleries,
+        audioBookmarks: config.audioBookmarks ?? s.audioBookmarks,
       })),
+
+      addAudioBookmark: (bookmark) =>
+        set((s) => {
+          const list = s.audioBookmarks?.[bookmark.itemId] || [];
+          const exists = list.some((b) => b.id === bookmark.id);
+          const updated = exists
+            ? list.map((b) => (b.id === bookmark.id ? bookmark : b))
+            : [...list, bookmark];
+          return {
+            audioBookmarks: {
+              ...(s.audioBookmarks || {}),
+              [bookmark.itemId]: updated.sort((a, b) => a.timestamp - b.timestamp),
+            },
+          };
+        }),
+      removeAudioBookmark: (itemId, bookmarkId) =>
+        set((s) => {
+          const list = s.audioBookmarks?.[itemId] || [];
+          return {
+            audioBookmarks: {
+              ...(s.audioBookmarks || {}),
+              [itemId]: list.filter((b) => b.id !== bookmarkId),
+            },
+          };
+        }),
 
       upsertGallery: (gallery) =>
         set((s) => ({
@@ -679,6 +892,8 @@ export const useAppStore = create<AppStore>()(
         const {
           tmdbApiKey: _tmdb,
           thePornDbApiKey: _porn,
+          kaggleUsername: _ku,
+          kaggleKey: _kk,
           googleAccount: _google,
           rcloneConfigContent: _conf,
           // mediaItems / watchProgress / playlists / favorites live in SQLite (lib/libraryDb.ts).
@@ -887,6 +1102,195 @@ export function selectRecentlyAdded(items: Record<string, MediaItem>, libraryId:
   return selectItemsByLibrary(items, libraryId).slice(0, limit);
 }
 
+export function selectRecentlyAddedGrouped(
+  items: Record<string, MediaItem>,
+  library: Library,
+  limit = 20
+): MediaItem[] {
+  if (library.type === "tv") {
+    const rawEpisodes = Object.values(items).filter(
+      (i) => i.libraryId === library.id && i.libraryType === "tv"
+    ) as TvEpisode[];
+    const episodes = deduplicateMediaItems(rawEpisodes) as TvEpisode[];
+    const showMap: Record<
+      string,
+      {
+        episodes: TvEpisode[];
+        showTitle: string;
+        showId?: string;
+        posterUrl?: string;
+        backdropUrl?: string;
+        overview?: string;
+        year?: number;
+        rating?: number;
+        newestAddedAt: number;
+      }
+    > = {};
+
+    for (const ep of episodes) {
+      const showKey = normalizeKeyStr(ep.showTitle) || ep.showId || ep.title;
+      if (!showMap[showKey]) {
+        showMap[showKey] = {
+          episodes: [],
+          showTitle: ep.showTitle || ep.title,
+          showId: ep.showId,
+          posterUrl: ep.showPosterUrl || ep.posterUrl,
+          backdropUrl: ep.showBackdropUrl || ep.backdropUrl,
+          overview: ep.showOverview || ep.overview,
+          year: ep.year,
+          rating: ep.rating,
+          newestAddedAt: ep.addedAt,
+        };
+      }
+      const s = showMap[showKey];
+      s.episodes.push(ep);
+      if (ep.addedAt > s.newestAddedAt) s.newestAddedAt = ep.addedAt;
+      if (!s.posterUrl && (ep.showPosterUrl || ep.posterUrl)) s.posterUrl = ep.showPosterUrl || ep.posterUrl;
+      if (!s.backdropUrl && (ep.showBackdropUrl || ep.backdropUrl)) s.backdropUrl = ep.showBackdropUrl || ep.backdropUrl;
+      if (!s.overview && (ep.showOverview || ep.overview)) s.overview = ep.showOverview || ep.overview;
+      if (!s.showId && ep.showId) s.showId = ep.showId;
+      if (!s.year && ep.year) s.year = ep.year;
+    }
+
+    const showList = Object.entries(showMap).map(([showKey, s]) => {
+      const epCount = s.episodes.length;
+      const seasons = Array.from(new Set(s.episodes.map((e) => e.season ?? 1)));
+      let badge = `${epCount} New Episodes`;
+      if (epCount === 1) {
+        const single = s.episodes[0];
+        badge = `S${single.season ?? 1}E${single.episode ?? 1}`;
+      } else if (seasons.length === 1) {
+        badge = `Season ${seasons[0]} Added`;
+      }
+
+      const sample = s.episodes[0];
+      const card: MediaItem = {
+        id: `show-${s.showId || showKey}`,
+        libraryId: library.id,
+        libraryType: "tv",
+        remotePath: sample.remotePath,
+        filename: sample.filename,
+        title: s.showTitle,
+        showTitle: s.showTitle,
+        showId: s.showId || showKey,
+        posterUrl: s.posterUrl,
+        backdropUrl: s.backdropUrl,
+        overview: s.overview,
+        year: s.year,
+        rating: s.rating,
+        addedAt: s.newestAddedAt,
+        lastScannedAt: sample.lastScannedAt,
+        badge,
+        subtitle: `${epCount} Episode${epCount === 1 ? "" : "s"}`,
+        itemCount: epCount,
+        groupType: "show",
+      };
+      return card;
+    });
+
+    return showList.sort((a, b) => b.addedAt - a.addedAt).slice(0, limit);
+  }
+
+  if (library.type === "music") {
+    const rawTracks = Object.values(items).filter(
+      (i) => i.libraryId === library.id && (i.libraryType === "music" || i.libraryType === "audiobooks")
+    );
+    const tracks = deduplicateMediaItems(rawTracks);
+    const albumMap: Record<
+      string,
+      {
+        tracks: MediaItem[];
+        albumName: string;
+        artistName: string;
+        posterUrl?: string;
+        year?: number;
+        newestAddedAt: number;
+      }
+    > = {};
+
+    for (const track of tracks) {
+      const artist = track.artist || "Unknown Artist";
+      const album = track.album || track.title;
+      const albumKey = `${artist.toLowerCase()}:::${album.toLowerCase()}`;
+
+      if (!albumMap[albumKey]) {
+        albumMap[albumKey] = {
+          tracks: [],
+          albumName: album,
+          artistName: artist,
+          posterUrl: track.posterUrl,
+          year: track.year,
+          newestAddedAt: track.addedAt,
+        };
+      }
+      const a = albumMap[albumKey];
+      a.tracks.push(track);
+      if (track.addedAt > a.newestAddedAt) a.newestAddedAt = track.addedAt;
+      if (!a.posterUrl && track.posterUrl) a.posterUrl = track.posterUrl;
+      if (!a.year && track.year) a.year = track.year;
+    }
+
+    const albumList = Object.entries(albumMap).map(([albumKey, a]) => {
+      const trackCount = a.tracks.length;
+      const sample = a.tracks[0];
+      const card: MediaItem = {
+        id: `album-${albumKey}`,
+        libraryId: library.id,
+        libraryType: "music",
+        remotePath: sample.remotePath,
+        filename: sample.filename,
+        title: a.albumName,
+        artist: a.artistName,
+        album: a.albumName,
+        posterUrl: a.posterUrl,
+        year: a.year,
+        addedAt: a.newestAddedAt,
+        lastScannedAt: sample.lastScannedAt,
+        badge: trackCount > 1 ? `${trackCount} Tracks` : "Single",
+        subtitle: a.artistName,
+        itemCount: trackCount,
+        groupType: "album",
+      };
+      return card;
+    });
+
+    return albumList.sort((a, b) => b.addedAt - a.addedAt).slice(0, limit);
+  }
+
+  if (library.type === "audiobooks") {
+    const groups = selectAudiobooks(items, library.id);
+    const bookList = groups.map((g) => {
+      const first = g.tracks[0];
+      const newestAddedAt = Math.max(...g.tracks.map((t) => t.addedAt));
+      const card: MediaItem = {
+        id: g.id,
+        libraryId: library.id,
+        libraryType: "audiobooks",
+        remotePath: first.remotePath,
+        filename: first.filename,
+        title: g.title,
+        author: g.author,
+        artist: g.author,
+        posterUrl: g.posterUrl || first.posterUrl,
+        overview: g.overview || first.overview,
+        year: g.year || first.year,
+        addedAt: newestAddedAt,
+        lastScannedAt: first.lastScannedAt,
+        badge: g.tracks.length > 1 ? `${g.tracks.length} Chapters` : "Audiobook",
+        subtitle: g.author || "Audiobook",
+        itemCount: g.tracks.length,
+        groupType: "book",
+      };
+      return card;
+    });
+
+    return bookList.sort((a, b) => b.addedAt - a.addedAt).slice(0, limit);
+  }
+
+  // Movies, Books, Adult: pass through deduplicated items
+  return selectRecentlyAdded(items, library.id, limit);
+}
+
 export function selectInProgress(
   items: Record<string, MediaItem>,
   progress: Record<string, WatchProgress>,
@@ -966,8 +1370,106 @@ export function selectMusicArtists(items: Record<string, MediaItem>, libraryId?:
     artist.albums[albumName].tracks.sort((a, b) => (a.trackNumber ?? 999) - (b.trackNumber ?? 999));
     artist.trackCount++;
   }
+
+  // Enforce album artwork priority: individual tracks strictly inherit album cover
+  for (const artist of Object.values(artistMap)) {
+    for (const album of Object.values(artist.albums)) {
+      if (album.posterUrl) {
+        for (const t of album.tracks) {
+          t.posterUrl = album.posterUrl;
+        }
+      }
+    }
+  }
+
   return Object.values(artistMap).sort((a, b) => a.name.localeCompare(b.name));
 }
+
+export type TrackAlbumInfo = {
+  artistName: string;
+  albumName: string;
+  tracks: MediaItem[];
+  trackIndex: number;
+};
+
+export function findAlbumAndTracksForTrack(
+  mediaItems: Record<string, MediaItem>,
+  track: MediaItem
+): TrackAlbumInfo | null {
+  const ext = track.filename?.split(".").pop()?.toLowerCase() ?? "";
+  const isAudio =
+    track.libraryType === "music" ||
+    track.libraryType === "audiobooks" ||
+    AUDIO_EXTENSIONS.includes(ext);
+
+  if (!isAudio) return null;
+
+  const targetArtist = (track.artist || "").trim().toLowerCase();
+  const targetAlbum = (track.album || "").trim().toLowerCase();
+
+  let candidateTracks: MediaItem[] = [];
+
+  // 1. If album metadata is present, search across all tracks with matching album
+  if (targetAlbum) {
+    candidateTracks = Object.values(mediaItems).filter((item) => {
+      const itemExt = item.filename?.split(".").pop()?.toLowerCase() ?? "";
+      if (item.libraryType !== track.libraryType && !AUDIO_EXTENSIONS.includes(itemExt)) return false;
+      const alb = (item.album || "").trim().toLowerCase();
+      if (alb !== targetAlbum) return false;
+      if (targetArtist && item.artist) {
+        return item.artist.trim().toLowerCase() === targetArtist;
+      }
+      return true;
+    });
+  }
+
+  // 2. If no candidate tracks found by album, try by directory folder
+  if (candidateTracks.length === 0 && track.remotePath) {
+    const lastSlash = track.remotePath.lastIndexOf("/");
+    if (lastSlash > 0) {
+      const parentDir = track.remotePath.substring(0, lastSlash);
+      candidateTracks = Object.values(mediaItems).filter((item) => {
+        if (!item.remotePath) return false;
+        return (
+          item.remotePath.startsWith(parentDir + "/") &&
+          item.remotePath.indexOf("/", parentDir.length + 1) === -1
+        );
+      });
+    }
+  }
+
+  // Fallback to single track if no siblings found
+  if (candidateTracks.length === 0) {
+    return {
+      artistName: track.artist || "Unknown Artist",
+      albumName: track.album || "Unknown Album",
+      tracks: [track],
+      trackIndex: 0,
+    };
+  }
+
+  const deduped = deduplicateMediaItems(candidateTracks).sort((a, b) => {
+    if (a.trackNumber !== undefined && b.trackNumber !== undefined && a.trackNumber !== b.trackNumber) {
+      return a.trackNumber - b.trackNumber;
+    }
+    return a.filename.localeCompare(b.filename, undefined, { numeric: true });
+  });
+
+  const trackIndex = deduped.findIndex(
+    (t) =>
+      t.id === track.id ||
+      t.remotePath === track.remotePath ||
+      (t.title && track.title && t.title.toLowerCase() === track.title.toLowerCase())
+  );
+
+  return {
+    artistName: track.artist || deduped[0]?.artist || "Unknown Artist",
+    albumName: track.album || deduped[0]?.album || "Unknown Album",
+    tracks: deduped,
+    trackIndex: trackIndex >= 0 ? trackIndex : 0,
+  };
+}
+
 
 // ─── Audiobook hierarchy ──────────────────────────────────────────────────────
 

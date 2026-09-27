@@ -57,6 +57,28 @@ pub async fn rclone_write_backup(
     rclone_upload_bytes(app, config_path, remote_path, compressed).await
 }
 
+/// Resolves an rclone config path, falling back to standard OS default paths if empty.
+/// Returns None if no config file exists, allowing rclone to use its own default behavior.
+pub fn resolve_config_arg(config_path: &str) -> Option<String> {
+    let trimmed = config_path.trim();
+    if !trimmed.is_empty() && std::path::Path::new(trimmed).exists() {
+        return Some(trimmed.to_string());
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let p = std::path::PathBuf::from(home).join(".config/rclone/rclone.conf");
+        if p.exists() {
+            return Some(p.to_string_lossy().to_string());
+        }
+    }
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let p = std::path::PathBuf::from(appdata).join("rclone/rclone.conf");
+        if p.exists() {
+            return Some(p.to_string_lossy().to_string());
+        }
+    }
+    None
+}
+
 /// Read a backup back out of a remote.
 #[tauri::command]
 pub async fn rclone_read_backup(
@@ -67,8 +89,14 @@ pub async fn rclone_read_backup(
     let rclone = rclone_binary(&app);
     crate::log_info!(&app, "sync", "reading backup from {}", remote_path);
 
-    let output = TokioCommand::new(&rclone)
-        .args(["cat", "--config", &config_path, &remote_path])
+    let mut cmd = TokioCommand::new(&rclone);
+    cmd.arg("cat");
+    if let Some(cfg) = resolve_config_arg(&config_path) {
+        cmd.args(["--config", &cfg]);
+    }
+    cmd.arg(&remote_path);
+
+    let output = cmd
         .output()
         .await
         .map_err(|e| format!("Failed to run rclone: {}", e))?;
@@ -96,8 +124,14 @@ pub async fn rclone_read_bytes(
     remote_path: String,
 ) -> Result<Vec<u8>, String> {
     let rclone = rclone_binary(&app);
-    let output = TokioCommand::new(&rclone)
-        .args(["cat", "--config", &config_path, &remote_path])
+    let mut cmd = TokioCommand::new(&rclone);
+    cmd.arg("cat");
+    if let Some(cfg) = resolve_config_arg(&config_path) {
+        cmd.args(["--config", &cfg]);
+    }
+    cmd.arg(&remote_path);
+
+    let output = cmd
         .output()
         .await
         .map_err(|e| format!("Failed to run rclone cat: {}", e))?;
@@ -117,9 +151,19 @@ pub async fn rclone_mkdir(
     config_path: String,
     remote_path: String,
 ) -> Result<(), String> {
+    if remote_path.starts_with("shared_") && !remote_path.contains(".rflix_passes") {
+        return Err("Permission denied: directory creation is forbidden on shared access pass remotes".into());
+    }
+
     let rclone = rclone_binary(&app);
-    let output = TokioCommand::new(&rclone)
-        .args(["mkdir", "--config", &config_path, &remote_path])
+    let mut cmd = TokioCommand::new(&rclone);
+    cmd.arg("mkdir");
+    if let Some(cfg) = resolve_config_arg(&config_path) {
+        cmd.args(["--config", &cfg]);
+    }
+    cmd.arg(&remote_path);
+
+    let output = cmd
         .output()
         .await
         .map_err(|e| format!("Failed to run rclone: {}", e))?;
@@ -142,8 +186,14 @@ pub async fn rclone_upload_file(
     let rclone = rclone_binary(&app);
     crate::log_info!(&app, "sync", "uploading local file {} to {}", local_path, remote_path);
 
-    let output = TokioCommand::new(&rclone)
-        .args(["copyto", "--config", &config_path, &local_path, &remote_path])
+    let mut cmd = TokioCommand::new(&rclone);
+    cmd.arg("copyto");
+    if let Some(cfg) = resolve_config_arg(&config_path) {
+        cmd.args(["--config", &cfg]);
+    }
+    cmd.args([&local_path, &remote_path]);
+
+    let output = cmd
         .output()
         .await
         .map_err(|e| format!("Failed to run rclone copyto: {}", e))?;
@@ -165,6 +215,10 @@ pub async fn rclone_upload_bytes(
     remote_path: String,
     bytes: Vec<u8>,
 ) -> Result<u64, String> {
+    if remote_path.starts_with("shared_") && !remote_path.contains(".rflix_passes") {
+        return Err("Permission denied: write operations are forbidden on shared access pass remotes".into());
+    }
+
     let size = bytes.len() as u64;
     let rclone = rclone_binary(&app);
     crate::log_info!(&app, "sync", "uploading {} bytes to {}", size, remote_path);
@@ -188,20 +242,21 @@ pub async fn rclone_upload_bytes(
         .await
         .map_err(|e| format!("Failed to write staging file: {}", e))?;
 
-    let output = TokioCommand::new(&rclone)
-        .args([
-            "copyto",
-            "--config",
-            &config_path,
-            &temp_path.to_string_lossy(),
-            &remote_path,
-            "--retries",
-            "3",
-            "--low-level-retries",
-            "10",
-        ])
-        .output()
-        .await;
+    let mut cmd = TokioCommand::new(&rclone);
+    cmd.arg("copyto");
+    if let Some(cfg) = resolve_config_arg(&config_path) {
+        cmd.args(["--config", &cfg]);
+    }
+    cmd.args([
+        temp_path.to_str().unwrap_or(""),
+        remote_path.as_str(),
+        "--retries",
+        "3",
+        "--low-level-retries",
+        "10",
+    ]);
+
+    let output = cmd.output().await;
 
     let _ = tokio::fs::remove_file(&temp_path).await;
 
@@ -221,6 +276,14 @@ pub async fn read_local_file_bytes(path: String) -> Result<Vec<u8>, String> {
     tokio::fs::read(&path)
         .await
         .map_err(|e| format!("Failed to read file {}: {}", path, e))
+}
+
+/// Write local file bytes.
+#[tauri::command]
+pub async fn write_local_file_bytes(path: String, bytes: Vec<u8>) -> Result<(), String> {
+    tokio::fs::write(&path, &bytes)
+        .await
+        .map_err(|e| format!("Failed to write file {}: {}", path, e))
 }
 
 /// Recursively or flatly find all image files in a local directory.

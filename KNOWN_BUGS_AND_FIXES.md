@@ -58,6 +58,37 @@ switching, rclone bundling) that were never written, and the claims were believe
 46. [Playlists Engine with Local SQLite Persistence & Remote Sync](#46-playlists-engine-with-local-sqlite-persistence--remote-sync)
 47. [Favorites System with Remote Backup Synchronization & Filter UI](#47-favorites-system-with-remote-backup-synchronization--filter-ui)
 48. [Local Folder Libraries & Unified View Deduplication](#48-local-folder-libraries--unified-view-deduplication)
+49. [Cross-Duplicate State Synchronization](#49-cross-duplicate-state-synchronization-favorites-progress--playlists)
+
+**Resolved in v0.6.10**
+50. [Standalone Binary Dev Server Connection Refused](#50-standalone-binary-could-not-connect-to-localhost-connection-refused)
+51. [Yomi.to Series Hierarchy Scraping & English Dub Audio Preference](#51-yomito-series-hierarchy-scraping--english-dub-audio-preference)
+52. [GogoAnime Series Hierarchy Scraping & English Dub Prioritization](#52-gogoanime-series-hierarchy-scraping--english-dub-prioritization)
+53. [Sports Streams False Cinemeta/TMDB Metadata Matching](#53-sports-streams-false-cinematatmbd-metadata-matching)
+
+**Resolved in v0.6.11**
+54. [BaddiesEast and BrokenSilenze Search Routing & Article / RSS Scraping](#54-baddieseast-and-brokensilenze-search-routing--article--rss-scraping)
+55. [Direct Video Files (.mkv, .webm, .avi, etc.) Incorrectly Crawled](#55-direct-video-files-mkv-webm-avi-etc-incorrectly-crawled-instead-of-inspected)
+
+**Resolved in v0.6.12**
+56. [Rclone Crypt Photo Vault & Settings Photo Library Scanning Engine](#56-rclone-crypt-photo-vault--settings-photo-library-scanning-engine)
+
+**Resolved in v0.6.13**
+57. [WebKitGTK Custom URI Scheme (asset:) Failure & Photo Vault Direct Blob URL Rendering](#57-webkitgtk-custom-uri-scheme-asset-failure--photo-vault-direct-blob-url-rendering)
+
+**Resolved in v0.6.14**
+58. [Photos One-Time Storage Setup, In-App Photo Encryption Removal & Preservation of .rflix Access Pass Crypto](#58-photos-one-time-storage-setup-in-app-photo-encryption-removal--preservation-of-rflix-access-pass-crypto)
+
+**Resolved in v0.6.15**
+59. [Serverless Encrypted .rflix Library Access Passes (Zero-Passphrase 1-Click Import & Direct-to-Cloud Streaming)](#59-serverless-encrypted-rflix-library-access-passes-zero-passphrase-1-click-import--direct-to-cloud-streaming)
+
+**Resolved in v0.6.16**
+60. [Home Page Grouped Shelves, Music Album Art Inheritance, Storyleaf Books Overhaul, Universal Sorting & Opt-in Trakt Discovery](#60-home-page-grouped-shelves-music-album-art-inheritance-storyleaf-books-overhaul-universal-sorting--opt-in-trakt-discovery)
+61. [Initial Setup Wizard Guest .rflix Pass Import & Cloud Token Resolution](#61-initial-setup-wizard-guest-rflix-pass-import--cloud-token-resolution)
+
+**Resolved in v0.6.17**
+62. [Scoped Access Pass Backend Type Name Collisions & OpenDrive Remote Preservation](#62-scoped-access-pass-backend-type-name-collisions--opendrive-remote-preservation)
+63. [WebKitGTK CSP Image Redirects, Cinemeta TV Episode Thumbnails & Native Text Box Overhaul](#63-webkitgtk-csp-image-redirects-cinemeta-tv-episode-thumbnails--native-text-box-overhaul)
 
 **Historical / Superseded**
 * Items 21, 22, 24 superseded by items 30 and 38.
@@ -505,6 +536,387 @@ switching, rclone bundling) that were never written, and the claims were believe
 * **Status:** `RESOLVED` (v0.5.4)
 
 ---
-*Document updated: 09 September 2026 — v0.5.4*
+
+### 50. Standalone Binary "Could not connect to localhost: Connection refused"
+* **Symptom:** Running the release binary in `/usr/bin/rcloneflix` showed a white window with `Could not connect to localhost: Connection refused`.
+* **Root Cause:** Compiling with raw `cargo build --release` inside `src-tauri` generates a binary configured for development with `devUrl: "http://localhost:1420"`, because the Tauri CLI (`tauri build`) is required to patch the binary with bundle information and embed production frontend assets (`frontendDist: "../dist"`).
+* **Fix:** Standalone production builds must always be packaged via `npx tauri build --bundles deb` and installed via `sudo dpkg -i`, ensuring the webview loads embedded assets rather than querying `localhost:1420`.
+* **Status:** `RESOLVED` (v0.6.10)
+
+---
+
+### 51. Yomi.to Series Hierarchy Scraping & English Dub Audio Preference
+* **Symptom:** Yomi series pages (e.g. `yomi.to/anime/that-time-i-got-reincarnated-as-a-slime-season-4-182205`) were treated like single movie pages instead of enumerating the full season episode list. In addition, external subtitles could not be rendered reliably in native playback, necessitating English dubbed audio streams.
+* **Root Cause:**
+  1. Yomi is a Next.js SPA that hydrates episode lists dynamically via AniList GraphQL queries rather than serving server-rendered HTML links. Scrapers looking for standard HTML links found zero episode entries and defaulted to treating the page as a single video.
+  2. The CineXtream resolver defaulted to `category=sub` (Japanese audio with VTT subtitles) instead of English dubbing.
+* **Fix:**
+  1. **AniList GraphQL Integration (`stream_ingest.rs`):** Implemented `crawl_yomi_feed`, `fetch_yomi_series_episodes`, and `fetch_yomi_search_catalog` to query the AniList GraphQL API using the anime ID embedded in the URL. Enumerate all episodes (`1..=total_episodes`) with `media_type: "tv"`, season 1, and exact episode numbers.
+  2. **DirectPlay Series Drill-down (`DirectPlayPage.tsx`):** In `handleSelectRelease`, clicking on any TV series listing or Yomi series URL triggers `handleCrawl(release.post_url)` to expand the series hierarchy and display all individual episodes in the discovery drawer.
+  3. **English Dubbed Audio Priority (`stream_ingest.rs`):** Updated `resolve_cinextream` to query `category=dub` first with fallback to `category=sub` only if dubbing is unavailable. Extracted streams are labeled `Yomi.to (English Dub)` with `[Dub]` tagged in the title.
+* **Status:** `RESOLVED` (v0.6.10)
+
+---
+
+### 52. GogoAnime Series Hierarchy Scraping & English Dub Prioritization
+* **Symptom:** GogoAnime series category pages (e.g. `gogoanime.is/category/attack-on-titan-dub`) were scraped incorrectly:
+  1. Unrelated episodes from the sidebar ("Recent Releases") were parsed as episodes of the series, inflating episode counts.
+  2. Relative episode paths (e.g. `/attack-on-titan-episode-1`) were joined with the category URL rather than the root domain origin, producing broken 404 URLs (`.../category/.../episode-1`).
+  3. Episodes appeared in reverse chronological order (episode N down to 1).
+  4. Titles retained `" at Gogoanime"` promotional noise.
+  5. DirectPlay series drilldown failed on domains without an 's' (e.g. `gogoanime.is`).
+  6. Search results showed Japanese subbed versions before English dubs.
+* **Root Cause:** Scraper regex executed against the entire page instead of `<ul id="episode_related">`, `site_url` was used for path joining rather than root origin (`base_origin`), episodes were pushed without ascending sort, and `handleSelectRelease` in `DirectPlayPage.tsx` strictly matched `gogoanimes`.
+* **Fix:**
+  1. **Scoped Episode Scraper (`stream_ingest.rs`):** Scoped `ep_link_re` to `<ul id="episode_related">...</ul>`.
+  2. **Root Domain Origin Resolution (`stream_ingest.rs`):** Resolved relative paths against root domain origin (`base_origin`), producing correct URLs (`https://www.gogoanime.is/attack-on-titan-dub-episode-1`).
+  3. **Ascending Episode Ordering:** Sorted parsed episodes ascending by episode number (`1..=N`).
+  4. **Title & Promotional Noise Stripping:** Stripped `" at Gogoanime"`, `" at GogoAnime"`, `" - Gogoanime"`.
+  5. **DirectPlay Card Drilldown (`DirectPlayPage.tsx`):** Broadened check to `gogoanime` and `anitaku` to drill down into episodes on card click across all mirror domains.
+  6. **English Dub Priority:** Prioritized series tagged `(Dub)` or `-dub` in search results and catalog listings.
+* **Status:** `RESOLVED` (v0.6.10)
+
+---
+
+### 53. Sports Streams False Cinemeta/TMDB Metadata Matching
+* **Symptom:** Adding or inspecting live sports / PPV streams (e.g. Streamed.pk) triggered Cinemeta/TMDB movie matching, causing unrelated movie or TV titles to overwrite the live sports event name (e.g. "Chiefs vs Ravens" or "Real Madrid vs Barcelona" matched against random movies).
+* **Root Cause:** `AddStreamBookmarkModal.tsx` automatically ran `matchMetadataForStream(info.clean_title, targetType, info.year, tmdbApiKey)` for all inspected streams without checking if `media_type === "sports"`.
+* **Fix:**
+  1. Added `isSportsDetected` check in `runInspect` (`info.media_type === "sports"` or provider includes "sports" or URL contains "streamed").
+  2. Bypassed `matchMetadataForStream` for sports streams, directly setting clean event titles, sports genre tags (`["Sports"]`), and event description.
+  3. Prevented sports streams from erroneously inheriting TV show properties (`season`, `episode`) in `handleInstantPlay` and `handleSaveAction`.
+* **Status:** `RESOLVED` (v0.6.10)
+
+### 54. BaddiesEast and BrokenSilenze Search Routing & Article / RSS Scraping
+* **Symptom:**
+  1. Searching on Baddies East (`baddieseast.com.co`) returned a 404 Not Found error because the site does not use WordPress `/?s=` query parameter.
+  2. Thumbnail images were missing on Baddies East search results when crawled.
+  3. BrokenSilenze search results contained raw HTML character entity codes (e.g. `&#8211;`, `&#038;`) and image thumbnails were not extracted when `<figure>` tags wrapped the image link.
+  4. Episode numbers for reunion specials (e.g. `Baddies Midwest Reunion Part 3`) were missed by standard season/episode pattern detectors.
+* **Root Cause:**
+  1. Baddies East routes search requests through a custom slug endpoint: `https://baddieseast.com.co/search/{query}`.
+  2. Baddies East's WordPress theme (TieLabs/Sahifa) places `<div class="post-thumbnail">` *after* the post title heading (`<h2>`), whereas standard scrapers only inspected characters preceding the heading. Furthermore, Baddies East serves an RSS feed for search queries (`/search/{query}/feed/`) whose rich images reside in `<content:encoded>` rather than `<enclosure>` or `<description>`.
+  3. BrokenSilenze posts contain HTML entities that were not decoded into clean Unicode characters.
+  4. Reunion specials format their episode indices as `Reunion Part X` or `Reunion Part N`.
+* **Fix:**
+  1. **Custom Search Routing (`DirectPlayPage.tsx` & `siteBookmarks.ts`):** Added explicit search endpoint routing for `baddieseast` (`https://baddieseast.com.co/search/${encodeURIComponent(q)}`) and `brokensilenze` (`https://brokensilenze.net/?s=${encodeURIComponent(q)}`) in both `handleSearchSubmit` and drawer `onSearch`. Added informative search placeholders in `siteBookmarks.ts`.
+  2. **HTML & RSS Thumbnail Extraction (`stream_ingest.rs`):**
+     - In `parse_rss_feed`, added inspection of `<content:encoded>` and `<media:content>` / `<media:thumbnail>` tags, unlocking high-resolution 1024x579 images from WordPress search feeds.
+     - In `parse_html_releases`, expanded heading thumbnail scan to inspect both 600 characters preceding and 800 characters following the heading tag.
+  3. **Entity Decoding & Title Cleansing (`stream_ingest.rs`):** Implemented `decode_html_entities` helper function across RSS and HTML scrapers, resolving WordPress numeric and named entities (`&#8211;` -> `–`, `&#8216;`/`&#8217;` -> `'`, `&#038;`/`&amp;` -> `&`, etc.) and stripped `"BrokenSilenze"` watermark suffixes.
+  4. **Reunion & Part Detection (`stream_ingest.rs`):** Enhanced `detect_season_episode` with regex patterns matching `Reunion Part (\d+)` and `Part (\d+)`.
+* **Status:** `RESOLVED` (v0.6.11)
+
+### 55. Direct Video Files (.mkv, .webm, .avi, etc.) Incorrectly Crawled Instead of Inspected
+* **Symptom:** Submitting a direct `.mkv` media link (e.g. `https://.../Sword%20Art%20Online%20-%20S01E01%20-%20The%20World%20Of%20Swords.mkv`) caused the app to attempt crawling the URL as a website, causing 404s, attempting to parse binary MKV bytes as HTML, and failing to open the direct play / download modal.
+* **Root Cause:**
+  1. In `DirectPlayPage.tsx` (`handlePageQuerySubmit`), the input check only matched `.mp4` and `.m3u8`. Direct media files with `.mkv`, `.webm`, `.avi`, `.mov`, `.flv`, `.ts`, `.mp3`, `.m4a`, `.flac`, etc. fell through into `handleCrawl(trimmed)`.
+  2. In `UniversalSearchBar.tsx`, the dropdown prompt only checked `.mp4` and displayed "Crawl Releases on ...", and query parameters on media files were not stripped before extension checking.
+  3. In `stream_ingest.rs` (`crawl_website_releases`), there was no guard against direct media URLs; if called with a direct media URL, it attempted to fetch WordPress RSS feeds (`url/feed/`) and download the entire multi-hundred megabyte video file into RAM with `resp.text().await`.
+* **Fix:**
+  1. **Shared Helper (`streamResolver.ts`):** Created `isSpecificStreamOrFile(url: string)` supporting all major video/audio/document extensions (`.mkv`, `.mp4`, `.webm`, `.m3u8`, `.mpd`, `.avi`, `.mov`, `.flv`, `.ts`, `.m4v`, `.mp3`, `.m4a`, `.aac`, `.flac`, `.wav`, etc.) and specific watch endpoints, stripping query parameters and hash fragments before testing.
+  2. **Direct Play & Search Ingest (`DirectPlayPage.tsx` & `UniversalSearchBar.tsx`):** Updated both search inputs to use `isSpecificStreamOrFile`, instantly routing direct `.mkv` files to `isActionModalOpen(true)` for one-click playback, inspection, or download.
+  3. **Backend Short-Circuit Guard (`stream_ingest.rs`):** Added a short-circuit guard in `crawl_website_releases` when `is_direct_media_url` is true, immediately returning a clean `SiteDiscoveryFeed` with 1 release parsed from the URL/filename without issuing network requests or attempting to read binary bytes as HTML.
+  4. **Unit Test:** Added `test_crawl_direct_media_url` in `stream_ingest.rs`.
+* **Status:** `RESOLVED` (v0.6.11)
+
+---
+
+### 56. Rclone Crypt Photo Vault & Settings Photo Library Scanning Engine
+* **Symptom:**
+  1. The Photo Vault relied on custom Web Crypto PBKDF2 (100,000 iterations) with AES-GCM for file-by-file `.enc` encryption. This created extreme CPU spikes, several-second delays per image during decryption and rendering, and heavy lag when browsing galleries.
+  2. Photos could only be added via manual file upload. Users could not index or sync existing photo directories located on local drives or cloud remotes.
+  3. Scanning did not support image extensions, causing photo directories to be ignored or rejected during scans.
+* **Root Cause:**
+  1. Custom in-browser Web Crypto derivation ran sequentially on the main JS/worker thread for every single photo asset instead of leveraging native hardware-accelerated filesystem/remote encryption.
+  2. `LIBRARY_TYPES` in `SettingsPage.tsx` and `scanner.ts` only supported `"movie"`, `"tv"`, `"music"`, `"book"`, and `"audiobook"`.
+  3. `scan_library_files` in `scan.rs` only matched video, audio, and ebook extensions (`mp4`, `mkv`, `mp3`, `epub`, etc.), discarding image formats (`jpg`, `png`, `webp`, `avif`, `heic`, etc.).
+* **Fix:**
+  1. **Native Rclone Crypt Remote Creation (`rclone.rs` & `tauri.ts`):** Added `rclone_create_crypt_remote` command running `rclone config create <name> crypt remote <base_path> password <pass> filename_encryption standard directory_name_encryption true --obscure`, allowing users to create encrypted remotes natively managed and transparently decrypted by rclone with Go/hardware AES acceleration.
+  2. **Fast Photo Vault Manager Overhaul (`photoVault.ts`):**
+     - Updated `normalizeRemotePath` to respect local paths (`isLocalPath`), allowing local photos to load instantly via Tauri's `convertFileSrc` with 0 ms IPC overhead.
+     - Transparently decrypts Rclone crypt remotes and loads standard images directly into Blob URLs without PBKDF2/Web Crypto key derivations.
+     - Preserved backwards-compatible AES-GCM decryption for legacy `.enc` uploads.
+     - Batch pre-buffering now resolves local paths without IPC roundtrips.
+  3. **Photo Library Scanning Engine (`scanner.ts` & `scan.rs`):**
+     - Added `library_type: Option<String>` parameter to `scan_library_files`. When `library_type == "photos"`, filters specifically for image formats (`jpg`, `jpeg`, `png`, `webp`, `gif`, `avif`, `heic`, `heif`, `bmp`, `tiff`, `svg`, `enc`).
+     - Added photo scan branch in `scanLibrary` (`scanner.ts`) which automatically groups discovered images into `PhotoGallery` items based on directory hierarchy (or library name if flat) and indexes them into the Photo Vault store.
+  4. **Settings Page Integration (`SettingsPage.tsx`):**
+     - Added `{ value: "photos", label: "Photos & Image Vault" }` to `LIBRARY_TYPES`.
+     - Added on-demand library scan buttons with live spinner feedback.
+  5. **1-Click Crypt Setup & Photo Vault UI (`PhotoUploadModal.tsx` & `PhotosPage.tsx`):**
+     - Overhauled upload modal to filter for `crypt` remotes and added an inline 1-Click Crypt Remote Wizard (selecting base remote, folder, remote name, password generation).
+     - Added "Scan Photo Libraries" action button to the Photos page header and empty state.
+     - Updated gallery card badges: `LOCAL` (emerald), `RCLONE CRYPT` (cyan/accent), and `CLOUD` (teal).
+* **Status:** `RESOLVED` (v0.6.12)
+
+---
+
+### 57. WebKitGTK Custom URI Scheme (asset:) Failure & Photo Vault Direct Blob URL Rendering
+* **Symptom:** In packaged builds on Linux, opening any photo gallery displayed broken image icons (with alt text filenames) across all thumbnails and the main image viewport, despite photos successfully uploading and sitting fully decrypted on disk in the local cache.
+* **Root Cause:**
+  1. `loadAndDecryptVaultPhoto` and `batchPreparePhotos` converted native cache and local file paths using `convertFileSrc(path)`.
+  2. In Tauri v2 on Linux (WebKitGTK), `convertFileSrc` produces `asset://localhost/%2F...`. WebKitGTK enforces cross-origin security between the application origin `tauri://localhost` and the custom URI scheme `asset:`. In addition, Tauri's `assetProtocol.scope` glob matcher defaults to `requireLiteralLeadingDot: true` on Unix, rejecting paths inside hidden directories such as `~/.cache/com.rcloneflix.app/photos/...`.
+  3. `batchPreparePhotos` populated the in-memory `decryptedUrlCache` with broken `asset://localhost/...` URLs, poisoning the cache so subsequent requests for thumbnails and preview images failed immediately without attempting fallback decoding.
+* **Fix:**
+  1. **Direct Decrypted Payload Passing (`vault_crypto.rs` & `tauri.ts`):** `prepare_vault_photo` now returns `PreparedPhotoResult { path, mime_type, bytes }`. Native Rust reads or decrypts the cached photo and returns the raw bytes and MIME type in a single IPC call.
+  2. **Zero-Overhead Memory Blob URLs (`photoVault.ts`):**
+     - `loadAndDecryptVaultPhoto` now converts local files and prepared vault photos into standard browser `Blob` URLs (`URL.createObjectURL(new Blob([bytes], { type }))`), which render instantly (0 ms) with zero CSP or custom URI scheme issues in WebKitGTK.
+     - `batchPreparePhotos` no longer poisons `decryptedUrlCache` with `convertFileSrc` strings; it strictly warms the native disk cache in parallel background threads.
+  3. **Relaxed Asset Protocol Scope (`tauri.conf.json`):** Updated `assetProtocol.scope` to include `"requireLiteralLeadingDot": false` and `**/*` recursive patterns across `$APPCACHE`, `$APPDATA`, and `$HOME`.
+* **Status:** `RESOLVED` (v0.6.13)
+
+---
+
+### 58. Photos One-Time Storage Setup, In-App Photo Encryption Removal & Preservation of .rflix Access Pass Crypto
+* **Symptom:** Photos uploaded to an already encrypted `crypt` remote (such as `odrivecrypt`) were unviewable because the upload pipeline was applying client-side Web Crypto PBKDF2/AES-GCM encryption on top of Rclone's remote-level encryption. The in-app encryption toggles and "vault" terminology caused confusion.
+* **Architecture Clarification:** Client-side cryptographic primitives (`crypto.ts`, `deriveKey`, `encryptBytes`, `decryptBytes`, salt/IV packing, AES-256-GCM, PBKDF2, and `vault_crypto.rs`) are preserved 100% in the codebase for the Serverless Encrypted `.rflix` Library Sharing Pass feature (Section 11) and Adult PIN locking. In-app encryption was stripped *only* from the Photos section.
+* **Fix:**
+  1. **One-Time Photos Storage Wizard (`PhotoSetupModal.tsx`):**
+     - Automatically prompts on initial Photos setup to choose between Encrypted Remote (Rclone native crypt backend with existing or new crypt remote) and Direct/Plain Storage (cloud remote or local directory via native folder picker).
+     - Configures `photoSettings` in store and creates a corresponding `photos` library with valid `remotePaths`.
+  2. **Clean Standard File Uploads (`PhotoUploadModal.tsx`):**
+     - Stripped all in-app encryption toggles, PIN derivations, and storage quality radios from photo uploads.
+     - Uploads standard `.webp`/`.jpg` files directly to `${remote}:${folder}/${galleryTitle}/`. Rclone transparently handles all encryption at the remote level.
+  3. **Photos UI Rebranding (`PhotosPage.tsx` & `SettingsPage.tsx`):**
+     - Rebranded all "PHOTO VAULT" and "Vault" terminology to "PHOTOS" and "Photo Library".
+     - Added a "Storage Setup" button to the header and empty states.
+     - Updated Settings library types to `{ value: "photos", label: "Photos" }` and auto-configures `photoSettings` when adding photo libraries.
+* **Status:** `RESOLVED` (v0.6.14)
+
+### 59. Serverless Encrypted `.rflix` Library Access Passes (Zero-Passphrase 1-Click Import & Direct-to-Cloud Streaming)
+* **Feature Requirements & Architecture:**
+  1. **Zero Offshore Proxy / Zero Home Server:** Direct client-to-cloud streaming (OpenDrive, Debrid, WebDAV). The grantor streams 0 bytes, home IP is never exposed, and grantor machine can remain offline.
+  2. **1-Click Zero-Passphrase Import:** Recipient client decrypts `.rflix` binary envelope in-memory automatically using AES-256-GCM without prompting for any passphrase, PIN, or master credentials.
+  3. **Scoped `rclone.conf` Config Isolation:** Grants access only to the exact remotes required to stream the shared libraries (including upstream dependencies like crypt base remotes). All other grantor remotes, private tokens, and master passwords are stripped. Remotes are merged with a `shared_` prefix to guarantee zero collision with recipient's personal config.
+  4. **Rich Metadata Ingest from Remote Backup:** Instead of scraping, recipient client pulls rich metadata (posters, backdrops, episode trees, overviews, ratings) directly from grantor's cloud remote backup (`.rcloneflix_backup.json.gz`), providing an instant, fully populated library.
+  5. **Single-Use Activation:** A token file on cloud remote (`${remote}:.rflix_passes/<pass_id>.json`) is claimed upon first import and bound to the recipient device UUID, preventing multi-device reuse or pass forwarding.
+  6. **Strict Expiry & First-Import Countdown:** Supported intervals restricted to 1 Day (`1d`), 1 Week (`7d`), 60 Days (`60d`), or Lifetime (`lifetime`). Timer begins on first import, verified against network NTP/HTTP time to prevent system clock manipulation.
+  7. **Stream Cut-off & 1-Click Clean Removal:** At expiry, background checker cuts off active streams, marks library expired, and displays an alert banner with 1-click clean removal (purging scoped remotes, SQLite items, and store).
+* **Fix & Implementation:**
+  1. **Rust Backend Scoped Config Commands (`rclone.rs` & `rclone_sync.rs`):** Added `rclone_merge_scoped_config` with directory creation and fallback resolution, `rclone_remove_scoped_remotes`, `rclone_read_backup`, and write-protection guards blocking write operations on `shared_` remotes.
+  2. **Access Pass Core Engine (`accessPass.ts` & `accessPass.test.ts`):** Implemented INI parser, dependency graph resolver, `extractScopedRcloneConfig`, `exportAccessPass`, `importAccessPass`, `checkPassExpiry`, `removeSharedPass`, and `revokeIssuedPass`.
+  3. **UI Modals & Banners (`CreateAccessPassModal.tsx`, `ImportAccessPassModal.tsx`, `ExpiredPassBanner.tsx`):** Built grantor export modal with library and duration picker, recipient 1-click drag/drop activation modal, expired banner, and "Shared Passes" tab in `SettingsPage.tsx`.
+* **Status:** `RESOLVED` (v0.6.15)
+
+---
+
+### 60. Home Page Grouped Shelves, Music Album Art Inheritance, Storyleaf Books Overhaul, Universal Sorting & Opt-in Trakt Discovery
+* **Features & Architecture:**
+  1. **Home Page Grouped Shelves (`HomePage.tsx`, `MediaShelf.tsx`, `MediaCard.tsx`, `appStore.ts`):**
+     - Replaced individual episode / track clutter on the Home page shelves with consolidated series, album, and book cards via `selectRecentlyAddedGrouped`.
+     - Grouped TV Show cards feature dynamic badges (e.g., `"8 New Episodes"`, `"Season 2 Added"`), subtitle showing season/episode summaries, and clicking routes directly to the show details view (`/tv/show/:showId`).
+     - Grouped Music Album cards display artist subtitle and track count badge (e.g., `"12 Tracks"`), routing to `/music`.
+     - Grouped Audiobook cards display author subtitle and chapter count badge (e.g., `"15 Chapters"`), routing to `/audiobooks`.
+  2. **Strict Music Album Art Inheritance (`appStore.ts`):**
+     - In `selectMusicArtists`, all tracks within an album strictly inherit `album.posterUrl`, guaranteeing that album cover artwork takes precedence over individual single artwork or missing covers across all views.
+  3. **Storyleaf Books & Audiobooks Metadata Engine (`scanner.ts`):**
+     - Ported wins from the Storyleaf engine:
+       - 3-tier metadata cascade: Google Books API (rewriting thumbnail URLs to `zoom=2` for ultra-high-resolution cover art, with author/title fallback) $\rightarrow$ Audnexus (Audible API for audiobook narrator, author, synopsis, and square artwork) $\rightarrow$ OpenLibrary fallback.
+       - Implemented in-memory `bookAlbumCache` to share single API responses across multi-file audiobooks and multi-chapter books without redundant HTTP requests.
+  4. **Audio Sleep Timer with Smooth Fade-Out (`AudioMiniPlayer.tsx`):**
+     - Added sleep timer with presets (15m, 30m, 45m, 60m, and End of track / chapter).
+     - Incorporates a 30-second linear volume fade-out before playback stops to prevent abrupt audio cut-offs.
+  5. **Universal Sorting Across All Libraries (`TvLibraryPage.tsx`, `MusicLibraryPage.tsx`, `LibraryPage.tsx`):**
+     - Added unified sort controls across TV Shows, Music, Movies, Audiobooks, and Books: Recently Added, Recently Released / Published, Title (A to Z), Highest Rated.
+     - Automatically persists user sort selection per library type in `localStorage` (`rcloneflix_sort_<type>`).
+  6. **Opt-In Trakt Scrobbler & 48-Hour Discovery Shelves (`trakt.ts`, `SettingsPage.tsx`, `VideoPlayerPage.tsx`, `HomePage.tsx`):**
+     - **Privacy First (Zero Phone-Home):** Trakt integration is strictly opt-in (default: disabled) with zero telemetry or network calls unless credentials are entered and enabled.
+     - Scrobbler logs playback events (`start`, `pause`, `stop` at >80% completion) to Trakt for movies and TV episodes.
+     - Home page Discovery shelves (Trending Movies, Trending Shows, Anticipated Movies, Anticipated Shows) enforce strict rate-limiting: max 1 request per endpoint per 48 hours (4 calls every 48 hours total) with persistent caching in store/localStorage.
+* **Status:** `RESOLVED` (v0.6.16)
+
+---
+
+### 61. Initial Setup Wizard Guest `.rflix` Pass Import & Cloud Token Resolution
+* **Symptom:**
+  1. On a brand-new installation of RcloneFlix (such as on a friend or recipient computer), the initial onboarding wizard (`/setup`) strictly mandated importing or creating a personal `rclone.conf` file, leaving guest users who received an `.rflix` pass with no direct path to proceed.
+  2. When attempting to import an `.rflix` pass on a clean install, the import failed with: `"Import Error: Unable to reach access pass token on cloud. Check your internet connection."`
+* **Root Cause:**
+  1. **Missing Guest Onboarding Path:** `SetupPage.tsx` and `RcloneConfigStep.tsx` lacked guest pass entry points. Fresh installs default to `setupComplete: false`, locking guest users in the rclone config setup loop.
+  2. **Empty Config Path Argument Poisoning:** On a fresh install, `useAppStore.getState().rcloneConfigPath` is `""`. While `rclone_merge_scoped_config` wrote the merged scoped remotes into `~/.config/rclone/rclone.conf`, it only returned `Vec<RcloneRemote>` to the frontend, leaving `configPath` as `""`.
+  3. **Blind CLI Argument Construction:** In `rclone_sync.rs` (`rclone_read_bytes`, `rclone_read_backup`, `rclone_mkdir`, `rclone_upload_file`, `rclone_upload_bytes`) and `player.rs`, commands passed `["--config", &config_path]` unconditionally. When `config_path` was `""`, rclone executed `cat --config ""` and crashed with `didn't find section in config file`, failing the cloud token check before the pass could be bound.
+* **Fix:**
+  1. **Guest Access in Initial Setup Wizard (`SetupPage.tsx` & `RcloneConfigStep.tsx`):**
+     - Added a prominent Guest Pass quick banner on `SetupPage.tsx` (`"HAVE AN ACCESS PASS FROM A FRIEND? [Import Pass]"`).
+     - Added an `"OR GUEST ACCESS"` section to `RcloneConfigStep.tsx` with an inline `Import Pass` button and drop target. Dropping any `.rflix` file anywhere onto the setup wizard automatically reads and imports the pass.
+     - On successful pass import, automatically marks `completeSetup()` and navigates immediately to `/home`.
+  2. **Config Path Return & Store Synchronization (`rclone.rs`, `tauri.ts`, `accessPass.ts`):**
+     - `rclone_merge_scoped_config` now returns `MergeScopedConfigResult { config_path, remotes }`.
+     - `importAccessPass` captures `resolvedConfigPath = mergeResult.config_path`, updates `s.setRcloneConfigPath`, and caches `rcloneConfigContent`.
+     - Included detailed underlying error messages when token verification fails for transparent diagnostics.
+  3. **Safe Rclone Config Path Resolution (`rclone_sync.rs` & `player.rs`):**
+     - Implemented `resolve_config_arg(config_path)` which validates path existence, falls back to standard OS locations (`~/.config/rclone/rclone.conf` or `%APPDATA%/rclone/rclone.conf`), and returns `None` if no path is specified, allowing rclone to use its native resolution without ever passing `--config ""`.
+* **Status:** `RESOLVED` (v0.6.16)
+
+---
+
+### 62. Scoped Access Pass Backend Type Name Collisions & OpenDrive Remote Preservation
+* **Symptom:** On the recipient machine during pass import, rclone failed to mount the crypt wrapper with:
+  `rclone cat error: CRITICAL: Failed to create file system for "shared_odrivecrypt:...": failed to make remote "shared_opendrive:opendrive/Crypt" to wrap: didn't find backend called "shared_opendrive"`
+* **Root Cause:**
+  1. **Remote Name / Backend Type Collisions:** In `rclone.conf`, remotes are commonly named after their storage provider (e.g. `[opendrive]` with `type = opendrive`, `[drive]` with `type = drive`, etc.).
+  2. **Indiscriminate String Rewriting:** `extractScopedRcloneConfig` looped through all properties of each section and replaced any `value === depOrig` with `depShared` (`"shared_opendrive"`). For `type = opendrive`, this transformed the backend plugin type declaration into `type = shared_opendrive`. When rclone initialized the remote, it looked for a storage provider named `shared_opendrive`, which does not exist in rclone.
+  3. **Duplicate Section Accumulation:** When retrying failed pass imports, previous sections with the same name accumulated in `rclone.conf` without being purged.
+* **Fix:**
+  1. **Protected Backend Type Fields (`accessPass.ts`):** `extractScopedRcloneConfig` now strictly ignores `key === "type"` and `key === "vendor"`. Only remote connection references (`key === "remote"`, `key === "upstreams"`, `key === "remotes"`, or path prefixes `depOrig:`) are rewritten with `shared_`.
+  2. **Backward-Compatible Pass Sanitization (`accessPass.ts`):** Added `sanitizeScopedRcloneConfig` to `importAccessPass` which strips any `shared_` prefixes erroneously baked into `type = shared_...` declarations from older pass exports, allowing passes exported under previous versions to import cleanly.
+  3. **Idempotent Section Merging (`rclone.rs`):** `rclone_merge_scoped_config` now extracts incoming section names and purges any duplicate or stale sections before writing, ensuring clean idempotent updates without section duplication.
+* **Status:** `RESOLVED` (v0.6.17)
+
+---
+
+### 63. WebKitGTK CSP Image Redirects, Cinemeta TV Episode Thumbnails & Native Text Box Overhaul
+* **Symptom:**
+  1. On media detail pages and cards (e.g. *Golden Axe* S01E06 *Return to Wenisburg*), artwork failed to load: backdrops displayed black with raw alt text, and posters displayed broken image question-mark icons.
+  2. Across the application (search inputs, library settings, playlist modals, setup wizard), text input boxes rendered with a blinding white background and white text when typing on Linux WebKitGTK desktop environments.
+* **Root Cause:**
+  1. **CSP Origin Blocking on 307 Redirects:** In `tauri.conf.json`, `img-src` restricted image origins to explicit domains (e.g. `images.metahub.space`). When Metahub's CDN returned an `HTTP/2 307 Temporary Redirect` to its live edge cache (`https://live.metahub.space/...`), WebKitGTK strictly evaluated the redirected target against CSP, blocking the image request.
+  2. **Cinemeta TV Episode Thumbnail 404 Poisoning:** In `scanner.ts`, `fetchCinemetaTv` assigned `posterUrl: thumbUrl ?? showPosterUrl`. When Cinemeta indexed a missing or dead episode thumbnail (e.g. `https://episodes.metahub.space/tt32149571/1/6/w780.jpg`), `posterUrl` became that 404 URL instead of the reliable series poster (`showPosterUrl`). Furthermore, detail pages lacked `onError` fallbacks, resulting in broken `<img>` icons.
+  3. **WebKitGTK Native GTK Theme Entry Overrides & Translucent Inputs:** On Linux, WebKitGTK's user-agent styles apply `-webkit-appearance: textfield` to inputs, delegating background rendering to the GTK theme engine (which defaults to light/white entry boxes). Because Tailwind Preflight sets `color: inherit` (light text from the dark theme), typing in the box produced white text on a white background. Furthermore, inputs using semi-transparent classes (`bg-white/5`, `bg-white/10`, `bg-transparent`) allowed the underlying white GTK theme box to show through.
+* **Fix:**
+  1. **Universal HTTPS Content Security Policy (`tauri.conf.json`):** Updated `img-src`, `connect-src`, and `media-src` in `tauri.conf.json` to allow `https: http:`, enabling all valid HTTPS image CDNs, redirects (including `live.metahub.space`), feeds, streams, and API endpoints to load without CSP interference.
+  2. **TV Series Poster Prioritization & Multi-Tier Error Fallbacks (`scanner.ts`, `MediaDetailPage.tsx`, `MediaCard.tsx`, `MediaDetailsModal.tsx`, `TvShowPage.tsx`):**
+     - Updated `fetchCinemetaTv` and `fetchTmdbTv` to assign `posterUrl: showPosterUrl || thumbUrl`, keeping the reliable series poster in `posterUrl` while retaining episode stills in `thumbUrl`.
+     - Integrated `useArtwork` hook on `MediaDetailPage.tsx` for local disk caching and offline resilience.
+     - Added cascading `onError` handlers across `MediaDetailPage.tsx`, `MediaCard.tsx`, `MediaDetailsModal.tsx`, and `TvShowPage.tsx`: if a poster fails, it falls back to `showPosterUrl`; if that fails, it renders a styled dark cinema gradient card with an icon instead of a broken browser icon.
+     - Removed visible `alt` attributes on hero backdrops to prevent raw text flashes during network transitions.
+  3. **Universal Dark Input Styling & Reset (`index.css` & component styles):**
+     - In `index.css`, applied `-webkit-appearance: none !important; appearance: none !important; color-scheme: dark !important; background-color: #141820; color: #EEF2F8; caret-color: #E8A020;` to all text inputs, textareas, selects, and options.
+     - Added global WebKit autofill overrides preventing browser autofill from flashing white or yellow backgrounds.
+     - Replaced all semi-transparent translucent input backgrounds (`bg-white/5`, `bg-white/10`, `bg-transparent`, `bg-panel/50`) with solid `#141820` (`bg-panel`) in `LibrariesStep.tsx`, `AddToPlaylistModal.tsx`, `PlaylistsPage.tsx`, `PlaylistDetailPage.tsx`, and `CreateAccessPassModal.tsx`.
+* **Status:** `RESOLVED` (v0.6.17)
+
+---
+
+### 64. TV Show "Watch Next" Sequencing, Auto-Advance Countdown, Playback Completion Navigation & Telegram-Drive WebDAV Integration
+* **Symptom:**
+  1. TV Show series pages (`TvShowPage.tsx`) lacked a prominent "Watch Next" / "Resume" hero action button to quickly start or resume viewing.
+  2. When playback ended, users were stranded on a black video player screen with no automatic return to the series page or media library.
+  3. When an episode was played from a DirectPlay portal (e.g. Yomi) and the user returned to browse, the drawer and crawled release feed were completely reset to an empty state.
+  4. YouTube / Invidious webview embeds suffered from Google Error 153 and 403 BotGuard/SABR blockages.
+  5. Users seeking to integrate Telegram storage via [Telegram-Drive](https://github.com/caamer20/Telegram-Drive) lacked an in-app mount helper for its local WebDAV service.
+* **Root Cause:**
+  1. `TvShowPage` relied solely on `location.state.show`, failing to resolve show hierarchies from `selectTvShows(mediaItems)` when accessed via direct routing or player completion. It lacked episode progression tracking.
+  2. `VideoPlayerPage` had no `onEnded` event on `<video>` or completion navigation in `vlc:state`, and no Up Next auto-advance queue.
+  3. `DirectPlayPage` reset drawer state on selection and lacked module-level persistence.
+  4. WebKitGTK origin restrictions cause YouTube embeds to fail with error 153.
+* **Fix:**
+  1. **TV Show Watch Next & Resume Button (`TvShowPage.tsx`):**
+     - Added show resolution by `params.showId` via `selectTvShows(mediaItems)`.
+     - Computed sequential `watchNext` episode (in-progress resume, first unwatched, or S01E01 fallback).
+     - Added prominent hero action button `▶ Play Next / Resume SxxExx - Title` and pass `seriesEpisodes` queue.
+  2. **Up Next 10s Countdown & Smart Completion Navigation (`VideoPlayerPage.tsx`):**
+     - Implemented `nextEpisode` calculation from `seriesEpisodes` queue and `mediaItems` library show hierarchy.
+     - Added animated "Up Next in 10s" countdown overlay card with `Play Now` and `Dismiss` buttons that auto-advances.
+     - Implemented `handlePlaybackEnded`: marks watch progress 100% completed and cleanly navigates back to `/tv/show/:showId`, `/movies`, `/music`, or `/directplay` when no next episode exists.
+  3. **DirectPlay Session & Sub-Feed Retention (`DirectPlayPage.tsx`):**
+     - Module-level `savedDirectPlaySession` preserves drawer openness, active bookmark, and crawled feed.
+     - Sibling episodes are mapped to `seriesEpisodes` queue on instant play so sequential auto-advance functions for portal series.
+  4. **Telegram-Drive WebDAV Remote Mount (`rclone.rs`, `tauri.ts`, `SettingsPage.tsx`):**
+     - Added backend command `rclone_create_webdav_remote` executing `rclone config create <name> webdav url <url> vendor other`.
+     - Added "Add Telegram Drive (WebDAV)" button and setup modal in Settings under Libraries.
+     - Displayed "Storage Remotes (rclone.conf)" active remotes card in Settings.
+  5. **Stripped YouTube / Invidious:**
+     - Removed `search_youtube_streams` backend command, frontend search bindings, and player embed iframe.
+* **Status:** `RESOLVED` (v0.6.28)
+
+---
+
+### 65. DirectPlay Preset Portals Restoration, Yomi Series Hierarchy & Audio Player Routing
+* **Symptom:**
+  1. Preset portal cards (Yomi.to Anime, iHeartRadio, BrokenSilenze, GogoAnime, Live Sports, LibGen, JioSaavn) experienced broken behavior: clicking an anime series in Yomi tried to play the series page as a video file in VLC, causing playback failure.
+  2. Clicking iHeartRadio live radio stations routed live HLS/AAC streams to `VideoPlayerPage` (VLC) instead of the in-app audio player (`AudioMiniPlayer`).
+  3. Curated preset bookmarks and categories were pruned or failed to route searches and browse operations.
+* **Root Cause:**
+  1. **Series Container Playback Interception:** In `SiteDiscoveryDrawer`, hovering over series cards (e.g. `https://yomi.to/anime/{slug}-{id}`) displayed a fullscreen play overlay. Clicking it invoked `onInstantPlay`, bypassing `handleSelectRelease` and forwarding the raw series container URL directly to VLC instead of expanding episodes via `handleCrawl`.
+  2. **iHeart Player Routing Regression:** `handleInstantPlayRelease` routed all media types unconditionally to `/play/video`, violating Invariant 1.1 (`docs/STREAM_INGEST_AND_EXTRACTOR_POSTMORTEM.md` and `AGENTS.md`).
+  3. **Missing Curated Bookmarks & Categories:** Multiple preset portals (GogoAnime, BrokenSilenze, Streamed.pk, LibGen, JioSaavn) lacked click and search routing in `DirectPlayPage`.
+* **Fix:**
+  1. **Series Container Drill-Down (`SiteDiscoveryDrawer.tsx` & `DirectPlayPage.tsx`):**
+     - Differentiated series containers from playable streams in the card overlay: series cards display a TV icon with `"View Episodes"`, clicking which calls `onSelectRelease` and triggers `handleCrawl` to enumerate AniList GraphQL episodes in the drawer.
+     - `handleInstantPlayRelease` enforces an early guard checking for series containers (`/anime/`, `/category/`, `/series/`, or `media_type === "tv"` without `/watch/` and without episode), routing them directly to `handleCrawl`.
+  2. **Site-Specific Audio Routing (`DirectPlayPage.tsx`):**
+     - Ensured iHeartRadio, JioSaavn, and music/audiobook streams dispatch `rcloneflix:play-audio` to play seamlessly inside `AudioMiniPlayer` using `TauriHlsLoader` CORS proxying.
+  3. **Restored Full Curated Portals & Categories (`siteBookmarks.ts` & `DirectPlayPage.tsx`):**
+     - Restored complete roster of 11 curated portals: MovieBite, Baddies East, BrokenSilenze, GogoAnime, Yomi.to Anime, Streamed.pk, JioSaavn, iHeartRadio, LibGen, Sxyprn, PornHub.
+     - Restored all categories: All Portals, Movies & TV, Anime, Live Sports & PPV, Music & Albums, Live Radio, Shadow Library Books, Adult.
+* **Status:** `RESOLVED` (v0.6.31)
+
+---
+
+### 66. DirectPlay Portal Finalization: Retain 6 Core Portals & Prune Unwanted Sources
+* **Symptom:**
+  1. DirectPlay featured portals contained unwanted, redundant, or broken portals (`GogoAnime`, `Streamed.pk`, `BrokenSilenze`, `JioSaavn`, `LibGen`) that cluttered navigation and generated failed scrapes.
+  2. The user requested strictly pruning the roster back down to the 6 core desired portals while ensuring 100% functionality and zero regressions for the retained sources.
+* **Root Cause:**
+  1. Portals that broke upstream (`Streamed.pk`, `JioSaavn`, `LibGen`) or were redundant with superior providers (`GogoAnime` redundant with `Yomi.to`, `BrokenSilenze` redundant with `Baddies East`) remained in `EXAMPLE_BOOKMARKS` and category selectors.
+* **Fix:**
+  1. **Strict 6-Portal Whitelist (`siteBookmarks.ts`):**
+     - Retained ONLY:
+       - **MovieBite** (`moviebite.org`) — Movies & TV
+       - **Baddies East** (`baddieseast.com.co`) — Urban & Reality TV
+       - **Yomi.to Anime** (`yomi.to`) — HD Anime with series/episode drill-down
+       - **iHeartRadio** (`iheart.com`) — Live nationwide AM/FM and digital stations
+       - **Sxyprn** (`sxyprn.com`) — Adult video feed & tag crawler
+       - **PornHub** (`pornhub.com`) — Direct master HLS/MP4 streams with HTTP referrer
+     - Removed: `brokensilenze`, `gogoanime`, `streamedpk`, `saavn`, `libgen`.
+  2. **Curated 5 Category Filters (`DirectPlayPage.tsx`):**
+     - Pruned category pills to: `all` ("All Portals"), `movies_tv` ("Movies & TV"), `anime` ("Anime"), `radio` ("Live Radio"), and `adult` ("Adult").
+  3. **Verified Handlers & Player Routing (`DirectPlayPage.tsx` & `stream_ingest.rs`):**
+     - Maintained Yomi AniList series drill-down and episode enumeration.
+     - Maintained iHeartRadio in-app `AudioMiniPlayer` playback via `rcloneflix:play-audio` event.
+     - Removed dead search/browse hooks for pruned portals.
+     - Confirmed all backend unit tests for Yomi, Baddies East, and iHeartRadio pass.
+---
+
+### 67. AudioMiniPlayer Fatal Crash on Audiobook Play & Multi-Track Chapter Navigation
+* **Symptom:**
+  1. Playing any audiobook caused the entire React application to crash with an unhandled runtime error: `Invalid hook call. Hooks can only be called inside the body of a function component`.
+  2. Multi-track audiobooks (consisting of multiple MP3/M4A chapter files) only showed chapter navigation if embedded MP4 chapter tags existed, making it impossible to navigate or view chapters for multi-file audiobooks.
+* **Root Cause:**
+  1. In `AudioMiniPlayer.tsx`, line 307 invoked `const chaptersRef = useRef(chapters);` directly inside a `useEffect` callback, violating React's fundamental Rules of Hooks.
+  2. Multi-track audiobooks did not expose chapter-level seek/jump functionality in the Chapter Drawer when embedded ID3/MP4 chapter marks were absent.
+* **Fix:**
+  1. **Fixed Hook Call (`AudioMiniPlayer.tsx`):**
+     - Hoisted `chaptersRef` to the top-level declaration of `AudioMiniPlayer` and synchronized it reactively, removing the invalid hook invocation inside `useEffect`.
+  2. **Multi-Track Chapter Fallback Drawer (`AudioMiniPlayer.tsx`):**
+     - When an audiobook consists of multiple playlist tracks and lacks embedded chapters, the Chapter Drawer automatically treats each track in the playlist as an audiobook chapter.
+     - Displays track numbers, cleaned chapter titles, duration timestamps, active track pulsing highlights, and click-to-play jumping.
+     - Updated `handlePrevChapter` / `handleNextChapter` to skip tracks across the multi-file audiobook.
+     - Displayed the active track title in the seek bar subtitle for multi-track audiobooks.
+* **Status:** `RESOLVED` (v0.6.33)
+
+---
+
+### 68. Multi-Tier Book & Audiobook Metadata Quality & Chapter Title Overwrite Prevention
+* **Symptom:**
+  1. Book and audiobook metadata matching was inaccurate or missing cover artwork completely ("audiobook metadata matching is poor", "book metadata is trash as well").
+  2. Multi-chapter audiobooks had all chapter titles overwritten with the book title during library scans, losing track and chapter names.
+  3. The "Fix Match" modal failed to return audiobook matches and did not propagate album, author, and cover art edits to sibling chapters.
+* **Root Cause:**
+  1. **Dead Audnexus Search:** `fetchAudnexusMetadata` and `FixMatchModal` called `https://api.audnex.us/books?title=...` as priority #1. The Audnexus API has no search endpoint and returned HTTP 404 for every request.
+  2. **Google Books Quota Exhaustion:** Unauthenticated calls to `googleapis.com/books/v1/volumes` returned HTTP 429 `RESOURCE_EXHAUSTED` (Queries per day quota exceeded).
+  3. **OpenLibrary Title Overwrite:** `fetchOpenLibrary` returned `cleanTitle` instead of the matched metadata `r.title`, and lacked field optimization.
+  4. **Multi-Chapter Scan Overwrite:** In `scanner.ts`, `scanItem` merged `{ ...baseItem, ...meta }`, causing `meta.title` (the book title) to overwrite `baseItem.title` (the chapter name).
+  5. **Fix Match Sibling Propagation:** In `FixMatchModal.tsx`, applying a match replaced `item.title` with the book title even for multi-chapter books, and failed to propagate edits across all sibling files.
+* **Fix:**
+  1. **Promoted iTunes Search API to Priority #1 (`scanner.ts` & `FixMatchModal.tsx`):**
+     - iTunes has zero quota limits, requires no API key, and provides official 600x600/1000x1000 artwork, authors, release dates, and genres.
+     - Added format specialization: `media=audiobook&entity=audiobook` for audiobooks and `media=ebook&entity=ebook` for books, with cross-pollination fallbacks.
+  2. **Optimized OpenLibrary Pipeline (`scanner.ts` & `FixMatchModal.tsx`):**
+     - Adopted Storyleaf's query structure: `fields=key,title,author_name,first_publish_year,subject,cover_i,first_sentence`.
+     - Properly mapped `r.title` instead of overwriting with search query, mapped `covers.openlibrary.org/b/id/{id}-L.jpg`, and filtered clean subject genres.
+  3. **Restricted Audnexus to ASIN Lookups:**
+     - Bypassed Audnexus unless query matches an Amazon ASIN pattern (`/^[B0-9][A-Z0-9]{9}$/i`), preventing guaranteed 404s.
+  4. **Preserved Chapter Titles in Multi-File Audiobooks (`scanner.ts`):**
+     - In `scanItem`, detected multi-chapter files (`album && album !== title`). Preserved `baseItem.title` as the chapter title and set `album` to the book title.
+  5. **Enhanced FixMatchModal Selection & Manual Editing (`FixMatchModal.tsx`):**
+     - When matching multi-chapter audiobooks, preserved chapter title and set `album` to book title.
+     - Propagated new album name, author, cover art, year, genres, and overview to all sibling chapters in the library.
+* **Status:** `RESOLVED` (v0.6.33)
+
+---
+*Document updated: 26 September 2026 — v0.6.33*
 
 

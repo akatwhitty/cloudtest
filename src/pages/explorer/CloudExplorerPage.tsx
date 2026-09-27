@@ -4,13 +4,14 @@ import {
   Folder, FolderDown, Download, HardDrive, Search, FileText,
   Film, Music, FileArchive, FileImage, File, ArrowLeft, ChevronRight,
   ExternalLink, CheckCircle2, Loader2, RefreshCw, FolderOpen,
-  CloudDownload, AlertCircle
+  CloudDownload, AlertCircle, Zap
 } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useAppStore } from "../../store/appStore";
 import { useToastStore } from "../../store/toastStore";
 import { startFolderDownload } from "../../lib/tauri";
+import { CloudTranscodeModal } from "../../components/library/CloudTranscodeModal";
 
 type RcloneListItem = {
   name: string;
@@ -58,6 +59,7 @@ export function CloudExplorerPage() {
   const [error, setError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [activeDownloads, setActiveDownloads] = useState<Record<string, DownloadProgress>>({});
+  const [transcodeTarget, setTranscodeTarget] = useState<{ sourceInput: string; title: string } | null>(null);
 
   // Current remote path (e.g. "odrivecrypt:" or "odrivecrypt:/Movies/Action")
   const currentPath = useMemo(() => {
@@ -398,13 +400,35 @@ export function CloudExplorerPage() {
                           <FolderDown size={14} />
                         </button>
                       ) : (
-                        <button
-                          onClick={() => handleDownloadFile(item)}
-                          className="p-1.5 rounded-lg bg-panel hover:bg-accent text-subtle hover:text-void border border-border/50 hover:border-accent transition-all opacity-0 group-hover:opacity-100"
-                          title={`Download file: ${item.name}`}
-                        >
-                          <Download size={14} />
-                        </button>
+                        <>
+                          {["mp4", "mkv", "avi", "mov", "webm", "m4v", "ts", "m2ts"].includes(
+                            item.name.split(".").pop()?.toLowerCase() || ""
+                          ) && (
+                            <button
+                              onClick={() => {
+                                const remoteFilePath = segments.length > 0
+                                  ? `${selectedRemote}:/${segments.join("/")}/${item.name}`
+                                  : `${selectedRemote}:${item.name}`;
+                                setTranscodeTarget({
+                                  sourceInput: remoteFilePath,
+                                  title: item.name,
+                                });
+                              }}
+                              className="p-1.5 rounded-lg bg-panel hover:bg-accent/20 text-accent border border-border/50 hover:border-accent/40 transition-all opacity-0 group-hover:opacity-100 flex items-center gap-1 text-[11px] font-mono px-2"
+                              title={`Cloud Transcode to AV1 (Kaggle): ${item.name}`}
+                            >
+                              <Zap size={13} />
+                              <span className="hidden sm:inline">Transcode</span>
+                            </button>
+                          )}
+                          <button
+                            onClick={() => handleDownloadFile(item)}
+                            className="p-1.5 rounded-lg bg-panel hover:bg-accent text-subtle hover:text-void border border-border/50 hover:border-accent transition-all opacity-0 group-hover:opacity-100"
+                            title={`Download file: ${item.name}`}
+                          >
+                            <Download size={14} />
+                          </button>
+                        </>
                       )}
                     </div>
                   </div>
@@ -437,6 +461,16 @@ export function CloudExplorerPage() {
             <span>Open Folder</span>
           </button>
         </div>
+      )}
+
+      {/* Cloud Transcode Modal */}
+      {transcodeTarget && (
+        <CloudTranscodeModal
+          isOpen={true}
+          onClose={() => setTranscodeTarget(null)}
+          sourceInput={transcodeTarget.sourceInput}
+          initialTitle={transcodeTarget.title}
+        />
       )}
     </div>
   );

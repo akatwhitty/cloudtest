@@ -9,7 +9,8 @@ import { useAppStore, type PhotoGallery, type GalleryPhoto } from "../../store/a
 import {
   loadAndDecryptVaultPhoto,
   prefetchVaultPhoto,
-  downloadDecryptedPhoto
+  downloadDecryptedPhoto,
+  batchPreparePhotos,
 } from "../../lib/photoVault";
 import { getSessionPin, PUBLIC_VAULT_KEY } from "../../lib/pin";
 
@@ -18,6 +19,54 @@ type Props = {
   initialIndex?: number;
   onClose: () => void;
 };
+
+function ThumbnailItem({
+  photo,
+  idx,
+  isSelected,
+  onClick,
+  rcloneConfigPath,
+  pin,
+}: {
+  photo: GalleryPhoto;
+  idx: number;
+  isSelected: boolean;
+  onClick: () => void;
+  rcloneConfigPath: string;
+  pin: string;
+}) {
+  const [thumbUrl, setThumbUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    loadAndDecryptVaultPhoto(photo, rcloneConfigPath, pin, false)
+      .then((url) => {
+        if (!cancelled) setThumbUrl(url);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [photo.id, rcloneConfigPath, pin]);
+
+  return (
+    <button
+      onClick={onClick}
+      className={`h-14 w-14 rounded-lg overflow-hidden flex-shrink-0 border-2 transition-all flex items-center justify-center font-mono text-xs ${
+        isSelected
+          ? "border-accent shadow-accent-glow scale-105"
+          : "border-border/60 hover:border-subtle opacity-60 hover:opacity-100"
+      } bg-panel relative`}
+      title={`Photo #${idx + 1}: ${photo.filename}`}
+    >
+      {thumbUrl ? (
+        <img src={thumbUrl} alt="" className="w-full h-full object-cover" />
+      ) : (
+        <span className="text-subtle font-mono text-[11px]">#{idx + 1}</span>
+      )}
+    </button>
+  );
+}
 
 export function PhotoGalleryViewer({ gallery, initialIndex = 0, onClose }: Props) {
   const { rcloneConfigPath, localStorageCapMb } = useAppStore();
@@ -90,6 +139,13 @@ export function PhotoGalleryViewer({ gallery, initialIndex = 0, onClose }: Props
     setPan({ x: 0, y: 0 });
     loadPhoto(currentIndex, viewOriginal);
   }, [currentIndex, viewOriginal, loadPhoto]);
+
+  // Background prepare all gallery photos via native Rust
+  useEffect(() => {
+    if (gallery.photos.length > 0 && rcloneConfigPath) {
+      batchPreparePhotos(gallery.photos, pin, rcloneConfigPath).catch(() => {});
+    }
+  }, [gallery.id, pin, rcloneConfigPath]);
 
   // Keyboard navigation
   useEffect(() => {
@@ -353,15 +409,19 @@ export function PhotoGalleryViewer({ gallery, initialIndex = 0, onClose }: Props
                 </button>
               </div>
 
-              {/* Encryption Badge */}
+              {/* Storage / Security Badge */}
               <div className="p-3.5 rounded-xl bg-accent/10 border border-accent/20 flex items-start gap-3">
                 <ShieldCheck size={20} className="text-accent flex-shrink-0 mt-0.5" />
                 <div>
                   <div className="text-xs font-semibold text-bright font-body">
-                    AES-256-GCM Encrypted
+                    {gallery.remoteName?.toLowerCase().includes("crypt")
+                      ? "Rclone Crypt Protected"
+                      : "Direct Storage"}
                   </div>
                   <div className="text-[11px] text-subtle font-body mt-0.5">
-                    Zero-Knowledge client-side encryption. Stored safely on your cloud remote.
+                    {gallery.remoteName?.toLowerCase().includes("crypt")
+                      ? "Encrypted transparently by Rclone AES-256 backend."
+                      : "Stored as standard media on your cloud remote or local folder."}
                   </div>
                 </div>
               </div>
@@ -455,17 +515,15 @@ export function PhotoGalleryViewer({ gallery, initialIndex = 0, onClose }: Props
       {/* Bottom Thumbnail Strip */}
       <div className="h-20 px-6 border-t border-border/50 bg-surface/50 backdrop-blur-md flex items-center gap-2 overflow-x-auto z-10 py-2">
         {gallery.photos.map((p, idx) => (
-          <button
+          <ThumbnailItem
             key={p.id}
+            photo={p}
+            idx={idx}
+            isSelected={idx === currentIndex}
             onClick={() => setCurrentIndex(idx)}
-            className={`h-14 w-14 rounded-lg overflow-hidden flex-shrink-0 border-2 transition-all flex items-center justify-center font-mono text-xs ${
-              idx === currentIndex
-                ? "border-accent shadow-accent-glow scale-105"
-                : "border-border/60 hover:border-subtle opacity-60 hover:opacity-100"
-            } bg-panel`}
-          >
-            <span className="text-subtle font-mono text-[11px]">#{idx + 1}</span>
-          </button>
+            rcloneConfigPath={rcloneConfigPath}
+            pin={pin}
+          />
         ))}
       </div>
     </div>

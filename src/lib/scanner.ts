@@ -1,6 +1,13 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { useAppStore, type MediaItem, type Library } from "../store/appStore";
+import {
+  useAppStore,
+  type MediaItem,
+  type Library,
+  type PhotoGallery,
+  type GalleryPhoto,
+  isLocalPath,
+} from "../store/appStore";
 import { useToastStore } from "../store/toastStore";
 import { log } from "./log";
 
@@ -136,6 +143,7 @@ export function extractBookInfo(
   const fileNameNoExt = filename.replace(/\.[^/.]+$/, "");
   const cleanTitle = fileNameNoExt
     .replace(/^(\d+[\s._-]+|chapter[\s._-]+\d+[\s._-]*)/i, "")
+    .replace(/\b(unabridged|abridged|audiobook|audiobooks|narrated by [^)]+|cd\s*\d+|disc\s*\d+|part\s*\d+|pt\s*\d+|\d+kbps)\b/gi, "")
     .replace(/\[.*?\]|\(.*?\)/g, "")
     .trim();
 
@@ -174,6 +182,20 @@ export function extractBookInfo(
         album = folder.replace(/\s*\(\d{4}\)$/, "").trim();
       } else {
         album = folder;
+      }
+    }
+  } else if (parts.length === 0) {
+    // Flat root folder: extract author and book title from filename if formatted as "Author - Title"
+    if (fileNameNoExt.includes(" - ")) {
+      const split = fileNameNoExt.split(" - ");
+      author = split[0].trim();
+      const rest = split.slice(1).join(" - ").trim();
+      const yMatch = rest.match(/\((\d{4})\)$/);
+      if (yMatch) {
+        year = parseInt(yMatch[1], 10);
+        album = rest.replace(/\s*\(\d{4}\)$/, "").trim();
+      } else {
+        album = rest;
       }
     }
   }
@@ -351,6 +373,12 @@ export function extractTvInfo(
   if (sMatch) {
     if (season === undefined) season = parseInt(sMatch[1], 10);
     episode = parseInt(sMatch[2], 10);
+    if (!showTitle && sMatch.index && sMatch.index > 0) {
+      const before = stem.slice(0, sMatch.index).replace(/[_.]+/g, " ").trim();
+      if (before.length > 1) {
+        showTitle = before;
+      }
+    }
     const after = stem.slice(sMatch.index! + sMatch[0].length).replace(/^[\s._-]+/, "").trim();
     if (after) {
       cleanTitle = after.replace(/[_.]+/g, " ").replace(/\s{2,}/g, " ").trim();
@@ -361,6 +389,12 @@ export function extractTvInfo(
     if (altMatch) {
       if (season === undefined) season = parseInt(altMatch[1], 10);
       episode = parseInt(altMatch[2], 10);
+      if (!showTitle && altMatch.index && altMatch.index > 0) {
+        const before = stem.slice(0, altMatch.index).replace(/[_.]+/g, " ").trim();
+        if (before.length > 1) {
+          showTitle = before;
+        }
+      }
       const after = stem.slice(altMatch.index! + altMatch[0].length).replace(/^[\s._-]+/, "").trim();
       if (after) {
         cleanTitle = after.replace(/[_.]+/g, " ").replace(/\s{2,}/g, " ").trim();
@@ -399,15 +433,36 @@ export async function fetchCinemetaMovie(
     const metas: any[] = data.metas ?? [];
     if (metas.length === 0) return {};
 
-    // Match year if provided, otherwise first result
+    // Match scoring:
+    // 1. Exact title match (case-insensitive) with matching year (exact or ±1)
+    // 2. Exact title match (case-insensitive)
+    // 3. Exact year match
+    // 4. Near year match (±1 year)
+    // 5. Fallback to first result
+    const normTitle = title.toLowerCase().trim();
     let matched = metas[0];
-    if (year) {
-      const exact = metas.find((m) => {
-        const y = parseInt(String(m.releaseInfo || m.year || "").split("-")[0]);
-        return y === year;
-      });
-      if (exact) matched = exact;
-    }
+
+    const exactTitleAndYear = metas.find((m) => {
+      const name = String(m.name || "").toLowerCase().trim();
+      if (name !== normTitle) return false;
+      if (!year) return true;
+      const y = parseInt(String(m.releaseInfo || m.year || "").split("-")[0]);
+      return !isNaN(y) && Math.abs(y - year) <= 1;
+    });
+
+    const exactTitle = metas.find((m) => {
+      const name = String(m.name || "").toLowerCase().trim();
+      return name === normTitle;
+    });
+
+    const exactYear = year
+      ? metas.find((m) => {
+          const y = parseInt(String(m.releaseInfo || m.year || "").split("-")[0]);
+          return y === year;
+        })
+      : undefined;
+
+    matched = exactTitleAndYear ?? exactTitle ?? exactYear ?? metas[0];
 
     if (!matched?.id) return {};
 
@@ -511,7 +566,7 @@ export async function fetchCinemetaTv(
       showPosterUrl,
       showBackdropUrl,
       showOverview: meta.description,
-      posterUrl: thumbUrl ?? showPosterUrl,
+      posterUrl: showPosterUrl || thumbUrl,
       backdropUrl: showBackdropUrl,
       thumbUrl,
       episodeTitle: resolvedEpisodeTitle,
@@ -621,7 +676,7 @@ async function fetchTmdbTv(
       showPosterUrl,
       showBackdropUrl,
       showOverview: show.overview,
-      posterUrl: thumbUrl ?? showPosterUrl,
+      posterUrl: showPosterUrl || thumbUrl,
       backdropUrl: showBackdropUrl,
       thumbUrl,
       episodeTitle: resolvedEpisodeTitle,
@@ -662,13 +717,20 @@ export async function fetchMusicMetadata(
 
   if (albumKey && musicAlbumCache.has(albumKey)) {
     const cached = musicAlbumCache.get(albumKey)!;
-    return { ...cached };
+    if (cached.metadataSource === ("none" as any)) {
+      // Known negative album match; skip repeating the album search on iTunes/Deezer
+    } else {
+      return { ...cached };
+    }
   }
+
+  const skipAlbumSearch =
+    albumKey ? musicAlbumCache.get(albumKey)?.metadataSource === ("none" as any) : false;
 
   // 2. Primary: iTunes Search API
   try {
-    // 2A. Search for Album if both artist and album are available
-    if (cleanArtist && cleanAlbum) {
+    // 2A. Search for Album if both artist and album are available and not known absent
+    if (cleanArtist && cleanAlbum && !skipAlbumSearch) {
       const itunesAlbumUrl = `https://itunes.apple.com/search?term=${encodeURIComponent(`${cleanArtist} ${cleanAlbum}`)}&entity=album&limit=1`;
       const resp = await safeFetchApi(itunesAlbumUrl);
       if (resp && resp.ok) {
@@ -729,7 +791,7 @@ export async function fetchMusicMetadata(
             metadataSource: "itunes" as const,
             metadataConfidence: "high" as const,
           };
-          if (albumKey && posterUrl && !musicAlbumCache.has(albumKey)) {
+          if (albumKey && posterUrl && (!musicAlbumCache.has(albumKey) || musicAlbumCache.get(albumKey)?.metadataSource === ("none" as any))) {
             musicAlbumCache.set(albumKey, {
               posterUrl,
               year,
@@ -748,7 +810,7 @@ export async function fetchMusicMetadata(
 
   // 3. Secondary: Deezer Search API
   try {
-    if (cleanArtist && cleanAlbum) {
+    if (cleanArtist && cleanAlbum && !skipAlbumSearch) {
       const deezerAlbumUrl = `https://api.deezer.com/search/album?q=${encodeURIComponent(`${cleanArtist} ${cleanAlbum}`)}&limit=1`;
       const resp = await safeFetchApi(deezerAlbumUrl);
       if (resp && resp.ok) {
@@ -770,6 +832,11 @@ export async function fetchMusicMetadata(
       }
     }
 
+    // Both iTunes and Deezer album search failed: cache negative result so other tracks in this album skip album search
+    if (albumKey && cleanArtist && cleanAlbum && !skipAlbumSearch && !musicAlbumCache.has(albumKey)) {
+      musicAlbumCache.set(albumKey, { metadataSource: "none" as any });
+    }
+
     const deezerTrackQuery = cleanArtist ? `${cleanArtist} ${cleanTitle}` : cleanTitle;
     if (deezerTrackQuery.trim()) {
       const deezerTrackUrl = `https://api.deezer.com/search?q=${encodeURIComponent(deezerTrackQuery)}&limit=1`;
@@ -789,7 +856,7 @@ export async function fetchMusicMetadata(
             metadataSource: "deezer" as const,
             metadataConfidence: "high" as const,
           };
-          if (albumKey && posterUrl && !musicAlbumCache.has(albumKey)) {
+          if (albumKey && posterUrl && (!musicAlbumCache.has(albumKey) || musicAlbumCache.get(albumKey)?.metadataSource === ("none" as any))) {
             musicAlbumCache.set(albumKey, {
               posterUrl,
               artist: meta.artist,
@@ -873,40 +940,320 @@ export async function fetchMusicBrainz(title: string): Promise<Partial<MediaItem
   }
 }
 
-async function fetchOpenLibrary(
+/** In-memory cache for book / audiobook metadata so all chapters/files share 1 network request */
+export const bookAlbumCache = new Map<string, Partial<MediaItem>>();
+
+export function clearBookAlbumCache() {
+  bookAlbumCache.clear();
+}
+
+function cleanBookTitleForSearch(text: string): string {
+  return text
+    .replace(/\b(unabridged|abridged|audiobook|audiobooks|narrated by [^)]+|narrated by [^\]]+|cd\s*\d+|disc\s*\d+|part\s*\d+|pt\s*\d+|\d+kbps)\b/gi, "")
+    .replace(/\(.*?\)|\[.*?\]/g, "") // remove parenthetical/bracket tags
+    .replace(/^(\d+[\s._-]+|chapter[\s._-]+\d+[\s._-]*)/i, "") // remove leading track/chapter numbers
+    .replace(/\.(m4b|m4a|mp3|epub|pdf|azw3|mobi)$/i, "") // remove extensions
+    .replace(/[^\w\s]/g, " ") // keep alphanumeric
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export async function fetchItunesBookOrAudiobookMetadata(
+  title: string,
+  author?: string,
+  mediaType: "audiobooks" | "books" = "audiobooks"
+): Promise<Partial<MediaItem>> {
+  const cleanTitle = cleanBookTitleForSearch(title);
+  const cleanAuthor = author ? cleanBookTitleForSearch(author) : "";
+  const isUnknownAuthor =
+    !cleanAuthor ||
+    cleanAuthor.toLowerCase() === "unknown author" ||
+    cleanAuthor.toLowerCase() === "unknown";
+
+  const isAudiobook = mediaType === "audiobooks";
+  const itunesMedia = isAudiobook ? "audiobook" : "ebook";
+  const itunesEntity = isAudiobook ? "audiobook" : "ebook";
+
+  const queries: string[] = [];
+  if (!isUnknownAuthor) {
+    queries.push(`${cleanTitle} ${cleanAuthor}`);
+  }
+  queries.push(cleanTitle);
+
+  for (const q of queries) {
+    try {
+      const resp = await safeFetchApi(
+        `https://itunes.apple.com/search?term=${encodeURIComponent(q)}&media=${itunesMedia}&entity=${itunesEntity}&limit=3`
+      );
+      if (resp && resp.ok) {
+        const data = await resp.json();
+        const r = data.results?.[0];
+        if (r) {
+          const rawPoster = r.artworkUrl100 as string | undefined;
+          const poster = rawPoster ? rawPoster.replace(/\/\d+x\d+bb\./, "/600x600bb.") : undefined;
+          const y = r.releaseDate ? parseInt(r.releaseDate.split("-")[0], 10) : undefined;
+          const foundAuthor = r.artistName || (isUnknownAuthor ? undefined : cleanAuthor);
+          const resolvedTitle = isAudiobook
+            ? (r.collectionName || r.trackName || cleanTitle)
+            : (r.trackName || r.collectionName || cleanTitle);
+          return {
+            title: resolvedTitle,
+            author: foundAuthor,
+            artist: foundAuthor,
+            album: r.collectionName || resolvedTitle,
+            year: isNaN(y as number) ? undefined : y,
+            posterUrl: poster,
+            overview: r.description ? r.description.replace(/<[^>]*>/g, "").trim() : undefined,
+            genres: r.genres || (r.primaryGenreName ? [r.primaryGenreName] : undefined),
+            metadataId: String(r.collectionId || r.trackId || ""),
+            metadataSource: "itunes" as const,
+            metadataConfidence: "high" as const,
+          };
+        }
+      }
+    } catch {}
+  }
+  return {};
+}
+
+export async function fetchItunesAudiobookMetadata(
+  title: string,
+  author?: string
+): Promise<Partial<MediaItem>> {
+  return fetchItunesBookOrAudiobookMetadata(title, author, "audiobooks");
+}
+
+export async function fetchGoogleBooksMetadata(
+  title: string,
+  author?: string
+): Promise<Partial<MediaItem>> {
+  const cleanTitle = cleanBookTitleForSearch(title);
+  const cleanAuthor = author ? cleanBookTitleForSearch(author) : "";
+  const isUnknownAuthor =
+    !cleanAuthor ||
+    cleanAuthor.toLowerCase() === "unknown author" ||
+    cleanAuthor.toLowerCase() === "unknown";
+
+  const queries: string[] = [];
+  if (!isUnknownAuthor) {
+    queries.push(`intitle:"${cleanTitle}" inauthor:"${cleanAuthor}"`);
+    queries.push(`"${cleanTitle}" "${cleanAuthor}"`);
+  }
+  queries.push(`intitle:"${cleanTitle}"`);
+  queries.push(`"${cleanTitle}"`);
+
+  for (const q of queries) {
+    try {
+      const url = `https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(q)}&maxResults=3`;
+      const resp = await safeFetchApi(url);
+      if (!resp || !resp.ok) continue;
+      const data = await resp.json();
+      const items = data.items as any[];
+      if (!items || items.length === 0) continue;
+
+      for (const item of items) {
+        const vi = item.volumeInfo;
+        if (!vi) continue;
+        const imgLinks = vi.imageLinks;
+        let posterUrl: string | undefined;
+        if (imgLinks) {
+          const rawImg =
+            imgLinks.extraLarge ||
+            imgLinks.large ||
+            imgLinks.medium ||
+            imgLinks.small ||
+            imgLinks.thumbnail;
+          if (rawImg) {
+            // Storyleaf win: rewrite zoom=1 to zoom=2 for crisp high-res covers
+            posterUrl = String(rawImg)
+              .replace(/zoom=1/g, "zoom=2")
+              .replace(/^http:/, "https:");
+          }
+        }
+
+        const year = vi.publishedDate ? parseInt(vi.publishedDate.split("-")[0]) : undefined;
+        const foundAuthor = vi.authors?.[0] || (isUnknownAuthor ? undefined : cleanAuthor);
+
+        if (posterUrl || vi.description) {
+          return {
+            title: vi.title || cleanTitle,
+            author: foundAuthor,
+            artist: foundAuthor,
+            year,
+            posterUrl,
+            overview: vi.description,
+            genres: vi.categories,
+            metadataId: item.id,
+            metadataSource: "googlebooks" as const,
+            metadataConfidence: "high" as const,
+          };
+        }
+      }
+    } catch {}
+  }
+
+  return {};
+}
+
+export async function fetchAudnexusMetadata(
+  title: string,
+  author?: string
+): Promise<Partial<MediaItem>> {
+  const cleanTitle = cleanBookTitleForSearch(title);
+  // Audnexus API does not support search endpoints; only direct ASIN lookups work: /books/{asin}
+  const isAsin = /^[B0-9][A-Z0-9]{9}$/i.test(cleanTitle.trim());
+  if (!isAsin) {
+    return {};
+  }
+
+  try {
+    const url = `https://api.audnex.us/books/${encodeURIComponent(cleanTitle.trim())}`;
+    const resp = await safeFetchApi(url);
+    if (resp && resp.ok) {
+      const b = await resp.json();
+      if (b && (b.title || b.asin)) {
+        const posterUrl = b.image || b.cover || b.thumbnail;
+        const authors = Array.isArray(b.authors)
+          ? b.authors.map((a: any) => a.name || a).join(", ")
+          : b.author;
+        const year = b.releaseDate ? parseInt(b.releaseDate.split("-")[0]) : undefined;
+        return {
+          title: b.title || cleanTitle,
+          author: authors,
+          artist: authors,
+          album: b.title || cleanTitle,
+          year,
+          posterUrl,
+          overview: b.summary || b.description,
+          genres: b.genres,
+          metadataId: b.asin || String(b.id || ""),
+          metadataSource: "audnexus" as const,
+          metadataConfidence: "high" as const,
+        };
+      }
+    }
+  } catch {}
+
+  return {};
+}
+
+export async function fetchOpenLibrary(
   bookTitle: string,
   author?: string
 ): Promise<Partial<MediaItem>> {
-  try {
-    const authorParam = author ? `&author=${encodeURIComponent(author)}` : "";
-    const resp = await safeFetchApi(
-      `https://openlibrary.org/search.json?q=${encodeURIComponent(bookTitle)}${authorParam}&limit=1`
+  const cleanTitle = cleanBookTitleForSearch(bookTitle);
+  const cleanAuthor = author ? cleanBookTitleForSearch(author) : "";
+  const isUnknownAuthor =
+    !cleanAuthor ||
+    cleanAuthor.toLowerCase() === "unknown author" ||
+    cleanAuthor.toLowerCase() === "unknown";
+
+  const queries: string[] = [];
+  const fields = "fields=key,title,author_name,first_publish_year,subject,cover_i,first_sentence";
+  if (!isUnknownAuthor) {
+    queries.push(
+      `https://openlibrary.org/search.json?q=${encodeURIComponent(cleanTitle + " " + cleanAuthor)}&${fields}&limit=3`
     );
-    if (!resp || !resp.ok) return {};
-    const data = await resp.json();
-    const r = data.docs?.[0];
-    if (!r) return {};
-    const coverId = r.cover_i;
-    return {
-      title: bookTitle,
-      author: author ?? r.author_name?.[0],
-      artist: author ?? r.author_name?.[0],
-      year: r.first_publish_year,
-      posterUrl: coverId
-        ? `https://covers.openlibrary.org/b/id/${coverId}-L.jpg`
-        : undefined,
-      overview: r.first_sentence
-        ? Array.isArray(r.first_sentence)
-          ? r.first_sentence[0]
-          : r.first_sentence
-        : undefined,
-      metadataId: r.key,
-      metadataSource: "openlibrary" as const,
-      metadataConfidence: "high" as const,
-    };
-  } catch {
-    return {};
   }
+  queries.push(`https://openlibrary.org/search.json?q=${encodeURIComponent(cleanTitle)}&${fields}&limit=3`);
+
+  for (const url of queries) {
+    try {
+      const resp = await safeFetchApi(url);
+      if (!resp || !resp.ok) continue;
+      const data = await resp.json();
+      const r = data.docs?.[0];
+      if (!r) continue;
+      const coverId = r.cover_i;
+      const foundAuthor = r.author_name?.[0] || (isUnknownAuthor ? undefined : cleanAuthor);
+      const foundTitle = r.title || cleanTitle;
+      const subjects = Array.isArray(r.subject)
+        ? r.subject
+            .filter((s: any) => typeof s === "string" && s.length > 2 && !["fiction", "non-fiction", "general", "miscellaneous"].includes(s.toLowerCase()))
+            .slice(0, 5)
+        : undefined;
+      return {
+        title: foundTitle,
+        album: foundTitle,
+        author: foundAuthor,
+        artist: foundAuthor,
+        year: r.first_publish_year,
+        posterUrl: coverId ? `https://covers.openlibrary.org/b/id/${coverId}-L.jpg` : undefined,
+        overview: r.first_sentence
+          ? Array.isArray(r.first_sentence)
+            ? r.first_sentence[0]
+            : r.first_sentence
+          : undefined,
+        genres: subjects,
+        metadataId: r.key,
+        metadataSource: "openlibrary" as const,
+        metadataConfidence: "high" as const,
+      };
+    } catch {}
+  }
+
+  return {};
+}
+
+/**
+ * Multi-tier metadata pipeline for Books and Audiobooks (Storyleaf Architecture):
+ * 1. Direct ASIN lookup via Audnexus (if query is an ASIN)
+ * 2. iTunes Search API (fast, reliable, no quota limits, crisp 600x600 artwork, official author/genres)
+ * 3. OpenLibrary fallback (fields-optimized, high-res covers)
+ * 4. Cross-pollinate iTunes (if audiobooks, check ebooks; if books, check audiobooks)
+ * 5. Google Books fallback (zoom=2 covers)
+ * Cached in-memory so multi-chapter audiobooks share a single API call.
+ */
+export async function fetchBookOrAudiobookMetadata(
+  title: string,
+  author?: string,
+  libraryType: "books" | "audiobooks" = "books"
+): Promise<Partial<MediaItem>> {
+  const cleanTitle = cleanBookTitleForSearch(title);
+  const cleanAuthor = author ? cleanBookTitleForSearch(author) : "";
+  const cacheKey = `${libraryType}:::${cleanTitle.toLowerCase()}:::${cleanAuthor.toLowerCase()}`;
+
+  if (bookAlbumCache.has(cacheKey)) {
+    return { ...bookAlbumCache.get(cacheKey)! };
+  }
+
+  let meta: Partial<MediaItem> = {};
+
+  // 1. Direct ASIN lookup via Audnexus if title is an ASIN
+  if (/^[B0-9][A-Z0-9]{9}$/i.test(cleanTitle)) {
+    meta = await fetchAudnexusMetadata(cleanTitle, cleanAuthor);
+  }
+
+  // 2. iTunes Search API
+  if (!meta.posterUrl) {
+    const itunesMeta = await fetchItunesBookOrAudiobookMetadata(cleanTitle, cleanAuthor, libraryType);
+    meta = { ...itunesMeta, ...meta, posterUrl: meta.posterUrl || itunesMeta.posterUrl };
+  }
+
+  // 3. OpenLibrary fallback
+  if (!meta.posterUrl) {
+    const olMeta = await fetchOpenLibrary(cleanTitle, cleanAuthor);
+    meta = { ...olMeta, ...meta, posterUrl: meta.posterUrl || olMeta.posterUrl };
+  }
+
+  // 4. Cross-pollinate iTunes (if audiobooks, check ebooks; if books, check audiobooks)
+  if (!meta.posterUrl) {
+    const altType = libraryType === "audiobooks" ? "books" : "audiobooks";
+    const altMeta = await fetchItunesBookOrAudiobookMetadata(cleanTitle, cleanAuthor, altType);
+    meta = { ...altMeta, ...meta, posterUrl: meta.posterUrl || altMeta.posterUrl };
+  }
+
+  // 5. Google Books fallback
+  if (!meta.posterUrl) {
+    const gMeta = await fetchGoogleBooksMetadata(cleanTitle, cleanAuthor);
+    meta = { ...gMeta, ...meta, posterUrl: meta.posterUrl || gMeta.posterUrl };
+  }
+
+  if (meta.posterUrl || meta.overview) {
+    bookAlbumCache.set(cacheKey, meta);
+  }
+
+  return meta;
 }
 
 export async function fetchThePornDbMetadata(
@@ -998,7 +1345,7 @@ async function processSingleFile(
     season: parsed.season,
     episode: parsed.episode,
     addedAt: Date.now(),
-    lastScannedAt: Date.now(),
+    lastScannedAt: skipMetadata ? 0 : Date.now(),
     metadataConfidence: "low",
   };
 
@@ -1050,14 +1397,44 @@ async function processSingleFile(
     baseItem.artist = bookInfo.author;
     if (bookInfo.year) baseItem.year = bookInfo.year;
 
-    meta = await fetchOpenLibrary(
+    meta = await fetchBookOrAudiobookMetadata(
       bookInfo.album || bookInfo.title,
-      bookInfo.author
+      bookInfo.author,
+      library.type
     );
   } else {
     try {
       if (library.type === "movies") {
-        meta = await fetchCinemetaMovie(parsed.title, parsed.year);
+        const imdbMatch = (file.remote_path + " " + file.filename).match(/\{imdb-(tt\d+)\}/i);
+        if (imdbMatch) {
+          try {
+            const detailResp = await safeFetchApi(
+              `https://v3-cinemeta.strem.io/meta/movie/${imdbMatch[1]}.json`
+            );
+            if (detailResp && detailResp.ok) {
+              const detailData = await detailResp.json();
+              if (detailData?.meta) {
+                const fm = detailData.meta;
+                const rawYear = fm.year || fm.releaseInfo;
+                const resYear = rawYear ? parseInt(String(rawYear).split("-")[0]) : parsed.year;
+                meta = {
+                  title: fm.name ?? parsed.title,
+                  year: isNaN(resYear as number) ? parsed.year : resYear,
+                  posterUrl: fm.poster,
+                  backdropUrl: fm.background,
+                  overview: fm.description,
+                  rating: fm.imdbRating ? parseFloat(fm.imdbRating) : undefined,
+                  metadataId: fm.id || imdbMatch[1],
+                  metadataSource: "cinemeta" as const,
+                  metadataConfidence: "high" as const,
+                };
+              }
+            }
+          } catch {}
+        }
+        if (!meta.title) {
+          meta = await fetchCinemetaMovie(parsed.title, parsed.year);
+        }
         if (!meta.posterUrl && apiKeys.tmdb) {
           meta = await fetchTmdbMovie(parsed.title, parsed.year, apiKeys.tmdb);
         }
@@ -1102,6 +1479,23 @@ async function processSingleFile(
     } catch {}
   }
 
+  if (library.type === "books" || library.type === "audiobooks") {
+    const bookInfo = extractBookInfo(file.remote_path, file.filename, library.remotePaths);
+    const isMultiChapter = Boolean(bookInfo.album && bookInfo.album !== bookInfo.title);
+    return {
+      ...baseItem,
+      ...meta,
+      title: isMultiChapter ? baseItem.title : (meta.title || baseItem.title),
+      album: meta.title || baseItem.album || bookInfo.album,
+      author: meta.author || baseItem.author,
+      artist: meta.artist || meta.author || baseItem.artist,
+      year: meta.year || baseItem.year,
+      posterUrl: meta.posterUrl || baseItem.posterUrl,
+      overview: meta.overview || baseItem.overview,
+      genres: meta.genres || baseItem.genres,
+    };
+  }
+
   return { ...baseItem, ...meta };
 }
 
@@ -1142,6 +1536,195 @@ export async function scanLibrary(
     const allRemovedPaths: string[] = [];
     const pathErrors: string[] = [];
 
+    if (library.type === "photos") {
+      const { galleries, upsertGallery, removeGallery } = useAppStore.getState();
+      const currentGalleries = { ...galleries };
+      let newPhotosCount = 0;
+
+      for (const remotePath of library.remotePaths) {
+        try {
+          const prefix = remotePath.replace(/\/+$/, "") + "/";
+          const pathKnownPaths: string[] = [];
+          for (const g of Object.values(currentGalleries)) {
+            for (const p of g.photos) {
+              const pPath = p.remotePath || p.remotePreviewPath;
+              if (pPath && (pPath.startsWith(prefix) || pPath.startsWith(remotePath) || pPath === remotePath)) {
+                pathKnownPaths.push(pPath);
+              }
+            }
+          }
+
+          const result: LibraryScanResult = await invoke("scan_library_files", {
+            configPath: rcloneConfigPath,
+            remotePath,
+            libraryId: library.id,
+            knownPaths: pathKnownPaths,
+            libraryType: "photos",
+          });
+
+          allNewFiles.push(...result.new_files);
+          allRemovedPaths.push(...result.removed_paths);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          log.error("scan", `listing photos failed for ${remotePath}: ${msg}`);
+          pathErrors.push(`${remotePath}: ${msg}`);
+        }
+      }
+
+      // Handle removed photos
+      if (allRemovedPaths.length > 0) {
+        const removedSet = new Set(allRemovedPaths);
+        for (const [galId, gallery] of Object.entries(currentGalleries)) {
+          const surviving = gallery.photos.filter((p) => {
+            const pPath = p.remotePath || p.remotePreviewPath;
+            return !pPath || !removedSet.has(pPath);
+          });
+          if (surviving.length !== gallery.photos.length) {
+            if (surviving.length === 0) {
+              removeGallery(galId);
+              delete currentGalleries[galId];
+            } else {
+              const updatedGal: PhotoGallery = {
+                ...gallery,
+                photos: surviving,
+                coverPhotoId: surviving[0]?.id,
+                updatedAt: Date.now(),
+              };
+              upsertGallery(updatedGal);
+              currentGalleries[galId] = updatedGal;
+            }
+          }
+        }
+      }
+
+      // Group new files into galleries by directory structure
+      const newGalleriesMap: Record<
+        string,
+        {
+          title: string;
+          baseRemotePath: string;
+          isAdult: boolean;
+          photos: GalleryPhoto[];
+        }
+      > = {};
+
+      for (const file of allNewFiles) {
+        const matchedRoot =
+          library.remotePaths.find((rp) => file.remote_path.startsWith(rp)) ||
+          library.remotePaths[0] ||
+          "";
+        const prefix = matchedRoot.replace(/\/+$/, "") + "/";
+        let subpath = "";
+        if (file.remote_path.startsWith(prefix)) {
+          subpath = file.remote_path.slice(prefix.length);
+        } else if (file.remote_path.startsWith(matchedRoot)) {
+          subpath = file.remote_path.slice(matchedRoot.length).replace(/^\/+/, "");
+        } else {
+          subpath = file.filename;
+        }
+
+        const parts = subpath.split("/").filter(Boolean);
+        const folderName = parts.length > 1 ? parts.slice(0, -1).join(" / ") : "";
+        const galleryTitle = folderName || library.name;
+        const galleryId = `gal-${library.id}-${encodeURIComponent(folderName || "root")}`;
+
+        const isAdult =
+          library.name.toLowerCase().includes("adult") ||
+          folderName.toLowerCase().includes("adult") ||
+          file.filename.toLowerCase().includes("adult") ||
+          folderName.toLowerCase().includes("nsfw") ||
+          file.filename.toLowerCase().includes("nsfw");
+
+        let photoHash = file.remote_path;
+        try {
+          photoHash = await invoke("hash_remote_path", { remotePath: file.remote_path });
+        } catch {}
+
+        const photoItem: GalleryPhoto = {
+          id: `pho-${photoHash}`,
+          remotePath: file.remote_path,
+          remotePreviewPath: file.remote_path,
+          remoteOriginalPath: file.remote_path,
+          storageMode: "original",
+          filename: file.filename,
+          sizeBytes: file.size,
+          width: 1920,
+          height: 1080,
+          isAdult,
+          uploadedAt: Date.now(),
+        };
+
+        if (!newGalleriesMap[galleryId]) {
+          newGalleriesMap[galleryId] = {
+            title: galleryTitle,
+            baseRemotePath: matchedRoot,
+            isAdult,
+            photos: [],
+          };
+        }
+        newGalleriesMap[galleryId].photos.push(photoItem);
+        newPhotosCount++;
+      }
+
+      // Upsert galleries
+      for (const [galId, gData] of Object.entries(newGalleriesMap)) {
+        const existing = currentGalleries[galId];
+        const existingPhotos = existing ? [...existing.photos] : [];
+        const existingPathSet = new Set(existingPhotos.map((p) => p.remotePath || p.id));
+
+        for (const p of gData.photos) {
+          if (!existingPathSet.has(p.remotePath || p.id)) {
+            existingPhotos.push(p);
+            existingPathSet.add(p.remotePath || p.id);
+          }
+        }
+
+        const remoteName = isLocalPath(gData.baseRemotePath)
+          ? "LOCAL"
+          : gData.baseRemotePath.includes(":")
+          ? gData.baseRemotePath.split(":")[0]
+          : "CLOUD";
+
+        const finalGallery: PhotoGallery = {
+          id: galId,
+          title: gData.title,
+          isAdult: gData.isAdult,
+          photos: existingPhotos,
+          coverPhotoId: existingPhotos[0]?.id,
+          remoteName,
+          remotePath: gData.baseRemotePath,
+          createdAt: existing?.createdAt || Date.now(),
+          updatedAt: Date.now(),
+        };
+
+        upsertGallery(finalGallery);
+        currentGalleries[galId] = finalGallery;
+      }
+
+      setScanState({
+        status: "idle",
+        progress: 100,
+        lastScanAt: Date.now(),
+        newItemsFound: newPhotosCount,
+        currentLibrary: undefined,
+      });
+
+      if (pathErrors.length > 0) {
+        setScanState({ status: "error", lastError: pathErrors.join("; ") });
+        useToastStore
+          .getState()
+          .addToast(`Photo scan completed with errors: ${pathErrors.join("; ")}`, "error");
+      } else {
+        useToastStore
+          .getState()
+          .addToast(
+            `Scanned ${newPhotosCount} photos across ${Object.keys(newGalleriesMap).length || 1} galleries in "${library.name}"`,
+            "success"
+          );
+      }
+      return;
+    }
+
     for (const remotePath of library.remotePaths) {
       try {
         const prefix = remotePath.replace(/\/$/, "") + "/";
@@ -1154,12 +1737,11 @@ export async function scanLibrary(
           remotePath,
           libraryId: library.id,
           knownPaths: pathKnownPaths,
+          libraryType: library.type,
         });
         allNewFiles.push(...result.new_files);
         allRemovedPaths.push(...result.removed_paths);
       } catch (err) {
-        // Previously a console.warn nobody saw — a broken remote looked like an
-        // empty library. Record it and tell the user which path failed.
         const msg = err instanceof Error ? err.message : String(err);
         log.error("scan", `listing failed for ${remotePath}: ${msg}`);
         pathErrors.push(`${remotePath}: ${msg}`);
@@ -1180,6 +1762,7 @@ export async function scanLibrary(
 
     const total = allNewFiles.length;
     let newItemCount = 0;
+    const newAddedIds: string[] = [];
 
     // Metadata lookups are rate limited, so keep those batches small; the
     // discovery pass does no network I/O and is dominated by store/SQLite
@@ -1193,6 +1776,7 @@ export async function scanLibrary(
       );
 
       newItemCount += processedBatch.length;
+      newAddedIds.push(...processedBatch.map((p) => p.id));
 
       setScanState({
         progress: Math.round(((i + batch.length) / Math.max(total, 1)) * 100),
@@ -1218,7 +1802,7 @@ export async function scanLibrary(
       useToastStore
         .getState()
         .addToast(`${library.name}: ${pathErrors[0]}`, "error", 9000);
-      return { newItems: newItemCount, estimatedQuotaExceeded: isQuotaExceeded, failed: true };
+      return { newItems: newItemCount, newIds: newAddedIds, estimatedQuotaExceeded: isQuotaExceeded, failed: true };
     }
 
     const msg = isQuotaExceeded
@@ -1228,7 +1812,7 @@ export async function scanLibrary(
     log.info("scan", `"${library.name}" complete — ${newItemCount} new items`);
     useToastStore.getState().addToast(msg, isQuotaExceeded ? "info" : "success");
 
-    return { newItems: newItemCount, estimatedQuotaExceeded: isQuotaExceeded, failed: false };
+    return { newItems: newItemCount, newIds: newAddedIds, estimatedQuotaExceeded: isQuotaExceeded, failed: false };
   } catch (e) {
     const errorMessage = e instanceof Error ? e.message : String(e);
     log.error("scan", `"${library.name}" threw: ${errorMessage}`);
@@ -1286,7 +1870,8 @@ function mergeEnrichedItem(existing: MediaItem, fresh: Partial<MediaItem>): Medi
 export async function refreshLibraryMetadata(
   library: Library,
   apiKeys: { tmdb: string; theporndb: string },
-  forceAll: boolean = true
+  forceAll: boolean = true,
+  targetIds?: string[]
 ): Promise<void> {
   const currentStatus = useAppStore.getState().scanState.status;
   if (currentStatus === "scanning") return;
@@ -1294,19 +1879,34 @@ export async function refreshLibraryMetadata(
   isQuotaExceeded = false;
   throttledHosts.clear();
   clearMusicAlbumCache();
+  clearBookAlbumCache();
 
   const { mediaItems, setScanState, bulkUpsertMediaItems } = useAppStore.getState();
 
+  const targetSet = targetIds ? new Set(targetIds) : null;
+  if (targetSet && targetSet.size === 0) {
+    log.info("scan", `no new items to enrich in "${library.name}" — skipping metadata pass`);
+    return;
+  }
+
+  const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+  const now = Date.now();
+
   const pending = Object.values(mediaItems).filter((i) => {
     if (i.libraryId !== library.id) return false;
+    if (targetSet) return targetSet.has(i.id);
     if (forceAll) return i.metadataConfidence !== "manual";
-    return i.metadataConfidence !== "high" && i.metadataConfidence !== "manual";
+    if (i.metadataConfidence === "high" || i.metadataConfidence === "manual") return false;
+    const timeSinceLastScan = now - (i.lastScannedAt || 0);
+    return !i.lastScannedAt || i.lastScannedAt === 0 || timeSinceLastScan > SEVEN_DAYS_MS;
   });
 
   if (pending.length === 0) {
-    useToastStore
-      .getState()
-      .addToast(`No items to refresh in "${library.name}"`, "info", 4000);
+    if (forceAll) {
+      useToastStore
+        .getState()
+        .addToast(`No items to refresh in "${library.name}"`, "info", 4000);
+    }
     return;
   }
 
@@ -1363,9 +1963,10 @@ export async function refreshLibraryMetadata(
 
 async function enrichLibrary(
   library: Library,
-  apiKeys: { tmdb: string; theporndb: string }
+  apiKeys: { tmdb: string; theporndb: string },
+  targetIds?: string[]
 ): Promise<void> {
-  return refreshLibraryMetadata(library, apiKeys, false);
+  return refreshLibraryMetadata(library, apiKeys, false, targetIds);
 }
 
 /**
@@ -1405,9 +2006,13 @@ async function runFullScan() {
   // behind it in the list (TV Shows) never appeared at all. Listing is fast —
   // seconds per library — so do all of it first and every library populates
   // straight away, even if artwork arrives later.
+  const newIdsPerLib: Record<string, string[]> = {};
   for (const library of libraries) {
     try {
-      await scanLibrary(library, apiKeys, { skipMetadata: true });
+      const res = await scanLibrary(library, apiKeys, { skipMetadata: true });
+      if (res && res.newIds) {
+        newIdsPerLib[library.id] = res.newIds;
+      }
     } catch (e) {
       log.error("scan", `discovery failed for "${library.name}": ${e}`);
     }
@@ -1417,10 +2022,11 @@ async function runFullScan() {
   }
   log.info("scan", "discovery pass complete; starting metadata pass");
 
-  // Phase 2: fill in metadata for anything still unmatched.
+  // Phase 2: fill in metadata for anything newly discovered or still unmatched.
   for (const library of libraries) {
     try {
-      await enrichLibrary(library, apiKeys);
+      const targetIds = newIdsPerLib[library.id];
+      await enrichLibrary(library, apiKeys, targetIds);
     } catch (e) {
       log.error("scan", `enrichment failed for "${library.name}": ${e}`);
       failed.push(library.name);

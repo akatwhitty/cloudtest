@@ -5,12 +5,15 @@
  * for photos stored on cloud remotes (with legacy Arweave fallback).
  */
 
-import { invoke } from "@tauri-apps/api/core";
-import { type GalleryPhoto } from "../store/appStore";
+import { type GalleryPhoto, isLocalPath } from "../store/appStore";
 import {
   rcloneReadBytes,
+  readLocalFileBytes,
   getCachedVaultPhoto,
   saveCachedVaultPhoto,
+  prepareVaultPhoto,
+  batchPrepareVaultPhotos,
+  type VaultPhotoRequest,
 } from "./tauri";
 import { createDecryptedObjectUrl, decryptBytes } from "./crypto";
 import { fetchEncryptedBytes } from "./arweave";
@@ -29,7 +32,9 @@ function evictOldestDecryptedUrls() {
   );
   while (decryptedUrlCache.size > MAX_CACHED_URLS && entries.length > 0) {
     const [oldestId, item] = entries.shift()!;
-    URL.revokeObjectURL(item.url);
+    if (item.url.startsWith("blob:")) {
+      URL.revokeObjectURL(item.url);
+    }
     decryptedUrlCache.delete(oldestId);
   }
 }
@@ -58,6 +63,18 @@ export function mimeTypeFromFilename(filename: string): string {
   }
 }
 
+function normalizeRemotePath(rawPath?: string, defaultRemote = "drivemine"): string {
+  if (!rawPath) return "";
+  const trimmed = rawPath.trim();
+  if (isLocalPath(trimmed)) {
+    return trimmed;
+  }
+  if (trimmed.includes(":")) {
+    return trimmed;
+  }
+  return `${defaultRemote}:${trimmed.replace(/^\/+/, "")}`;
+}
+
 /**
  * Fetches encrypted bytes for a photo from local disk cache, cloud remote, or Arweave.
  */
@@ -68,9 +85,12 @@ async function fetchPhotoEncryptedBytes(
   forceOriginal: boolean,
   maxCacheMb = 200
 ): Promise<{ bytes: Uint8Array; mimeType: string }> {
-  // 1. Check local disk cache
+  // 1. Check local disk cache (check primary cacheKey and photo.id fallback)
   try {
-    const localBytes = await getCachedVaultPhoto(cacheKey);
+    let localBytes = await getCachedVaultPhoto(cacheKey);
+    if ((!localBytes || localBytes.length === 0) && cacheKey !== photo.id) {
+      localBytes = await getCachedVaultPhoto(photo.id);
+    }
     if (localBytes && localBytes.length > 0) {
       const mime = forceOriginal || photo.storageMode === "original"
         ? mimeTypeFromFilename(photo.filename)
@@ -85,24 +105,51 @@ async function fetchPhotoEncryptedBytes(
   let bytes: Uint8Array | null = null;
   let mimeType = "image/webp";
 
-  if (forceOriginal && photo.remoteOriginalPath && configPath) {
-    bytes = await rcloneReadBytes(configPath, photo.remoteOriginalPath);
-    mimeType = mimeTypeFromFilename(photo.filename);
-  } else if (photo.remotePreviewPath && configPath) {
-    bytes = await rcloneReadBytes(configPath, photo.remotePreviewPath);
-    mimeType = "image/webp";
-  } else if (photo.remoteOriginalPath && configPath) {
-    bytes = await rcloneReadBytes(configPath, photo.remoteOriginalPath);
-    mimeType = mimeTypeFromFilename(photo.filename);
-  } else if (photo.remotePath && configPath) {
-    bytes = await rcloneReadBytes(configPath, photo.remotePath);
-    mimeType = photo.remotePath.endsWith(".webp") || photo.remotePath.includes(".webp.")
-      ? "image/webp"
-      : mimeTypeFromFilename(photo.filename);
-  } else if (photo.arweaveId) {
+  const rawCandidatePaths: string[] = [];
+  if (forceOriginal) {
+    if (photo.remoteOriginalPath) rawCandidatePaths.push(photo.remoteOriginalPath);
+    if (photo.remotePath) rawCandidatePaths.push(photo.remotePath);
+    if (photo.remotePreviewPath) rawCandidatePaths.push(photo.remotePreviewPath);
+  } else {
+    if (photo.remotePreviewPath) rawCandidatePaths.push(photo.remotePreviewPath);
+    if (photo.remotePath) rawCandidatePaths.push(photo.remotePath);
+    if (photo.remoteOriginalPath) rawCandidatePaths.push(photo.remoteOriginalPath);
+  }
+
+  if (configPath && rawCandidatePaths.length > 0) {
+    for (const rawPath of rawCandidatePaths) {
+      const normalized = normalizeRemotePath(rawPath);
+      try {
+        bytes = await rcloneReadBytes(configPath, normalized);
+        if (bytes && bytes.length > 0) {
+          mimeType = forceOriginal || normalized.endsWith(".jpg.enc") || normalized.endsWith(".png.enc")
+            ? mimeTypeFromFilename(photo.filename)
+            : "image/webp";
+          break;
+        }
+      } catch (readErr) {
+        // If normalized failed and differs from raw, try raw directly
+        if (normalized !== rawPath) {
+          try {
+            bytes = await rcloneReadBytes(configPath, rawPath);
+            if (bytes && bytes.length > 0) {
+              mimeType = forceOriginal || rawPath.endsWith(".jpg.enc") || rawPath.endsWith(".png.enc")
+                ? mimeTypeFromFilename(photo.filename)
+                : "image/webp";
+              break;
+            }
+          } catch {}
+        }
+      }
+    }
+  }
+
+  if ((!bytes || bytes.length === 0) && photo.arweaveId) {
     // Fallback to Arweave for legacy uploads
-    bytes = await fetchEncryptedBytes(photo.arweaveId);
-    mimeType = "image/webp";
+    try {
+      bytes = await fetchEncryptedBytes(photo.arweaveId);
+      mimeType = "image/webp";
+    } catch {}
   }
 
   if (!bytes || bytes.length === 0) {
@@ -118,7 +165,7 @@ async function fetchPhotoEncryptedBytes(
 }
 
 /**
- * Loads and decrypts a photo in memory, returning an ephemeral Blob URL.
+ * Loads and decrypts a photo in memory/disk, returning an asset or Blob URL.
  */
 export async function loadAndDecryptVaultPhoto(
   photo: GalleryPhoto,
@@ -135,6 +182,49 @@ export async function loadAndDecryptVaultPhoto(
     return cached.url;
   }
 
+  const rawPath = forceOriginal
+    ? (photo.remoteOriginalPath || photo.remotePath || photo.remotePreviewPath)
+    : (photo.remotePreviewPath || photo.remotePath || photo.remoteOriginalPath);
+
+  // 1. Direct local file rendering (convert local file bytes to instant Blob URL)
+  if (rawPath && isLocalPath(rawPath)) {
+    const cleanPath = rawPath.replace(/^file:\/\//, "");
+    try {
+      const bytes = await readLocalFileBytes(cleanPath);
+      const ext = cleanPath.split(".").pop()?.toLowerCase() || "jpg";
+      const mimeType = ext === "png" ? "image/png" : ext === "webp" ? "image/webp" : ext === "gif" ? "image/gif" : ext === "svg" ? "image/svg+xml" : "image/jpeg";
+      const blob = new Blob([bytes as any], { type: mimeType });
+      const objectUrl = URL.createObjectURL(blob);
+      decryptedUrlCache.set(cacheKey, { url: objectUrl, lastAccessed: Date.now() });
+      evictOldestDecryptedUrls();
+      return objectUrl;
+    } catch (localErr) {
+      console.warn("Direct local file read failed, falling back to prepare:", localErr);
+    }
+  }
+
+  const normalized = normalizeRemotePath(rawPath);
+
+  // 2. Hardware-accelerated native Rust decryption and instant Blob URL
+  try {
+    const res = await prepareVaultPhoto(
+      cacheKey,
+      pin,
+      normalized || undefined,
+      configPath || undefined
+    );
+    if (res && res.bytes && res.bytes.length > 0) {
+      const blob = new Blob([new Uint8Array(res.bytes)], { type: res.mime_type || "image/webp" });
+      const objectUrl = URL.createObjectURL(blob);
+      decryptedUrlCache.set(cacheKey, { url: objectUrl, lastAccessed: Date.now() });
+      evictOldestDecryptedUrls();
+      return objectUrl;
+    }
+  } catch (nativeErr) {
+    console.warn("Native prepareVaultPhoto fallback:", nativeErr);
+  }
+
+  // 3. Cloud fetch fallback
   const { bytes, mimeType } = await fetchPhotoEncryptedBytes(
     photo,
     configPath,
@@ -143,11 +233,66 @@ export async function loadAndDecryptVaultPhoto(
     maxCacheMb
   );
 
+  // If this is a standard image (plain or transparently decrypted via Rclone crypt),
+  // render directly via Blob URL without 100k PBKDF2 Web Crypto iterations!
+  const isEncryptedContainer = rawPath?.endsWith(".enc") ||
+    photo.remotePath?.endsWith(".enc") ||
+    photo.remotePreviewPath?.endsWith(".enc") ||
+    photo.remoteOriginalPath?.endsWith(".enc");
+
+  if (!isEncryptedContainer) {
+    const blob = new Blob([bytes as any], { type: mimeType });
+    const objectUrl = URL.createObjectURL(blob);
+    decryptedUrlCache.set(cacheKey, { url: objectUrl, lastAccessed: Date.now() });
+    evictOldestDecryptedUrls();
+    return objectUrl;
+  }
+
+  // Legacy fallback only for .enc files
   const objectUrl = await createDecryptedObjectUrl(bytes, pin, mimeType);
   decryptedUrlCache.set(cacheKey, { url: objectUrl, lastAccessed: Date.now() });
   evictOldestDecryptedUrls();
 
   return objectUrl;
+}
+
+/**
+ * Batch prepares a list of photos concurrently in native Rust background threads.
+ * Warms up the disk cache so subsequent photo viewing is instantaneous.
+ */
+export async function batchPreparePhotos(
+  photos: GalleryPhoto[],
+  pin: string,
+  configPath: string
+): Promise<Record<string, string>> {
+  try {
+    const remotePhotos: GalleryPhoto[] = [];
+
+    for (const p of photos) {
+      const pPath = p.remotePreviewPath || p.remotePath;
+      if (!pPath || !isLocalPath(pPath)) {
+        remotePhotos.push(p);
+      }
+    }
+
+    if (remotePhotos.length > 0) {
+      const requests: VaultPhotoRequest[] = remotePhotos.map((p) => ({
+        id: p.id,
+        filename: p.filename,
+        remote_path: p.remotePreviewPath ? normalizeRemotePath(p.remotePreviewPath) : undefined,
+        storage_mode: p.storageMode,
+        is_adult: p.isAdult,
+      }));
+      // Warm up Rust disk cache in background threads.
+      // Do not store convertFileSrc URLs into decryptedUrlCache.
+      return await batchPrepareVaultPhotos(requests, pin, configPath);
+    }
+
+    return {};
+  } catch (err) {
+    console.warn("batchPreparePhotos error:", err);
+    return {};
+  }
 }
 
 /**
@@ -188,7 +333,13 @@ export async function downloadDecryptedPhoto(
     canGetOriginal
   );
 
-  const decryptedBytes = await decryptBytes(bytes, pin);
+  const activePath = canGetOriginal ? photo.remoteOriginalPath : (photo.remotePreviewPath || photo.remotePath);
+  const isEncrypted = activePath?.endsWith(".enc");
+
+  let decryptedBytes = bytes;
+  if (isEncrypted) {
+    decryptedBytes = await decryptBytes(bytes, pin);
+  }
 
   // Auto-heal RIFF header if WebP
   if (
@@ -230,7 +381,9 @@ export async function downloadDecryptedPhoto(
  */
 export function clearVaultCache(): void {
   for (const item of decryptedUrlCache.values()) {
-    URL.revokeObjectURL(item.url);
+    if (item.url.startsWith("blob:")) {
+      URL.revokeObjectURL(item.url);
+    }
   }
   decryptedUrlCache.clear();
 }

@@ -1,10 +1,14 @@
 import { useState, useCallback, useEffect } from "react";
+import { useNavigate } from "react-router-dom";
 import { motion, AnimatePresence } from "framer-motion";
-import { Upload, FolderOpen, CheckCircle2, AlertCircle, Loader2, ChevronRight } from "lucide-react";
+import { Upload, FolderOpen, CheckCircle2, AlertCircle, Loader2, ChevronRight, KeyRound, FolderDown } from "lucide-react";
 import { readTextFile } from "@tauri-apps/plugin-fs";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { pickRcloneConfig, parseRcloneConfig } from "../../lib/tauri";
+import { pickRcloneConfig, parseRcloneConfig, readLocalFileBytes } from "../../lib/tauri";
+import { importAccessPass } from "../../lib/accessPass";
 import { useAppStore } from "../../store/appStore";
+import { useToastStore } from "../../store/toastStore";
+import { ImportAccessPassModal } from "../accessPass/ImportAccessPassModal";
 import type { RcloneRemote } from "../../lib/tauri";
 
 type Props = {
@@ -15,16 +19,20 @@ type Props = {
 type State = "idle" | "loading" | "success" | "error";
 
 export function RcloneConfigStep({ onNext, onBack }: Props) {
+  const navigate = useNavigate();
+  const addToast = useToastStore((s) => s.addToast);
   const [state, setState] = useState<State>("idle");
   const [errorMsg, setErrorMsg] = useState("");
   const [remotes, setRemotes] = useState<RcloneRemote[]>([]);
   const [isDragOver, setIsDragOver] = useState(false);
+  const [isPassModalOpen, setIsPassModalOpen] = useState(false);
 
   const {
     setRcloneConfigPath,
     setRemotes: storeSetRemotes,
     setRcloneConfigContent,
     rcloneConfigPath,
+    completeSetup,
   } = useAppStore();
 
   const processConfigFile = useCallback(async (path: string) => {
@@ -62,6 +70,21 @@ export function RcloneConfigStep({ onNext, onBack }: Props) {
     }
   };
 
+  const handleRflixPath = useCallback(async (path: string) => {
+    setState("loading");
+    setErrorMsg("");
+    try {
+      const bytes = await readLocalFileBytes(path);
+      const res = await importAccessPass(bytes);
+      addToast(`Imported ${res.libraryCount} shared libraries (${res.itemCount} items).`, "success");
+      completeSetup();
+      navigate("/home");
+    } catch (e) {
+      setState("error");
+      setErrorMsg(e instanceof Error ? e.message : "Failed to import .rflix access pass.");
+    }
+  }, [addToast, completeSetup, navigate]);
+
   // Tauri v2's webview does not expose File.path, so HTML drag-and-drop cannot
   // yield a real filesystem path. Real drops arrive via the window's
   // onDragDropEvent instead; the DOM handler only tells the user to click.
@@ -74,7 +97,13 @@ export function RcloneConfigStep({ onNext, onBack }: Props) {
         } else if (event.payload.type === "drop") {
           setIsDragOver(false);
           const path = event.payload.paths?.[0];
-          if (path) void processConfigFile(path);
+          if (path) {
+            if (path.toLowerCase().endsWith(".rflix")) {
+              void handleRflixPath(path);
+            } else {
+              void processConfigFile(path);
+            }
+          }
         } else {
           setIsDragOver(false);
         }
@@ -84,7 +113,7 @@ export function RcloneConfigStep({ onNext, onBack }: Props) {
       })
       .catch(() => {});
     return () => unlisten?.();
-  }, [processConfigFile]);
+  }, [processConfigFile, handleRflixPath]);
 
   return (
     <motion.div
@@ -225,6 +254,39 @@ export function RcloneConfigStep({ onNext, onBack }: Props) {
         )}
       </AnimatePresence>
 
+      {/* Or Guest Pass */}
+      <div className="flex items-center gap-4 my-6">
+        <div className="flex-1 h-px bg-border/60" />
+        <span className="text-subtle font-mono text-xs uppercase tracking-widest">
+          OR GUEST ACCESS
+        </span>
+        <div className="flex-1 h-px bg-border/60" />
+      </div>
+
+      <div className="p-4 rounded-xl bg-panel border border-border flex items-center justify-between gap-4 mb-6">
+        <div className="flex items-center gap-3">
+          <div className="p-2.5 rounded-lg bg-accent/10 border border-accent/20 text-accent flex-shrink-0">
+            <KeyRound size={20} />
+          </div>
+          <div>
+            <p className="text-text font-body text-sm font-medium">
+              Have a Shared .rflix Pass?
+            </p>
+            <p className="text-subtle font-body text-xs mt-0.5">
+              No personal rclone config required. Click to import or drop your .rflix file anywhere.
+            </p>
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={() => setIsPassModalOpen(true)}
+          className="btn-ghost text-xs px-3.5 py-2 flex items-center gap-2 border border-border hover:border-accent text-bright flex-shrink-0"
+        >
+          <FolderDown size={14} className="text-accent" />
+          Import Pass
+        </button>
+      </div>
+
       {/* Navigation */}
       <div className="flex gap-3 justify-between pt-4 mt-2 sticky bottom-0 bg-void/95 backdrop-blur-sm z-10 border-t border-border/40">
         <button onClick={onBack} className="btn-ghost">
@@ -241,6 +303,15 @@ export function RcloneConfigStep({ onNext, onBack }: Props) {
           <ChevronRight size={18} />
         </motion.button>
       </div>
+
+      <ImportAccessPassModal
+        isOpen={isPassModalOpen}
+        onClose={() => setIsPassModalOpen(false)}
+        onImportComplete={() => {
+          completeSetup();
+          navigate("/home");
+        }}
+      />
     </motion.div>
   );
 }

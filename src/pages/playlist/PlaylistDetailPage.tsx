@@ -183,7 +183,7 @@ export function PlaylistDetailPage() {
                 type="text"
                 value={editName}
                 onChange={(e) => setEditName(e.target.value)}
-                className="w-full px-3 py-1.5 text-lg font-bold rounded-xl bg-white/10 border border-white/20 text-white focus:outline-none focus:border-accent"
+                className="w-full px-3 py-1.5 text-lg font-bold rounded-xl bg-panel border border-border text-white focus:outline-none focus:border-accent"
                 autoFocus
               />
               <input
@@ -191,7 +191,7 @@ export function PlaylistDetailPage() {
                 value={editDesc}
                 onChange={(e) => setEditDesc(e.target.value)}
                 placeholder="Description"
-                className="w-full px-3 py-1 text-xs rounded-lg bg-white/10 border border-white/20 text-white focus:outline-none focus:border-accent"
+                className="w-full px-3 py-1 text-xs rounded-lg bg-panel border border-border text-white focus:outline-none focus:border-accent"
               />
               <div className="flex gap-2">
                 <button

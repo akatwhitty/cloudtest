@@ -29,17 +29,21 @@ pub fn run() {
             );
             app.manage(logger);
 
-            // Point VLC at bundled plugins when running from an AppImage/deb package.
+            // Point VLC at bundled plugins when running from a packaged release.
             // On a plain install the system path is fine; this only overrides when the
             // bundled directory actually exists (i.e. we shipped it).
-            #[cfg(target_os = "linux")]
             if let Ok(resource_dir) = app.path().resource_dir() {
-                let bundled_plugins = resource_dir.join("vlc/plugins");
+                let bundled_plugins = if cfg!(target_os = "windows") {
+                    resource_dir.join("plugins")
+                } else {
+                    resource_dir.join("vlc/plugins")
+                };
                 if bundled_plugins.exists() {
                     // SAFETY: called in setup before worker threads start
                     unsafe { std::env::set_var("VLC_PLUGIN_PATH", bundled_plugins) };
                 }
             }
+
 
             match LibraryDb::new(app.handle()) {
                 Ok(db) => {
@@ -71,6 +75,10 @@ pub fn run() {
             commands::rclone::parse_rclone_config,
             commands::rclone::list_remote_path,
             commands::rclone::get_rclone_version,
+            commands::rclone::rclone_create_crypt_remote,
+            commands::rclone::rclone_create_webdav_remote,
+            commands::rclone::rclone_merge_scoped_config,
+            commands::rclone::rclone_remove_scoped_remotes,
             logging::log_message,
             logging::get_log_path,
             logging::read_log_tail,
@@ -81,6 +89,7 @@ pub fn run() {
             commands::rclone_sync::rclone_upload_file,
             commands::rclone_sync::rclone_upload_bytes,
             commands::rclone_sync::read_local_file_bytes,
+            commands::rclone_sync::write_local_file_bytes,
             commands::rclone_sync::list_local_image_files,
             commands::rclone_sync::arweave_post_data_item,
             commands::rclone_sync::arweave_fetch_bytes,
@@ -94,6 +103,8 @@ pub fn run() {
             commands::artwork::save_cached_vault_photo,
             commands::artwork::clear_vault_photo_cache,
             commands::artwork::vault_photo_cache_stats,
+            commands::vault_crypto::prepare_vault_photo,
+            commands::vault_crypto::batch_prepare_vault_photos,
             commands::library_db::library_load_all,
             commands::library_db::library_upsert_items,
             commands::library_db::library_remove_items,
@@ -129,8 +140,12 @@ pub fn run() {
             commands::player::stop_stream_session,
             commands::player::stop_all_sessions,
             commands::player::get_media_info,
+            commands::player::get_audio_chapters,
+            commands::player::detect_audio_silences,
+            commands::player::convert_audiobook_m4b_local,
             commands::player::check_fuse_path,
             commands::player::download_book_to_temp,
+            commands::player::read_binary_file,
             commands::player::cleanup_book_temp,
             commands::google::start_google_oauth,
             commands::google::save_google_tokens,
@@ -144,6 +159,19 @@ pub fn run() {
             commands::download::download_web_stream,
             commands::stream_ingest::fetch_web_stream_info,
             commands::stream_ingest::resolve_web_stream_url,
+            commands::stream_ingest::crawl_website_releases,
+            commands::stream_ingest::search_iheart_radio,
+            commands::stream_ingest::search_jiosaavn_streams,
+            commands::stream_ingest::search_streamed_sports,
+            commands::stream_ingest::search_libgen_books,
+            commands::kaggle::save_kaggle_credentials,
+            commands::kaggle::load_kaggle_credentials,
+            commands::kaggle::import_kaggle_json,
+            commands::kaggle::test_kaggle_connection,
+            commands::kaggle::dispatch_kaggle_transcode,
+            commands::kaggle::get_kaggle_transcode_status,
+            commands::kaggle::get_kaggle_transcode_output,
+            commands::iptv::fetch_iptv_playlist,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -34,10 +34,19 @@ pub fn sanitize_path_segment(raw: &str) -> String {
         })
         .collect();
     let trimmed = cleaned.trim().trim_matches('.');
-    if trimmed.is_empty() {
+    let mut s = if trimmed.is_empty() {
         "media".to_string()
     } else {
         trimmed.to_string()
+    };
+    if s.len() > 180 {
+        s.truncate(180);
+        s = s.trim_end_matches([' ', '.', '_']).to_string();
+    }
+    if s.is_empty() {
+        "media".to_string()
+    } else {
+        s
     }
 }
 
@@ -149,7 +158,14 @@ pub async fn start_download(
             }
 
             let clean_filename = sanitize_path_segment(&item.filename);
-            let local_dest_path = item_dest_dir.join(&clean_filename);
+            let is_stream = item.remote_path.starts_with("http://") || item.remote_path.starts_with("https://");
+            let mut local_dest_path = item_dest_dir.join(&clean_filename);
+            if is_stream {
+                let lower = clean_filename.to_lowercase();
+                if !lower.ends_with(".mp4") && !lower.ends_with(".mkv") && !lower.ends_with(".m4a") && !lower.ends_with(".mp3") {
+                    local_dest_path.set_extension("mp4");
+                }
+            }
 
             // Notify downloading current file
             let _ = app_clone.emit(
@@ -165,16 +181,50 @@ pub async fn start_download(
                 },
             );
 
-            let output = TokioCommand::new(&rclone)
-                .args([
-                    "copyto",
-                    "--config",
-                    &config_path,
-                    &item.remote_path,
-                    local_dest_path.to_str().unwrap_or(""),
-                ])
-                .output()
-                .await;
+            let output = if is_stream {
+                if let Some(yt_dlp) = find_yt_dlp_binary() {
+                    let mut stream_target = item.remote_path.clone();
+                    if let Ok(resolved) = crate::commands::stream_ingest::resolve_web_stream_url(stream_target.clone()).await {
+                        if !resolved.is_empty() {
+                            stream_target = resolved;
+                        }
+                    }
+
+                    crate::log_info!(
+                        &app_clone,
+                        "download",
+                        "Downloading stream via yt-dlp: {} -> {}",
+                        stream_target,
+                        local_dest_path.display()
+                    );
+
+                    TokioCommand::new(&yt_dlp)
+                        .arg("--no-playlist")
+                        .arg("--merge-output-format")
+                        .arg("mp4")
+                        .arg("-o")
+                        .arg(local_dest_path.to_str().unwrap_or(""))
+                        .arg(&stream_target)
+                        .output()
+                        .await
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "yt-dlp is required to download web streams and HLS playlists but was not found.",
+                    ))
+                }
+            } else {
+                TokioCommand::new(&rclone)
+                    .args([
+                        "copyto",
+                        "--config",
+                        &config_path,
+                        &item.remote_path,
+                        local_dest_path.to_str().unwrap_or(""),
+                    ])
+                    .output()
+                    .await
+            };
 
             match output {
                 Ok(out) if out.status.success() => {
@@ -206,7 +256,11 @@ pub async fn start_download(
                 }
                 Ok(out) => {
                     let stderr = String::from_utf8_lossy(&out.stderr);
-                    let err_msg = format!("rclone error downloading {}: {}", item.filename, stderr);
+                    let err_msg = if is_stream {
+                        format!("Stream download failed for {}: {}", item.filename, stderr.trim())
+                    } else {
+                        format!("rclone error downloading {}: {}", item.filename, stderr.trim())
+                    };
                     crate::log_error!(&app_clone, "download", "{}", err_msg);
                     let _ = app_clone.emit(
                         "download-progress",
@@ -223,7 +277,11 @@ pub async fn start_download(
                     return;
                 }
                 Err(e) => {
-                    let err_msg = format!("Failed to run rclone for {}: {}", item.filename, e);
+                    let err_msg = if is_stream {
+                        format!("Failed to run stream downloader for {}: {}", item.filename, e)
+                    } else {
+                        format!("Failed to run rclone for {}: {}", item.filename, e)
+                    };
                     crate::log_error!(&app_clone, "download", "{}", err_msg);
                     let _ = app_clone.emit(
                         "download-progress",

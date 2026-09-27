@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState, useCallback } from "react";
+import { useEffect, useRef, useState, useCallback, useMemo } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { motion, AnimatePresence } from "framer-motion";
 import {
   Play, Pause, Volume2, VolumeX, Maximize, Minimize,
   SkipBack, SkipForward, ChevronLeft, Loader2, Headphones, Languages, X, Download, Check,
+  ShieldCheck, RotateCw,
 } from "lucide-react";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -12,6 +13,8 @@ import { downloadSingleItem, getDownloadedFilePath, useDownloadStore } from "../
 import { FavoriteButton } from "../../components/common/FavoriteButton";
 import { AddToPlaylistButton } from "../../components/playlist/AddToPlaylistButton";
 import { resolveWebStreamUrl } from "../../lib/streamResolver";
+import { traktScrobble } from "../../lib/trakt";
+import { useToastStore } from "../../store/toastStore";
 
 type PlayerState = {
   playing: boolean;
@@ -48,8 +51,24 @@ const LANGUAGE_ALIASES: Record<string, string[]> = {
   de: ["german", "ger", "deu", "[de]"],
 };
 
-/** Detects if a filename indicates codecs or containers requiring native VLC */
-function shouldForceVlc(filename?: string): boolean {
+/** Detects if a filename or stream URL indicates codecs/containers requiring native VLC */
+function shouldForceVlc(filename?: string, streamUrl?: string): boolean {
+  if (streamUrl) {
+    const sLower = streamUrl.toLowerCase();
+    if (
+      sLower.includes(".m3u8") ||
+      sLower.includes(".m3u") ||
+      sLower.includes("/hls/") ||
+      sLower.includes("manifest") ||
+      sLower.includes("playlist") ||
+      sLower.includes("googlevideo.com") ||
+      sLower.includes("moviebite") ||
+      sLower.includes("streamtape") ||
+      sLower.includes("pornhub")
+    ) {
+      return true;
+    }
+  }
   if (!filename) return false;
   const lower = filename.toLowerCase();
   // Containers incompatible or unstable in Linux WebKitGTK
@@ -60,7 +79,9 @@ function shouldForceVlc(filename?: string): boolean {
     lower.endsWith(".m2ts") ||
     lower.endsWith(".vob") ||
     lower.endsWith(".flv") ||
-    lower.endsWith(".wmv")
+    lower.endsWith(".wmv") ||
+    lower.includes(".m3u8") ||
+    lower.includes(".m3u")
   ) {
     return true;
   }
@@ -148,8 +169,21 @@ export function VideoPlayerPage() {
   const currentTimeRef = useRef(0);
   const durationRef = useRef(0);
 
-  const { rcloneConfigPath, libraries, updateWatchProgress, watchProgress, playback } =
+  const { rcloneConfigPath, libraries, updateWatchProgress, watchProgress, playback, mediaItems } =
     useAppStore();
+
+  // Guard: If this item belongs to an expired shared pass library, immediately block playback
+  useEffect(() => {
+    if (!item?.libraryId) return;
+    const parentLib = libraries.find((l) => l.id === item.libraryId);
+    if (
+      parentLib?.isSharedPass &&
+      (parentLib.isExpired || (parentLib.expiresAt && Date.now() >= parentLib.expiresAt))
+    ) {
+      useToastStore.getState().addToast("This access pass has expired.", "error");
+      navigate(-1);
+    }
+  }, [item?.libraryId, libraries, navigate]);
 
   const [loading, setLoading] = useState(true);
   const [probing, setProbing] = useState(false);
@@ -202,6 +236,191 @@ export function VideoPlayerPage() {
   const localPathRef = useRef<string | null>(null);
   const vlcStartedRef = useRef(false);
   const [isLocalPlayback, setIsLocalPlayback] = useState(false);
+
+  // ── Next Episode & Up Next Overlay ─────────────────────────────────────────
+  const [showUpNext, setShowUpNext] = useState(false);
+  const [upNextCountdown, setUpNextCountdown] = useState(10);
+  const hasDismissedUpNextRef = useRef(false);
+  const upNextTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const nextEpisode = useMemo<MediaItem | null>(() => {
+    if (!item) return null;
+
+    // 1. Explicit series episodes queue from navigation
+    const customQueue = (location.state?.seriesEpisodes || location.state?.playlist) as MediaItem[] | undefined;
+    if (customQueue && customQueue.length > 1) {
+      const idx = customQueue.findIndex(
+        (x) =>
+          x.id === item.id ||
+          (x.sourceUrl && item.sourceUrl && x.sourceUrl === item.sourceUrl) ||
+          (x.remotePath && item.remotePath && x.remotePath === item.remotePath)
+      );
+      if (idx >= 0 && idx + 1 < customQueue.length) {
+        return customQueue[idx + 1];
+      }
+    }
+
+    // 2. Library TV show episodes
+    const isTv = item.libraryType === "tv" || item.season !== undefined || item.episode !== undefined;
+    if (!isTv) return null;
+
+    const allItems = Object.values(mediaItems);
+    const siblings = allItems.filter((i) => {
+      if (i.libraryType !== "tv") return false;
+      if (item.showId && i.showId) return i.showId === item.showId;
+      if (item.showTitle && i.showTitle) {
+        return i.showTitle.toLowerCase().trim() === item.showTitle.toLowerCase().trim();
+      }
+      return false;
+    });
+
+    if (siblings.length <= 1) return null;
+
+    siblings.sort((a, b) => {
+      const sA = a.season ?? 1;
+      const sB = b.season ?? 1;
+      if (sA !== sB) return sA - sB;
+      const eA = a.episode ?? 0;
+      const eB = b.episode ?? 0;
+      return eA - eB;
+    });
+
+    const currentIdx = siblings.findIndex((s) => s.id === item.id);
+    if (currentIdx >= 0 && currentIdx + 1 < siblings.length) {
+      return siblings[currentIdx + 1];
+    }
+
+    return null;
+  }, [item, location.state, mediaItems]);
+
+  const getReturnTarget = useCallback(() => {
+    if (!item) return "/";
+    if (item.libraryType === "tv" || item.season !== undefined || item.episode !== undefined) {
+      if (item.showId) {
+        return `/tv/show/${encodeURIComponent(item.showId)}`;
+      }
+      return "/tv";
+    }
+    if (item.libraryType === "movies") return "/movies";
+    if (item.libraryType === "music") return "/music";
+    if (item.isSourceBookmark || item.libraryId === "directplay") return "/directplay";
+    return "/";
+  }, [item]);
+
+  const playNextItem = useCallback((targetItem: MediaItem) => {
+    if (upNextTimerRef.current) {
+      clearInterval(upNextTimerRef.current);
+      upNextTimerRef.current = null;
+    }
+    setShowUpNext(false);
+    hasDismissedUpNextRef.current = false;
+    setUpNextCountdown(10);
+
+    if (useHtml5Video && videoRef.current) {
+      videoRef.current.pause();
+    } else {
+      invoke("player_stop").catch(() => {});
+    }
+
+    navigate("/play/video", {
+      replace: true,
+      state: {
+        item: targetItem,
+        resumeAt: 0,
+        seriesEpisodes: location.state?.seriesEpisodes,
+        playlist: location.state?.playlist,
+      },
+    });
+  }, [useHtml5Video, navigate, location.state]);
+
+  useEffect(() => {
+    setShowUpNext(false);
+    setUpNextCountdown(10);
+    hasDismissedUpNextRef.current = false;
+  }, [item?.id]);
+
+  useEffect(() => {
+    if (showUpNext && nextEpisode) {
+      upNextTimerRef.current = setInterval(() => {
+        setUpNextCountdown((prev) => {
+          if (prev <= 1) {
+            clearInterval(upNextTimerRef.current!);
+            upNextTimerRef.current = null;
+            playNextItem(nextEpisode);
+            return 0;
+          }
+          return prev - 1;
+        });
+      }, 1000);
+    } else {
+      if (upNextTimerRef.current) {
+        clearInterval(upNextTimerRef.current);
+        upNextTimerRef.current = null;
+      }
+    }
+    return () => {
+      if (upNextTimerRef.current) {
+        clearInterval(upNextTimerRef.current);
+        upNextTimerRef.current = null;
+      }
+    };
+  }, [showUpNext, nextEpisode, playNextItem]);
+
+  const handlePlaybackEnded = useCallback(() => {
+    if (!item) return;
+    const dur = durationRef.current || psRef.current.duration;
+    updateWatchProgress({
+      itemId: item.id,
+      position: dur,
+      duration: dur,
+      completed: true,
+      lastWatchedAt: Date.now(),
+    });
+    if (dur > 0) {
+      traktScrobble("stop", item, 100);
+    }
+
+    if (nextEpisode) {
+      setShowUpNext(true);
+      setUpNextCountdown(10);
+    } else {
+      // No next episode -> Cleanly navigate back to series page or library
+      if (useHtml5Video && videoRef.current) {
+        videoRef.current.pause();
+      } else {
+        invoke("player_stop").catch(() => {});
+      }
+      if (window.history.state && window.history.state.idx > 0) {
+        navigate(-1);
+      } else {
+        navigate(getReturnTarget(), { replace: true });
+      }
+    }
+  }, [item, nextEpisode, getReturnTarget, navigate, updateWatchProgress, useHtml5Video]);
+
+  const handleBack = useCallback(() => {
+    if (item) {
+      const pos = currentTimeRef.current;
+      const dur = durationRef.current;
+      updateWatchProgress({
+        itemId: item.id,
+        position: pos,
+        duration: dur,
+        completed: dur > 0 && pos / dur > 0.9,
+        lastWatchedAt: Date.now(),
+      });
+      if (dur > 0) {
+        traktScrobble("stop", item, (pos / dur) * 100);
+      }
+    }
+    if (window.history.state && window.history.state.idx > 0) {
+      navigate(-1);
+    } else {
+      navigate(getReturnTarget(), { replace: true });
+    }
+  }, [item, navigate, getReturnTarget, updateWatchProgress]);
+
+
 
   /**
    * Pick the track whose name matches the user's preferred language.
@@ -317,12 +536,12 @@ export function VideoPlayerPage() {
       resolveWebStreamUrl(rawUrl).then(async (resolvedStream) => {
         localPathRef.current = resolvedStream;
 
-        if (playback.videoEngine === "vlc" || shouldForceVlc(item.filename)) {
+        if (playback.videoEngine === "vlc" || shouldForceVlc(item.filename, resolvedStream) || item.isSourceBookmark) {
           void startVlcPlayback(resolvedStream);
           return;
         }
 
-        // Try HTML5 video first
+        // Try HTML5 video (clean direct web stream)
         setStreamUrl(resolvedStream);
         setLoading(false);
       }).catch((err) => {
@@ -490,15 +709,36 @@ export function VideoPlayerPage() {
         currentTime: timeS,
         duration: durS > 0 ? durS : s.duration,
       }));
+
+      if (
+        nextEpisode &&
+        !hasDismissedUpNextRef.current &&
+        durS > 60 &&
+        timeS >= durS - 15
+      ) {
+        setShowUpNext(true);
+      }
     }).then((fn) => unlisteners.push(fn));
 
     listen<{ playing: boolean; buffering: boolean; ended: boolean }>("vlc:state", (ev) => {
       const { playing, buffering, ended } = ev.payload;
       setPs((s) => ({ ...s, playing, buffering, ...(ended ? { playing: false } : {}) }));
+      if (ended) {
+        handlePlaybackEnded();
+      }
     }).then((fn) => unlisteners.push(fn));
 
     listen<{ message: string }>("vlc:error", (ev) => {
-      setPs((s) => ({ ...s, error: ev.payload.message, buffering: false }));
+      let msg = ev.payload.message;
+      if (
+        item?.sourceProvider === "Apollo Group TV" ||
+        item?.sourceUrl?.includes("tvnow.best") ||
+        item?.sourceUrl?.includes("starlite.best") ||
+        item?.remotePath?.includes("tvnow.best")
+      ) {
+        msg = "Apollo Group Notice: Stream playback requires an active paid subscription (Apollo returns 'For subscriptions only' on trial accounts). The channel catalog and EPG guide are fully loaded.";
+      }
+      setPs((s) => ({ ...s, error: msg, buffering: false }));
     }).then((fn) => unlisteners.push(fn));
 
     return () => {
@@ -551,6 +791,15 @@ export function VideoPlayerPage() {
     if (!video) return;
     currentTimeRef.current = video.currentTime;
     setPs((s) => ({ ...s, currentTime: video.currentTime }));
+
+    if (
+      nextEpisode &&
+      !hasDismissedUpNextRef.current &&
+      video.duration > 60 &&
+      video.currentTime >= video.duration - 15
+    ) {
+      setShowUpNext(true);
+    }
   };
 
   // ── Track Selector ─────────────────────────────────────────────────────────
@@ -597,6 +846,7 @@ export function VideoPlayerPage() {
           completed: pos / dur > 0.9,
           lastWatchedAt: Date.now(),
         });
+        traktScrobble("stop", item, (pos / dur) * 100);
       }
     };
   }, [item?.id]);
@@ -612,27 +862,32 @@ export function VideoPlayerPage() {
   }, []);
 
   const togglePlay = useCallback(() => {
+    const curPct = durationRef.current > 0 ? (currentTimeRef.current / durationRef.current) * 100 : 0;
     if (useHtml5Video && videoRef.current) {
       if (videoRef.current.paused) {
         videoRef.current.play();
         setPs((s) => ({ ...s, playing: true }));
+        if (item) traktScrobble("start", item, curPct);
       } else {
         videoRef.current.pause();
         setPs((s) => ({ ...s, playing: false }));
+        if (item) traktScrobble("pause", item, curPct);
       }
     } else {
       setPs((s) => {
         if (s.playing) {
           invoke("player_pause").catch(() => {});
+          if (item) traktScrobble("pause", item, curPct);
           return { ...s, playing: false };
         } else {
           invoke("player_play").catch(() => {});
+          if (item) traktScrobble("start", item, curPct);
           return { ...s, playing: true };
         }
       });
     }
     showControlsTemp();
-  }, [useHtml5Video, showControlsTemp]);
+  }, [useHtml5Video, showControlsTemp, item]);
 
   const skipBy = useCallback(
     (secs: number) => {
@@ -651,21 +906,6 @@ export function VideoPlayerPage() {
     },
     [useHtml5Video, showControlsTemp]
   );
-
-  const handleBack = useCallback(() => {
-    if (item) {
-      updateWatchProgress({
-        itemId: item.id,
-        position: currentTimeRef.current,
-        duration: durationRef.current,
-        completed:
-          durationRef.current > 0 &&
-          currentTimeRef.current / durationRef.current > 0.9,
-        lastWatchedAt: Date.now(),
-      });
-    }
-    navigate(-1);
-  }, [item]);
 
   const setVolume = useCallback(
     (vol: number, muted: boolean) => {
@@ -808,6 +1048,7 @@ export function VideoPlayerPage() {
           onWaiting={() => setPs((s) => ({ ...s, buffering: true }))}
           onPlaying={() => setPs((s) => ({ ...s, buffering: false, playing: true }))}
           onPause={() => setPs((s) => ({ ...s, playing: false }))}
+          onEnded={handlePlaybackEnded}
           onError={() => {
             // Codec the webview can't decode (HEVC, AC3/DTS…) — hand off to VLC.
             setStreamUrl(null);
@@ -888,7 +1129,6 @@ export function VideoPlayerPage() {
                 </div>
               </div>
 
-              {/* Audio & Subtitle Selector Button */}
               {(audioTracks.length > 0 || subtitleTracks.length > 0) && (
                 <div className="relative">
                   <button
@@ -976,127 +1216,211 @@ export function VideoPlayerPage() {
 
             {/* Bottom Controls Bar */}
             <div className="bg-gradient-to-t from-black/95 via-black/70 to-transparent pt-16 px-6 pb-6 pointer-events-auto">
-              {/* Seek Bar */}
-              <div className="relative mb-3 group/seek">
-                <input
-                  type="range"
-                  min={0}
-                  max={ps.duration || 100}
-                  value={ps.currentTime}
-                  onChange={(e) => handleSeek(parseFloat(e.target.value))}
-                  className="w-full h-1.5 appearance-none rounded-full cursor-pointer
-                    [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:w-3.5
-                    [&::-webkit-slider-thumb]:h-3.5 [&::-webkit-slider-thumb]:rounded-full
-                    [&::-webkit-slider-thumb]:bg-accent [&::-webkit-slider-thumb]:opacity-0
-                    group-hover/seek:[&::-webkit-slider-thumb]:opacity-100 transition-all"
-                  style={{
-                    background: `linear-gradient(to right, #E8A020 ${progressPct}%, rgba(255,255,255,0.2) ${progressPct}%)`,
-                  }}
-                />
-              </div>
-
-              <div className="flex items-center gap-4">
-                <button
-                  onClick={() => skipBy(-10)}
-                  className="text-white/70 hover:text-white transition-colors"
-                >
-                  <SkipBack size={20} />
-                </button>
-                <button
-                  onClick={togglePlay}
-                  className="w-10 h-10 rounded-full bg-accent hover:bg-accent-hover text-black flex items-center justify-center transition-transform hover:scale-105"
-                >
-                  {ps.playing ? (
-                    <Pause size={20} className="fill-black" />
-                  ) : (
-                    <Play size={20} className="fill-black ml-0.5" />
-                  )}
-                </button>
-                <button
-                  onClick={() => skipBy(10)}
-                  className="text-white/70 hover:text-white transition-colors"
-                >
-                  <SkipForward size={20} />
-                </button>
-                <span className="text-white/70 font-mono text-xs ml-2">
-                  {formatTime(ps.currentTime)} / {formatTime(ps.duration)}
-                </span>
-
-                <div className="flex-1" />
-
-                <div className="flex items-center gap-2">
-                  <button
-                    onClick={() => setVolume(ps.volume, !ps.muted)}
-                    className="text-white/70 hover:text-white transition-colors"
-                  >
-                    {ps.muted || ps.volume === 0 ? (
-                      <VolumeX size={20} />
-                    ) : (
-                      <Volume2 size={20} />
-                    )}
-                  </button>
-                  <input
-                    type="range"
-                    min={0}
-                    max={1}
-                    step={0.05}
-                    value={ps.muted ? 0 : ps.volume}
-                    onChange={(e) => setVolume(parseFloat(e.target.value), false)}
-                    className="w-20 h-1 appearance-none bg-white/25 rounded-full cursor-pointer
-                      [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:w-3
-                      [&::-webkit-slider-thumb]:h-3 [&::-webkit-slider-thumb]:rounded-full
-                      [&::-webkit-slider-thumb]:bg-white"
-                  />
-                </div>
-
-                {item && (
-                  <div className="flex items-center gap-1.5 ml-2">
-                    <FavoriteButton itemId={item.id} size="sm" />
-                    <AddToPlaylistButton items={item} size="sm" />
-                    <button
-                      onClick={async () => {
-                        if (!item || isDownloading) return;
-                        await downloadSingleItem(item);
-                        setDownloadSuccess(true);
-                        setTimeout(() => setDownloadSuccess(false), 4000);
+                  {/* Seek Bar */}
+                  <div className="relative mb-3 group/seek">
+                    <input
+                      type="range"
+                      min={0}
+                      max={ps.duration || 100}
+                      value={ps.currentTime}
+                      onChange={(e) => handleSeek(parseFloat(e.target.value))}
+                      className="w-full h-1.5 appearance-none rounded-full cursor-pointer
+                        [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:w-3.5
+                        [&::-webkit-slider-thumb]:h-3.5 [&::-webkit-slider-thumb]:rounded-full
+                        [&::-webkit-slider-thumb]:bg-accent [&::-webkit-slider-thumb]:opacity-0
+                        group-hover/seek:[&::-webkit-slider-thumb]:opacity-100 transition-all"
+                      style={{
+                        background: `linear-gradient(to right, #E8A020 ${progressPct}%, rgba(255,255,255,0.2) ${progressPct}%)`,
                       }}
-                      title={
-                        isLocalPlayback
-                          ? "Stored locally on your device"
-                          : isDownloading
-                          ? "Downloading to device…"
-                          : downloadSuccess
-                          ? "Download started!"
-                          : "Download media"
-                      }
-                      className={`p-1.5 rounded-lg border transition-colors ${
-                        isLocalPlayback
-                          ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-400"
-                          : isDownloading
-                          ? "border-accent/40 bg-accent/10 text-accent"
-                          : downloadSuccess
-                          ? "border-emerald-500/40 bg-emerald-500/20 text-emerald-300"
-                          : "border-white/10 hover:bg-white/10 text-white/70 hover:text-white"
-                      }`}
+                    />
+                  </div>
+
+                  <div className="flex items-center gap-4">
+                    <button
+                      onClick={() => skipBy(-10)}
+                      className="text-white/70 hover:text-white transition-colors"
                     >
-                      {isDownloading ? (
-                        <Loader2 size={16} className="animate-spin" />
-                      ) : isLocalPlayback || downloadSuccess ? (
-                        <Check size={16} />
+                      <SkipBack size={20} />
+                    </button>
+                    <button
+                      onClick={togglePlay}
+                      className="w-10 h-10 rounded-full bg-accent hover:bg-accent-hover text-black flex items-center justify-center transition-transform hover:scale-105"
+                    >
+                      {ps.playing ? (
+                        <Pause size={20} className="fill-black" />
                       ) : (
-                        <Download size={16} />
+                        <Play size={20} className="fill-black ml-0.5" />
                       )}
                     </button>
+                    <button
+                      onClick={() => skipBy(10)}
+                      className="text-white/70 hover:text-white transition-colors"
+                    >
+                      <SkipForward size={20} />
+                    </button>
+                    <span className="text-white/70 font-mono text-xs ml-2">
+                      {formatTime(ps.currentTime)} / {formatTime(ps.duration)}
+                    </span>
+
+                    <div className="flex-1" />
+
+                    <div className="flex items-center gap-2">
+                      <button
+                        onClick={() => setVolume(ps.volume, !ps.muted)}
+                        className="text-white/70 hover:text-white transition-colors"
+                      >
+                        {ps.muted || ps.volume === 0 ? (
+                          <VolumeX size={20} />
+                        ) : (
+                          <Volume2 size={20} />
+                        )}
+                      </button>
+                      <input
+                        type="range"
+                        min={0}
+                        max={1}
+                        step={0.05}
+                        value={ps.muted ? 0 : ps.volume}
+                        onChange={(e) => setVolume(parseFloat(e.target.value), false)}
+                        className="w-20 h-1 appearance-none bg-white/25 rounded-full cursor-pointer
+                          [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:w-3
+                          [&::-webkit-slider-thumb]:h-3 [&::-webkit-slider-thumb]:rounded-full
+                          [&::-webkit-slider-thumb]:bg-white"
+                      />
+                    </div>
+
+                    {item && (
+                      <div className="flex items-center gap-1.5 ml-2">
+                        <FavoriteButton itemId={item.id} size="sm" />
+                        <AddToPlaylistButton items={item} size="sm" />
+                        <button
+                          onClick={async () => {
+                            if (!item || isDownloading) return;
+                            await downloadSingleItem(item);
+                            setDownloadSuccess(true);
+                            setTimeout(() => setDownloadSuccess(false), 4000);
+                          }}
+                          title={
+                            isLocalPlayback
+                              ? "Stored locally on your device"
+                              : isDownloading
+                              ? "Downloading to device…"
+                              : downloadSuccess
+                              ? "Download started!"
+                              : "Download media"
+                          }
+                          className={`p-1.5 rounded-lg border transition-colors ${
+                            isLocalPlayback
+                              ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-400"
+                              : isDownloading
+                              ? "border-accent/40 bg-accent/10 text-accent"
+                              : downloadSuccess
+                              ? "border-emerald-500/40 bg-emerald-500/20 text-emerald-300"
+                              : "border-white/10 hover:bg-white/10 text-white/70 hover:text-white"
+                          }`}
+                        >
+                          {isDownloading ? (
+                            <Loader2 size={16} className="animate-spin" />
+                          ) : isLocalPlayback || downloadSuccess ? (
+                            <Check size={16} />
+                          ) : (
+                            <Download size={16} />
+                          )}
+                        </button>
+                      </div>
+                    )}
+
+                    <button
+                      onClick={toggleFullscreen}
+                      className="text-white/70 hover:text-white transition-colors ml-2"
+                    >
+                      {ps.fullscreen ? <Minimize size={20} /> : <Maximize size={20} />}
+                    </button>
+                  </div>
+              </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Up Next / Auto-Advance Card Overlay */}
+      <AnimatePresence>
+        {showUpNext && nextEpisode && (
+          <motion.div
+            initial={{ opacity: 0, y: 30, scale: 0.95 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 20, scale: 0.95 }}
+            transition={{ duration: 0.25 }}
+            className="absolute bottom-24 right-8 z-50 w-80 bg-panel/95 backdrop-blur-md border border-accent/40 rounded-2xl shadow-2xl p-4 overflow-hidden select-none font-body pointer-events-auto"
+          >
+            {/* Header with Countdown */}
+            <div className="flex items-center justify-between mb-2.5">
+              <span className="text-[11px] uppercase font-bold tracking-wider text-accent flex items-center gap-1.5">
+                <span>Up Next in {upNextCountdown}s</span>
+              </span>
+              <button
+                onClick={() => {
+                  setShowUpNext(false);
+                  hasDismissedUpNextRef.current = true;
+                }}
+                className="p-1 rounded-md text-subtle hover:text-white hover:bg-surface/50 transition-colors cursor-pointer"
+                title="Dismiss"
+              >
+                <X size={15} />
+              </button>
+            </div>
+
+            {/* Next Episode Details */}
+            <div className="flex items-center gap-3 mb-3.5">
+              <div className="w-16 h-12 rounded-lg bg-surface/60 overflow-hidden flex-shrink-0 relative border border-border/60">
+                {nextEpisode.posterUrl ? (
+                  <img
+                    src={nextEpisode.posterUrl}
+                    alt=""
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  <div className="w-full h-full flex items-center justify-center text-subtle">
+                    <Play size={16} />
                   </div>
                 )}
-
-                <button
-                  onClick={toggleFullscreen}
-                  className="text-white/70 hover:text-white transition-colors ml-2"
-                >
-                  {ps.fullscreen ? <Minimize size={20} /> : <Maximize size={20} />}
-                </button>
               </div>
+              <div className="min-w-0 flex-1">
+                <div className="text-[11px] font-semibold text-accent uppercase">
+                  {nextEpisode.season !== undefined && nextEpisode.episode !== undefined
+                    ? `S${String(nextEpisode.season).padStart(2, "0")}E${String(nextEpisode.episode).padStart(2, "0")}`
+                    : "Next Item"}
+                </div>
+                <div className="text-xs font-medium text-white truncate">
+                  {nextEpisode.episodeTitle ?? nextEpisode.title}
+                </div>
+              </div>
+            </div>
+
+            {/* Action Buttons */}
+            <div className="flex items-center gap-2">
+              <button
+                onClick={() => playNextItem(nextEpisode)}
+                className="flex-1 btn-primary text-xs py-2 px-3 flex items-center justify-center gap-1.5 font-bold shadow-lg cursor-pointer"
+              >
+                <Play size={14} fill="currentColor" /> Play Now
+              </button>
+              <button
+                onClick={() => {
+                  setShowUpNext(false);
+                  hasDismissedUpNextRef.current = true;
+                }}
+                className="btn-secondary text-xs py-2 px-3 text-subtle hover:text-white cursor-pointer"
+              >
+                Dismiss
+              </button>
+            </div>
+
+            {/* Countdown progress bar */}
+            <div className="absolute bottom-0 left-0 right-0 h-1 bg-surface">
+              <div
+                className="h-full bg-accent transition-all duration-1000 ease-linear"
+                style={{ width: `${(upNextCountdown / 10) * 100}%` }}
+              />
             </div>
           </motion.div>
         )}

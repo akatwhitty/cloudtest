@@ -93,11 +93,21 @@ export async function loadSecrets(): Promise<void> {
     if (legacy.config) store.setRcloneConfigContent(legacy.config);
   }
 
+  try {
+    const kaggle = await invoke<{ username: string; key: string }>("load_kaggle_credentials");
+    if (kaggle?.username) store.setKaggleUsername(kaggle.username);
+    if (kaggle?.key) store.setKaggleKey(kaggle.key);
+  } catch {}
+
   loaded = true;
 }
 
 export async function persistApiKeys(keys: ApiKeys): Promise<void> {
   await invoke("save_api_keys", { keys });
+}
+
+export async function persistKaggleCredentials(credentials: { username: string; key: string }): Promise<void> {
+  await invoke("save_kaggle_credentials", { credentials });
 }
 
 export async function persistGoogleAccount(account: GoogleAccount | null): Promise<void> {
@@ -130,6 +140,8 @@ export function startSecretSync(): () => void {
     theporndb: useAppStore.getState().thePornDbApiKey,
     account: useAppStore.getState().googleAccount,
     config: useAppStore.getState().rcloneConfigContent,
+    kaggleUser: useAppStore.getState().kaggleUsername,
+    kaggleKey: useAppStore.getState().kaggleKey,
   };
 
   return useAppStore.subscribe((s) => {
@@ -148,6 +160,11 @@ export function startSecretSync(): () => void {
     if (s.rcloneConfigContent !== prev.config) {
       prev = { ...prev, config: s.rcloneConfigContent };
       void persistRcloneConfigContent(s.rcloneConfigContent).catch(() => {});
+    }
+
+    if (s.kaggleUsername !== prev.kaggleUser || s.kaggleKey !== prev.kaggleKey) {
+      prev = { ...prev, kaggleUser: s.kaggleUsername, kaggleKey: s.kaggleKey };
+      void persistKaggleCredentials({ username: s.kaggleUsername, key: s.kaggleKey }).catch(() => {});
     }
   });
 }

@@ -168,7 +168,7 @@ export function AddToPlaylistModal({
                 onChange={(e) => setNewPlaylistName(e.target.value)}
                 placeholder="Playlist name…"
                 autoFocus
-                className="w-full px-3 py-2 text-sm rounded-xl bg-white/5 border border-white/15 text-white placeholder-white/40 focus:outline-none focus:border-accent-primary"
+                className="w-full px-3 py-2 text-sm rounded-xl bg-panel border border-border text-white placeholder-white/40 focus:outline-none focus:border-accent-primary"
               />
 
               <div className="flex items-center gap-2">
