@@ -1,6 +1,6 @@
 # RcloneFlix: Known Bugs, Root Cause Analysis & Fix Documentation
 
-Authoritative record of identified bugs, their root causes, and resolution status for **RcloneFlix v0.5.0**.
+Authoritative record of identified bugs, their root causes, and resolution status for **RcloneFlix v0.6.35**.
 
 **Status values mean exactly what they say.** `RESOLVED` requires the fix to be present in
 committed code and verified — by `cargo check` / `tsc`, by grepping for the symbol the fix
@@ -89,6 +89,27 @@ switching, rclone bundling) that were never written, and the claims were believe
 **Resolved in v0.6.17**
 62. [Scoped Access Pass Backend Type Name Collisions & OpenDrive Remote Preservation](#62-scoped-access-pass-backend-type-name-collisions--opendrive-remote-preservation)
 63. [WebKitGTK CSP Image Redirects, Cinemeta TV Episode Thumbnails & Native Text Box Overhaul](#63-webkitgtk-csp-image-redirects-cinemeta-tv-episode-thumbnails--native-text-box-overhaul)
+
+**Resolved in v0.6.21**
+64. [TV Show "Watch Next" Sequencing, Auto-Advance Countdown, Playback Completion Navigation & Telegram-Drive WebDAV Integration](#64-tv-show-watch-next-sequencing-auto-advance-countdown-playback-completion-navigation--telegram-drive-webdav-integration)
+
+**Resolved in v0.6.25**
+65. [DirectPlay Preset Portals Restoration, Yomi Series Hierarchy & Audio Player Routing](#65-directplay-preset-portals-restoration-yomi-series-hierarchy--audio-player-routing)
+
+**Resolved in v0.6.30**
+66. [DirectPlay Portal Finalization: Retain 6 Core Portals & Prune Unwanted Sources](#66-directplay-portal-finalization-retain-6-core-portals--prune-unwanted-sources)
+
+**Resolved in v0.6.33**
+67. [AudioMiniPlayer Fatal Crash on Audiobook Play & Multi-Track Chapter Navigation](#67-audiominiplayer-fatal-crash-on-audiobook-play--multi-track-chapter-navigation)
+68. [Multi-Tier Book & Audiobook Metadata Quality & Chapter Title Overwrite Prevention](#68-multi-tier-book--audiobook-metadata-quality--chapter-title-overwrite-prevention)
+
+**Resolved in v0.6.34**
+69. [Fix Metadata Match Modal Failing to Return Search Results](#69-fix-metadata-match-modal-failing-to-return-search-results)
+
+**Resolved in v0.6.35**
+70. [Windows Background Terminal/Console Window Flashes](#70-windows-background-terminalconsole-window-flashes)
+71. [Windows Standalone VLC Player Window (Embedded HWND Binding)](#71-windows-standalone-vlc-player-window-embedded-hwnd-binding)
+72. [iHeartRadio HLS Manifest Failure & Setup Restore Remote Selection](#72-iheartradio-hls-manifest-failure--setup-restore-remote-selection)
 
 **Historical / Superseded**
 * Items 21, 22, 24 superseded by items 30 and 38.
