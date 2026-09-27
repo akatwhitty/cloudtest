@@ -917,6 +917,30 @@ switching, rclone bundling) that were never written, and the claims were believe
 * **Status:** `RESOLVED` (v0.6.33)
 
 ---
-*Document updated: 26 September 2026 — v0.6.33*
+
+### 69. Fix Metadata Match Modal Failing to Return Search Results
+* **Symptom:**
+  - In the "Fix Metadata Match" modal (`FixMatchModal.tsx`), typing any search term or opening the modal consistently returned zero results across all media types.
+* **Root Cause:**
+  1. **Tauri v2 HTTP Capability Scope Restriction:**
+     - `FixMatchModal.tsx` defined `safeFetch` to use `tauriFetch` from `@tauri-apps/plugin-http` whenever running in Tauri.
+     - In Tauri v2, `plugin-http` rejects all fetch requests unless explicitly configured with allowed origin patterns in the capability JSON.
+     - `src-tauri/capabilities/default.json` lacked wildcards for outbound URLs. All requests to Cinemeta, iTunes, OpenLibrary, TMDB, Deezer, etc., were rejected with `url not allowed on the configured scope`. The empty `try/catch` blocks silently swallowed the rejection, yielding 0 results.
+  2. **Dirty Filename Queries:**
+     - `getInitialQuery()` fell back to uncleaned raw filenames containing scene quality tags (`1080p`, `BluRay`, `x264`, `WEBRip`, `DDP5.1`, `S01E01`, etc.), causing Cinemeta's search API to return empty results.
+* **Fix:**
+  1. **Dual Fallback `safeFetch` (`FixMatchModal.tsx`):**
+     - Updated `safeFetch` to attempt direct standard `window.fetch` first (zero IPC overhead, allowed by Tauri CSP `connect-src https: http:`), automatically falling back to `tauriFetch` if CORS blocks the request.
+  2. **Configured Tauri HTTP Permission Scope (`capabilities/default.json`):**
+     - Granted `http:default` access to `*://*`, `*://*/*`, `https://*/**`, and `http://*/**`.
+  3. **Scene Tag Sanitization & Fallback Re-Query:**
+     - Refined `getInitialQuery()` to use `item.showTitle` or strip episode markers (`S\d+E\d+`) for TV shows, and strip scene tags (`1080p`, `720p`, `bluray`, `x264`, `remux`, etc.) for movies.
+     - Added automatic fallback re-search without release year if Cinemeta returns 0 results for a query containing a 4-digit year.
+     - Replaced silent `catch {}` blocks with descriptive console warnings.
+* **Status:** `RESOLVED` (v0.6.34)
+
+---
+*Document updated: 26 September 2026 — v0.6.34*
+
 
 

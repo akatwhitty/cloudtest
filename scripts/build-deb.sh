@@ -21,6 +21,7 @@ if [ -f "$OUTPUT_DEB" ]; then
   if [ -d "/mnt/chromeos/MyFiles/Downloads" ]; then
     echo "==> Copying $OUTPUT_DEB to /mnt/chromeos/MyFiles/Downloads/..."
     cp "$OUTPUT_DEB" "/mnt/chromeos/MyFiles/Downloads/rcloneflix_${VERSION}_amd64.deb"
+    cp "$OUTPUT_DEB" "/mnt/chromeos/MyFiles/Downloads/RcloneFlix_${VERSION}_amd64.deb"
   fi
   echo "==> Installing Debian package locally..."
   sudo dpkg -i "$OUTPUT_DEB" || true
