@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { Routes, Route, Navigate } from "react-router-dom";
+import { Routes, Route, Navigate, useLocation } from "react-router-dom";
+import { AnimatePresence } from "framer-motion";
+import { AudioMiniPlayer } from "./components/audioplayer/AudioMiniPlayer";
 import { useAppStore } from "./store/appStore";
 import { scanAllLibraries } from "./lib/scanner";
 import { loadSecrets, startSecretSync } from "./lib/secrets";
@@ -31,7 +33,17 @@ import { ToastContainer } from "./components/ToastContainer";
 const AUTO_SCAN_INTERVAL_MS = 6 * 60 * 60 * 1000;
 
 export default function App() {
-  const { setupComplete } = useAppStore();
+  const { setupComplete, audioState, setAudioState } = useAppStore();
+  const location = useLocation();
+
+  useEffect(() => {
+    const handler = (e: Event) => {
+      const { playlist, playlistIndex } = (e as CustomEvent).detail;
+      setAudioState({ playlist, playlistIndex, playToken: Date.now() });
+    };
+    window.addEventListener("rcloneflix:play-audio", handler);
+    return () => window.removeEventListener("rcloneflix:play-audio", handler);
+  }, [setAudioState]);
 
   // Secrets live in the Tauri store, not localStorage, so they arrive
   // asynchronously. Hold rendering until they're in — otherwise the first
@@ -124,6 +136,17 @@ export default function App() {
           <Route path="/settings" element={<SettingsPage />} />
         </Route>
       </Routes>
+      <AnimatePresence>
+        {audioState && location.pathname !== "/play/video" && (
+          <AudioMiniPlayer
+            key={audioState.playToken}
+            playlist={audioState.playlist}
+            playlistIndex={audioState.playlistIndex}
+            playToken={audioState.playToken}
+            onClose={() => setAudioState(null)}
+          />
+        )}
+      </AnimatePresence>
       <ToastContainer />
     </>
   );

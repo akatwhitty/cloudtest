@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState, useCallback, useMemo } from "react";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, useLocation } from "react-router-dom";
 import { motion } from "framer-motion";
 import {
   Play, Pause, SkipBack, SkipForward, Volume2, VolumeX,
   ChevronDown, Disc, Loader2, Download, Moon,
   BookOpen, Bookmark, BookmarkPlus, RotateCcw, RotateCw,
-  Gauge, X, Trash2, Check, Edit3,
+  Gauge, X, Trash2, Check, Edit3, Headphones,
 } from "lucide-react";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import Hls from "hls.js";
@@ -34,11 +34,35 @@ type Props = {
 
 export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playToken, onClose }: Props) {
   const navigate = useNavigate();
+  const location = useLocation();
+  const isEpubReaderActive = location.pathname === "/play/epub";
+
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
   const prefetchAudioRef = useRef<HTMLAudioElement | null>(null);
   const prefetchTrackIdRef = useRef<string | null>(null);
   const prefetchUrlRef = useRef<string | null>(null);
+
+  const lastReaderLocationRef = useRef<{
+    cfi?: string;
+    href?: string;
+    displayedPage?: number;
+    displayedTotal?: number;
+    tocIndex?: number;
+    tocTitle?: string;
+    tocCount?: number;
+  } | null>(null);
+
+  useEffect(() => {
+    const onReaderLocation = (e: Event) => {
+      const detail = (e as CustomEvent).detail;
+      if (detail) {
+        lastReaderLocationRef.current = detail;
+      }
+    };
+    window.addEventListener("rcloneflix:reader-location", onReaderLocation);
+    return () => window.removeEventListener("rcloneflix:reader-location", onReaderLocation);
+  }, []);
   const {
     rcloneConfigPath,
     libraries,
@@ -723,6 +747,77 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playTok
     }
   };
 
+  const syncPageToAudio = useCallback(() => {
+    let intraRatio = 0;
+    if (activeChapter && activeChapter.end > activeChapter.start) {
+      intraRatio = Math.max(0, Math.min(1, (currentTime - activeChapter.start) / (activeChapter.end - activeChapter.start)));
+    } else if (duration > 0) {
+      intraRatio = Math.max(0, Math.min(1, currentTime / duration));
+    }
+
+    window.dispatchEvent(
+      new CustomEvent("rcloneflix:whispersync-seek", {
+        detail: {
+          chapterIndex: activeChapterIndex >= 0 ? activeChapterIndex : currentIndex,
+          chapterTitle: activeChapter?.title || currentTrack?.title,
+          intraRatio,
+        },
+      })
+    );
+  }, [activeChapter, currentTime, duration, activeChapterIndex, currentIndex, currentTrack?.title]);
+
+  const syncAudioToPage = useCallback(() => {
+    const rLoc = lastReaderLocationRef.current;
+    if (!rLoc) return;
+
+    let targetChapter: AudioChapter | null = null;
+    let targetIndex = -1;
+
+    // 1. Try matching by tocTitle
+    if (rLoc.tocTitle && chapters.length > 0) {
+      const cleanReader = rLoc.tocTitle.toLowerCase().replace(/[^\w\s]/g, "").trim();
+      targetChapter = chapters.find((c) => {
+        const cleanCh = c.title.toLowerCase().replace(/[^\w\s]/g, "").trim();
+        return cleanCh.includes(cleanReader) || cleanReader.includes(cleanCh);
+      }) ?? null;
+    }
+
+    // 2. Try matching by tocIndex with chapters
+    if (!targetChapter && typeof rLoc.tocIndex === "number" && rLoc.tocIndex >= 0 && chapters.length > 0) {
+      if (chapters[rLoc.tocIndex]) {
+        targetChapter = chapters[rLoc.tocIndex];
+      }
+    }
+
+    // 3. Try matching by tocIndex with multi-track playlist
+    if (!targetChapter && typeof rLoc.tocIndex === "number" && rLoc.tocIndex >= 0 && playlist.length > 1) {
+      if (playlist[rLoc.tocIndex]) {
+        targetIndex = rLoc.tocIndex;
+      }
+    }
+
+    // Calculate intra-chapter ratio if available
+    let ratio = 0;
+    if (rLoc.displayedPage && rLoc.displayedTotal && rLoc.displayedTotal > 1) {
+      ratio = Math.max(0, Math.min(1, (rLoc.displayedPage - 1) / (rLoc.displayedTotal - 1)));
+    }
+
+    if (targetChapter) {
+      const chDuration = targetChapter.end > targetChapter.start ? targetChapter.end - targetChapter.start : 0;
+      const targetSeek = targetChapter.start + ratio * chDuration;
+      handleSeek(targetSeek);
+    } else if (targetIndex >= 0 && targetIndex !== currentIndex) {
+      setCurrentIndex(targetIndex);
+    } else if (duration > 0) {
+      if (typeof rLoc.tocIndex === "number" && rLoc.tocIndex >= 0 && rLoc.tocCount && rLoc.tocCount > 0) {
+        const overallRatio = (rLoc.tocIndex + ratio) / rLoc.tocCount;
+        handleSeek(Math.max(0, Math.min(duration, overallRatio * duration)));
+      } else if (rLoc.displayedPage && rLoc.displayedTotal) {
+        handleSeek(Math.max(0, Math.min(duration, ratio * duration)));
+      }
+    }
+  }, [chapters, playlist, duration, currentIndex]);
+
   const handleVolumeChange = (vol: number) => {
     setVolume(vol);
     setMuted(vol === 0);
@@ -973,22 +1068,52 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playTok
                 )}
               </button>
 
-              {matchingEbook && (
-                <button
-                  onClick={() => {
-                    navigate("/play/epub", {
-                      state: {
-                        item: matchingEbook,
-                        startPercentage: duration > 0 ? currentTime / duration : undefined,
-                      },
-                    });
-                  }}
-                  title={`Read along with "${matchingEbook.title}" (Whispersync)`}
-                  className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-accent/20 hover:bg-accent/30 text-accent font-semibold text-xs border border-accent/40 transition-all shadow-sm"
-                >
-                  <BookOpen size={13} />
-                  <span className="hidden sm:inline">Read Along</span>
-                </button>
+              {isEpubReaderActive ? (
+                <div className="flex items-center gap-1 bg-white/5 p-0.5 rounded-lg border border-accent/30">
+                  <button
+                    onClick={syncPageToAudio}
+                    title="Jump book page to current audio playback position"
+                    className="flex items-center gap-1 px-2 py-1 rounded bg-accent/20 hover:bg-accent/30 text-accent font-semibold text-xs transition-colors"
+                  >
+                    <BookOpen size={12} />
+                    <span className="hidden sm:inline">Sync Page</span>
+                  </button>
+                  <button
+                    onClick={syncAudioToPage}
+                    title="Jump audio playback to current book reading position"
+                    className="flex items-center gap-1 px-2 py-1 rounded hover:bg-white/10 text-white/80 hover:text-white font-semibold text-xs transition-colors"
+                  >
+                    <Headphones size={12} />
+                    <span className="hidden sm:inline">Sync Audio</span>
+                  </button>
+                </div>
+              ) : (
+                matchingEbook && (
+                  <button
+                    onClick={() => {
+                      let intraRatio = 0;
+                      if (activeChapter && activeChapter.end > activeChapter.start) {
+                        intraRatio = Math.max(0, Math.min(1, (currentTime - activeChapter.start) / (activeChapter.end - activeChapter.start)));
+                      } else if (duration > 0) {
+                        intraRatio = Math.max(0, Math.min(1, currentTime / duration));
+                      }
+                      navigate("/play/epub", {
+                        state: {
+                          item: matchingEbook,
+                          startChapterIndex: activeChapterIndex >= 0 ? activeChapterIndex : currentIndex,
+                          startChapterTitle: activeChapter?.title || currentTrack?.title,
+                          startPercentage: duration > 0 ? currentTime / duration : undefined,
+                          intraRatio,
+                        },
+                      });
+                    }}
+                    title={`Read along with "${matchingEbook.title}" (Whispersync)`}
+                    className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-accent/20 hover:bg-accent/30 text-accent font-semibold text-xs border border-accent/40 transition-all shadow-sm"
+                  >
+                    <BookOpen size={13} />
+                    <span className="hidden sm:inline">Read Along</span>
+                  </button>
+                )
               )}
 
               <FavoriteButton itemId={currentTrack.id} size="sm" />
@@ -1154,22 +1279,52 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playTok
                 </button>
               </div>
               <div className="flex items-center gap-1.5">
-                {matchingEbook && (
-                  <button
-                    onClick={() => {
-                      navigate("/play/epub", {
-                        state: {
-                          item: matchingEbook,
-                          startPercentage: duration > 0 ? currentTime / duration : undefined,
-                        },
-                      });
-                    }}
-                    title={`Read along with "${matchingEbook.title}" (Whispersync)`}
-                    className="px-2.5 py-1 rounded-lg bg-accent/20 hover:bg-accent/30 text-accent font-semibold text-xs border border-accent/40 transition-all flex items-center gap-1 shadow-sm"
-                  >
-                    <BookOpen size={12} />
-                    <span>Read Along</span>
-                  </button>
+                {isEpubReaderActive ? (
+                  <div className="flex items-center gap-1 bg-white/5 p-0.5 rounded-lg border border-accent/30">
+                    <button
+                      onClick={syncPageToAudio}
+                      title="Jump book page to current audio playback position"
+                      className="px-2 py-1 rounded bg-accent/20 hover:bg-accent/30 text-accent font-semibold text-xs transition-colors flex items-center gap-1"
+                    >
+                      <BookOpen size={12} />
+                      <span>Sync Page</span>
+                    </button>
+                    <button
+                      onClick={syncAudioToPage}
+                      title="Jump audio playback to current book reading position"
+                      className="px-2 py-1 rounded hover:bg-white/10 text-subtle hover:text-white font-semibold text-xs transition-colors flex items-center gap-1"
+                    >
+                      <Headphones size={12} />
+                      <span>Sync Audio</span>
+                    </button>
+                  </div>
+                ) : (
+                  matchingEbook && (
+                    <button
+                      onClick={() => {
+                        let intraRatio = 0;
+                        if (activeChapter && activeChapter.end > activeChapter.start) {
+                          intraRatio = Math.max(0, Math.min(1, (currentTime - activeChapter.start) / (activeChapter.end - activeChapter.start)));
+                        } else if (duration > 0) {
+                          intraRatio = Math.max(0, Math.min(1, currentTime / duration));
+                        }
+                        navigate("/play/epub", {
+                          state: {
+                            item: matchingEbook,
+                            startChapterIndex: activeChapterIndex >= 0 ? activeChapterIndex : currentIndex,
+                            startChapterTitle: activeChapter?.title || currentTrack?.title,
+                            startPercentage: duration > 0 ? currentTime / duration : undefined,
+                            intraRatio,
+                          },
+                        });
+                      }}
+                      title={`Read along with "${matchingEbook.title}" (Whispersync)`}
+                      className="px-2.5 py-1 rounded-lg bg-accent/20 hover:bg-accent/30 text-accent font-semibold text-xs border border-accent/40 transition-all flex items-center gap-1 shadow-sm"
+                    >
+                      <BookOpen size={12} />
+                      <span>Read Along</span>
+                    </button>
+                  )
                 )}
                 <button
                   onClick={() => setShowFixMatch(true)}

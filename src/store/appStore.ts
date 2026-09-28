@@ -294,6 +294,12 @@ type AppStore = AppConfig & {
   adultSettings: AdultSettings;
   syncState: SyncState;
   whispersyncPairs: Record<string, string>; // ebookId <-> audiobookId
+  audioState: {
+    playlist: MediaItem[];
+    playlistIndex: number;
+    playToken: number;
+  } | null;
+  setAudioState: (state: { playlist: MediaItem[]; playlistIndex: number; playToken: number } | null) => void;
 
   // Whispersync
   setWhispersyncPair: (ebookId: string, audiobookId: string) => void;
@@ -474,6 +480,8 @@ export const useAppStore = create<AppStore>()(
       galleries: {},
       audioBookmarks: {},
       whispersyncPairs: {},
+      audioState: null,
+      setAudioState: (audioState) => set({ audioState }),
       scanState: defaultScanState,
       adultSettings: defaultAdultSettings,
       syncState: { syncing: false },

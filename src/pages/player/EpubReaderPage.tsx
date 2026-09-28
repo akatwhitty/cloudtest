@@ -1,39 +1,19 @@
-import { useEffect, useRef, useState, useMemo, useCallback } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { AnimatePresence, motion } from "framer-motion";
-import {
-  ChevronLeft,
-  ChevronRight,
-  ArrowLeft,
-  Type,
-  BookOpen,
-  Loader2,
-  Headphones,
-} from "lucide-react";
-import { invoke } from "@tauri-apps/api/core";
+import { ChevronLeft, ChevronRight, ArrowLeft, Type, BookOpen, Loader2 } from "lucide-react";
+import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import type { MediaItem } from "../../store/appStore";
 import { useAppStore } from "../../store/appStore";
 import { getDownloadedFilePath } from "../../lib/downloadManager";
-import {
-  findMatchingAudiobook,
-  getCachedBookLocations,
-  saveCachedBookLocations,
-  resolveAudiobookStreamUrl,
-  getCachedAlignment,
-  buildChapterAlignment,
-  type WhispersyncAlignment,
-  type AudioChapter,
-  type EpubChapterInfo,
-} from "../../lib/whispersync";
-import { CompanionAudioBar } from "../../components/audiobooks/CompanionAudioBar";
-import { PairAudiobookModal } from "../../components/audiobooks/PairAudiobookModal";
 import ePub from "epubjs";
 
 interface EpubRendition {
-  display(cfi?: string): Promise<void>;
+  display(target?: string): Promise<void>;
   next(): Promise<void>;
   prev(): Promise<void>;
   on(event: string, cb: (...args: any[]) => void): void;
+  currentLocation(): unknown;
   themes: {
     fontSize(s: string): void;
     select(name: string): void;
@@ -46,7 +26,6 @@ interface EpubBook {
   renderTo(el: Element, options?: Record<string, unknown>): EpubRendition;
   destroy(): void;
   on(event: string, callback: (...args: any[]) => void): void;
-  ready: Promise<void>;
   loaded: {
     navigation: Promise<{
       toc: Array<{
@@ -56,27 +35,6 @@ interface EpubBook {
         subitems?: Array<{ id: string; href: string; label: string }>;
       }>;
     }>;
-  };
-  spine: {
-    get(target?: string | number): {
-      idref: string;
-      index: number;
-      href: string;
-      cfiBase: string;
-    };
-    items?: Array<{
-      idref: string;
-      index: number;
-      href: string;
-      cfiBase: string;
-    }>;
-  };
-  locations: {
-    generate(chars?: number): Promise<string[]>;
-    save(): string;
-    load(json: string): void;
-    percentageFromCfi(cfi: string): number;
-    cfiFromPercentage(percentage: number): string;
   };
 }
 
@@ -92,25 +50,18 @@ interface EpubLocation {
 export function EpubReaderPage() {
   const location = useLocation();
   const navigate = useNavigate();
-  const { item, startPercentage } = (location.state ?? {}) as {
-    item: MediaItem;
-    startPercentage?: number;
-  };
-  const {
-    rcloneConfigPath,
-    libraries,
-    updateWatchProgress,
-    watchProgress,
-    mediaItems,
-    whispersyncPairs,
-  } = useAppStore();
+  const { item, startChapterIndex, startChapterTitle, intraRatio: initialIntraRatio } =
+    (location.state ?? {}) as {
+      item: MediaItem;
+      startChapterIndex?: number;
+      startChapterTitle?: string;
+      intraRatio?: number;
+    };
+  const { rcloneConfigPath, updateWatchProgress, watchProgress, audioState } = useAppStore();
 
   const containerRef = useRef<HTMLDivElement>(null);
   const renditionRef = useRef<EpubRendition | null>(null);
-  const bookRef = useRef<EpubBook | null>(null);
-  const currentCfiRef = useRef<string | null>(null);
-  const currentPercentageRef = useRef<number>(0);
-  const epubChaptersRef = useRef<EpubChapterInfo[]>([]);
+  const tocRef = useRef<Array<{ id: string; href: string; label: string }>>([]);
 
   const [settings, setSettings] = useState<ReaderSettings>({ fontSize: 16, theme: "dark" });
   const [showSettings, setShowSettings] = useState(false);
@@ -118,22 +69,9 @@ export function EpubReaderPage() {
   const [downloading, setDownloading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  // Companion audiobook state
-  const allMediaItems = useMemo(() => Object.values(mediaItems), [mediaItems]);
-  const companionAudiobook = useMemo(
-    () => (item ? findMatchingAudiobook(item, allMediaItems, whispersyncPairs) : undefined),
-    [item, allMediaItems, whispersyncPairs]
-  );
-  const [showCompanionAudio, setShowCompanionAudio] = useState(true);
-  const [showPairModal, setShowPairModal] = useState(false);
-
-  // Alignment scan state
-  const [alignment, setAlignment] = useState<WhispersyncAlignment | null>(null);
-  const [isScanningAlignment, setIsScanningAlignment] = useState(false);
-
   const sessionId = useRef(`epub-${Date.now()}`);
 
-  // 1. Download EPUB file and initialize ePub with ArrayBuffer in memory
+  // Download EPUB file and initialize ePub with ArrayBuffer in memory
   useEffect(() => {
     if (!item) return;
 
@@ -152,41 +90,36 @@ export function EpubReaderPage() {
         if (!mounted) return;
         setDownloading(false);
 
-        const buffer = await invoke<ArrayBuffer>("read_binary_file", { filePath: localPath });
+        let arrayBuffer: ArrayBuffer | null = null;
+        try {
+          const raw = await invoke<any>("read_binary_file", { filePath: localPath });
+          if (raw instanceof ArrayBuffer) {
+            arrayBuffer = raw;
+          } else if (raw instanceof Uint8Array) {
+            arrayBuffer = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength) as ArrayBuffer;
+          } else if (Array.isArray(raw)) {
+            arrayBuffer = new Uint8Array(raw).buffer;
+          } else if (raw && typeof raw === "object" && "data" in raw && Array.isArray((raw as any).data)) {
+            arrayBuffer = new Uint8Array((raw as any).data).buffer;
+          } else if (raw && typeof raw === "object" && "body" in raw && Array.isArray((raw as any).body)) {
+            arrayBuffer = new Uint8Array((raw as any).body).buffer;
+          }
+        } catch (ipcErr) {
+          console.warn("read_binary_file IPC invoke failed, attempting asset protocol fallback:", ipcErr);
+        }
+
+        if (!arrayBuffer) {
+          const assetUrl = convertFileSrc(localPath);
+          const resp = await fetch(assetUrl);
+          if (!resp.ok) {
+            throw new Error(`Failed to read EPUB file via asset protocol: HTTP ${resp.status}`);
+          }
+          arrayBuffer = await resp.arrayBuffer();
+        }
 
         if (!mounted || !containerRef.current) return;
 
-        const book = ePub(buffer) as unknown as EpubBook;
-        bookRef.current = book;
-
-        // Parse Table of Contents when navigation is ready
-        book.loaded.navigation
-          .then((nav) => {
-            if (!nav?.toc) return;
-            const chapters: EpubChapterInfo[] = [];
-
-            const extractItems = (items: typeof nav.toc) => {
-              for (const it of items) {
-                if (!it.label?.trim()) continue;
-                const section = book.spine?.get(it.href);
-                const cfi = section?.cfiBase;
-                chapters.push({
-                  id: it.id,
-                  title: it.label.trim(),
-                  href: it.href,
-                  cfi,
-                });
-                if (it.subitems && it.subitems.length > 0) {
-                  extractItems(it.subitems);
-                }
-              }
-            };
-
-            extractItems(nav.toc);
-            epubChaptersRef.current = chapters;
-          })
-          .catch(() => {});
-
+        const book = ePub(arrayBuffer) as EpubBook;
         const rendition = book.renderTo(containerRef.current, {
           width: "100%",
           height: "100%",
@@ -209,77 +142,112 @@ export function EpubReaderPage() {
         rendition.themes.select(settings.theme);
         rendition.themes.fontSize(`${settings.fontSize}px`);
 
+        // Index TOC in background without blocking initial render
+        try {
+          const nav = await book.loaded.navigation;
+          if (nav?.toc) {
+            const flat: Array<{ id: string; href: string; label: string }> = [];
+            const flatten = (items: typeof nav.toc) => {
+              for (const it of items) {
+                if (it.label?.trim() && it.href) {
+                  flat.push({ id: it.id, href: it.href, label: it.label.trim() });
+                }
+                if (it.subitems && it.subitems.length > 0) {
+                  flatten(it.subitems);
+                }
+              }
+            };
+            flatten(nav.toc);
+            tocRef.current = flat;
+          }
+        } catch {}
+
+        let targetToDisplay: string | undefined = undefined;
+
+        if (typeof startChapterIndex === "number" && tocRef.current[startChapterIndex]) {
+          targetToDisplay = tocRef.current[startChapterIndex].href;
+        } else if (startChapterTitle && tocRef.current.length > 0) {
+          const cleanTitle = startChapterTitle.toLowerCase().replace(/[^\w\s]/g, "").trim();
+          const match = tocRef.current.find((t) => {
+            const cleanLabel = t.label.toLowerCase().replace(/[^\w\s]/g, "").trim();
+            return cleanLabel.includes(cleanTitle) || cleanTitle.includes(cleanLabel);
+          });
+          if (match) targetToDisplay = match.href;
+        }
+
         const existing = watchProgress[item.id];
-        currentCfiRef.current = existing?.cfi || null;
-        currentPercentageRef.current = existing?.percentage || 0;
+        if (!targetToDisplay && existing?.cfi) {
+          targetToDisplay = existing.cfi;
+        }
 
-        // Always display saved CFI or beginning of the book immediately!
-        await rendition.display(existing?.cfi || undefined);
-        setLoading(false);
+        try {
+          if (targetToDisplay) {
+            await rendition.display(targetToDisplay);
+          } else {
+            await rendition.display();
+          }
+        } catch (dispErr) {
+          console.warn("Failed displaying target CFI/href, falling back to start of book:", dispErr);
+          await rendition.display();
+        }
 
-        // Check if locations are already cached
-        const cachedLoc = getCachedBookLocations(item.id);
-        if (cachedLoc) {
+        if (targetToDisplay && initialIntraRatio && initialIntraRatio > 0 && initialIntraRatio < 1) {
           try {
-            book.locations.load(cachedLoc);
-            // If requested a start percentage (e.g. from Read Along), navigate immediately
-            if (startPercentage !== undefined && startPercentage > 0) {
-              const targetCfi = book.locations.cfiFromPercentage(startPercentage);
-              if (targetCfi) {
-                await rendition.display(targetCfi);
+            const loc = rendition.currentLocation() as any;
+            const total = loc?.start?.displayed?.total;
+            if (total && total > 1) {
+              const targetPage = Math.max(1, Math.min(total, Math.round(total * initialIntraRatio)));
+              for (let i = 1; i < targetPage; i++) {
+                await rendition.next();
               }
             }
-          } catch (e) {
-            console.warn("Failed loading cached locations:", e);
-          }
-        } else {
-          // Asynchronously index locations in background without blocking UI
-          setTimeout(() => {
-            if (!mounted) return;
-            book.ready
-              .then(() => book.locations.generate(2048))
-              .then(() => {
-                if (!mounted) return;
-                try {
-                  const saved = book.locations.save();
-                  saveCachedBookLocations(item.id, saved);
-                  if (startPercentage !== undefined && startPercentage > 0) {
-                    const targetCfi = book.locations.cfiFromPercentage(startPercentage);
-                    if (targetCfi && renditionRef.current) {
-                      renditionRef.current.display(targetCfi);
-                    }
-                  }
-                } catch {}
-              })
-              .catch(() => {});
-          }, 1000);
+          } catch {}
         }
+        setLoading(false);
 
         rendition.on("relocated", (loc: EpubLocation) => {
           if (loc?.start?.cfi && item) {
-            const cfi = loc.start.cfi;
-            currentCfiRef.current = cfi;
-
-            let pct = currentPercentageRef.current;
-            if (bookRef.current?.locations) {
-              try {
-                const calculated = bookRef.current.locations.percentageFromCfi(cfi);
-                if (!isNaN(calculated) && calculated >= 0) {
-                  pct = calculated;
-                  currentPercentageRef.current = pct;
-                }
-              } catch {}
-            }
-
             updateWatchProgress({
               itemId: item.id,
               position: 0,
               duration: 0,
-              cfi,
-              percentage: pct,
-              completed: pct >= 0.95,
+              cfi: loc.start.cfi,
+              completed: false,
               lastWatchedAt: Date.now(),
             });
+
+            const startLoc = loc.start as any;
+            let matchedTocIndex = -1;
+            let matchedTocTitle = "";
+            if (startLoc?.href && tocRef.current.length > 0) {
+              const baseHref = startLoc.href.split("#")[0].split("/").pop();
+              const idx = tocRef.current.findIndex((t) => {
+                const tBase = t.href.split("#")[0].split("/").pop();
+                return (
+                  tBase === baseHref ||
+                  startLoc.href.includes(t.href) ||
+                  t.href.includes(startLoc.href)
+                );
+              });
+              if (idx >= 0) {
+                matchedTocIndex = idx;
+                matchedTocTitle = tocRef.current[idx].label;
+              }
+            }
+
+            window.dispatchEvent(
+              new CustomEvent("rcloneflix:reader-location", {
+                detail: {
+                  cfi: loc.start.cfi,
+                  href: startLoc?.href,
+                  displayedPage: startLoc?.displayed?.page,
+                  displayedTotal: startLoc?.displayed?.total,
+                  tocIndex: matchedTocIndex,
+                  tocTitle: matchedTocTitle,
+                  tocCount: tocRef.current.length,
+                },
+              })
+            );
           }
         });
       } catch (e) {
@@ -302,68 +270,51 @@ export function EpubReaderPage() {
     };
   }, [item?.id]);
 
-  // 2. Alignment Scanner: probes audiobook chapters and aligns with EPUB TOC
-  const runAlignmentScan = useCallback(async () => {
-    if (!item || !companionAudiobook) return;
-    setIsScanningAlignment(true);
-
-    try {
-      const audioUrl = await resolveAudiobookStreamUrl(companionAudiobook, rcloneConfigPath, libraries);
-      let audioChapters: AudioChapter[] = [];
+  // Decoupled Whispersync seek listener
+  useEffect(() => {
+    const handler = async (e: Event) => {
+      const detail = (e as CustomEvent).detail;
+      if (!detail || !renditionRef.current) return;
 
       try {
-        audioChapters = await invoke<AudioChapter[]>("get_audio_chapters", { fileUrl: audioUrl });
+        const { chapterIndex, chapterTitle, intraRatio, targetHref } = detail;
+        let target = targetHref;
+
+        if (!target && tocRef.current.length > 0) {
+          if (typeof chapterIndex === "number" && tocRef.current[chapterIndex]) {
+            target = tocRef.current[chapterIndex].href;
+          } else if (chapterTitle) {
+            const cleanTitle = chapterTitle.toLowerCase().replace(/[^\w\s]/g, "").trim();
+            const match = tocRef.current.find((t) => {
+              const cleanLabel = t.label.toLowerCase().replace(/[^\w\s]/g, "").trim();
+              return cleanLabel.includes(cleanTitle) || cleanTitle.includes(cleanLabel);
+            });
+            if (match) target = match.href;
+          }
+        }
+
+        if (target) {
+          await renditionRef.current.display(target);
+
+          if (intraRatio && intraRatio > 0 && intraRatio < 1) {
+            const loc = renditionRef.current.currentLocation() as any;
+            const total = loc?.start?.displayed?.total;
+            if (total && total > 1) {
+              const targetPage = Math.max(1, Math.min(total, Math.round(total * intraRatio)));
+              for (let i = 1; i < targetPage; i++) {
+                await renditionRef.current.next();
+              }
+            }
+          }
+        }
       } catch (err) {
-        console.warn("Failed probing audio chapters:", err);
+        console.warn("Whispersync seek gracefully skipped on error:", err);
       }
+    };
 
-      // Populate percentage for EPUB chapters if locations exist
-      const epubChs: EpubChapterInfo[] = epubChaptersRef.current.map((ech, idx) => {
-        let pct = ech.percentage;
-        if ((pct === undefined || pct <= 0) && ech.cfi && bookRef.current?.locations) {
-          try {
-            pct = bookRef.current.locations.percentageFromCfi(ech.cfi);
-          } catch {}
-        }
-        if (pct === undefined || pct <= 0) {
-          pct = idx / Math.max(1, epubChaptersRef.current.length);
-        }
-        return { ...ech, percentage: pct };
-      });
-
-      const totalDur = companionAudiobook.duration || 0;
-      const aligned = buildChapterAlignment(
-        item.id,
-        companionAudiobook.id,
-        audioChapters,
-        epubChs,
-        totalDur
-      );
-
-      setAlignment(aligned);
-    } catch (e) {
-      console.error("Alignment scan error:", e);
-    } finally {
-      setIsScanningAlignment(false);
-    }
-  }, [item?.id, companionAudiobook?.id, rcloneConfigPath, libraries]);
-
-  // Load cached alignment or initiate background scan
-  useEffect(() => {
-    if (!item || !companionAudiobook) {
-      setAlignment(null);
-      return;
-    }
-    const cached = getCachedAlignment(item.id, companionAudiobook.id);
-    if (cached) {
-      setAlignment(cached);
-    } else {
-      const timer = setTimeout(() => {
-        runAlignmentScan();
-      }, 1500);
-      return () => clearTimeout(timer);
-    }
-  }, [item?.id, companionAudiobook?.id, runAlignmentScan]);
+    window.addEventListener("rcloneflix:whispersync-seek", handler);
+    return () => window.removeEventListener("rcloneflix:whispersync-seek", handler);
+  }, []);
 
   const changeFontSize = (delta: number) => {
     const next = Math.max(12, Math.min(28, settings.fontSize + delta));
@@ -408,42 +359,12 @@ export function EpubReaderPage() {
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
-          {companionAudiobook ? (
-            <button
-              onClick={() => setShowCompanionAudio(!showCompanionAudio)}
-              title={
-                showCompanionAudio
-                  ? "Hide companion audio player"
-                  : `Show companion audiobook ("${companionAudiobook.title}")`
-              }
-              className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition-all ${
-                showCompanionAudio
-                  ? "bg-accent/20 border-accent/40 text-accent shadow-sm"
-                  : "bg-white/5 border-white/10 text-white/70 hover:text-white"
-              }`}
-            >
-              <Headphones size={15} />
-              <span className="hidden sm:inline">Immersion Audio</span>
-            </button>
-          ) : (
-            <button
-              onClick={() => setShowPairModal(true)}
-              title="Pair an audiobook from your library for Immersion Reading"
-              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-white/60 hover:text-white text-xs font-medium transition-all"
-            >
-              <Headphones size={14} />
-              <span className="hidden sm:inline">Pair Audio</span>
-            </button>
-          )}
-
-          <button
-            onClick={() => setShowSettings(!showSettings)}
-            className="p-2 rounded-lg bg-white/5 hover:bg-white/10 text-white/80 transition-colors"
-          >
-            <Type size={18} />
-          </button>
-        </div>
+        <button
+          onClick={() => setShowSettings(!showSettings)}
+          className="p-2 rounded-lg bg-white/5 hover:bg-white/10 text-white/80 transition-colors"
+        >
+          <Type size={18} />
+        </button>
       </div>
 
       {/* Settings Modal */}
@@ -485,7 +406,10 @@ export function EpubReaderPage() {
       </AnimatePresence>
 
       {/* Main EPUB Reader View */}
-      <div className="flex-1 relative flex items-center justify-center overflow-hidden">
+      <div
+        className="flex-1 relative flex items-center justify-center overflow-hidden"
+        style={{ paddingBottom: audioState ? "72px" : "0" }}
+      >
         {downloading && (
           <div className="flex flex-col items-center gap-3">
             <Loader2 size={32} className="text-accent animate-spin" />
@@ -521,41 +445,6 @@ export function EpubReaderPage() {
           </>
         )}
       </div>
-
-      {/* Companion Audiobook Immersion Bar with Chapter Alignment */}
-      {companionAudiobook && showCompanionAudio && !downloading && !error && (
-        <CompanionAudioBar
-          audiobook={companionAudiobook}
-          initialPercentage={startPercentage ?? currentPercentageRef.current}
-          alignment={alignment}
-          onReScanAlignment={runAlignmentScan}
-          isScanningAlignment={isScanningAlignment}
-          onSyncPageToAudio={(pct, targetCfi) => {
-            if (!renditionRef.current) return;
-            if (targetCfi) {
-              renditionRef.current.display(targetCfi);
-              return;
-            }
-            try {
-              const cfi = bookRef.current?.locations?.cfiFromPercentage(pct);
-              if (cfi) renditionRef.current.display(cfi);
-            } catch (e) {
-              console.warn("Failed jumping to CFI from percentage:", e);
-            }
-          }}
-          getCurrentReaderPercentage={() => currentPercentageRef.current}
-          onClose={() => setShowCompanionAudio(false)}
-          onOpenPairModal={() => setShowPairModal(true)}
-        />
-      )}
-
-      {/* Manual Audiobook Pairing Modal */}
-      <PairAudiobookModal
-        ebook={item}
-        currentPair={companionAudiobook}
-        isOpen={showPairModal}
-        onClose={() => setShowPairModal(false)}
-      />
     </div>
   );
 }

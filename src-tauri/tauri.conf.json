@@ -28,14 +28,14 @@
     ],
     "security": {
       "csp": {
-        "default-src": "'self'",
-        "connect-src": "'self' http://127.0.0.1:* http://localhost:* http://asset.localhost asset: https: http:",
+        "default-src": "'self' ipc: asset:",
+        "connect-src": "'self' ipc: http://ipc.localhost http://ipc.localhost:* http://127.0.0.1:* http://localhost:* http://asset.localhost asset: https: http:",
         "img-src": "'self' blob: data: http://127.0.0.1:* http://localhost:* http://asset.localhost asset: https: http:",
         "media-src": "'self' blob: data: http://127.0.0.1:* http://localhost:* http://asset.localhost asset: https: http:",
         "style-src": "'self' 'unsafe-inline' https://fonts.googleapis.com",
         "font-src": "'self' https://fonts.gstatic.com",
         "script-src": "'self' 'unsafe-eval'",
-        "frame-src": "'self' https: http:"
+        "frame-src": "'self' blob: data: https: http:"
       },
       "assetProtocol": {
         "enable": true,
