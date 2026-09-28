@@ -14,6 +14,7 @@ import { MediaShelf } from "../components/library/MediaShelf";
 import { ScanBar } from "../components/common/ScanBar";
 import { scanAllLibraries } from "../lib/scanner";
 import { refreshTraktDiscovery } from "../lib/trakt";
+import { refreshSimklDiscovery } from "../lib/simkl";
 
 export function HomePage() {
   const navigate = useNavigate();
@@ -30,10 +31,15 @@ export function HomePage() {
   const inProgress = selectInProgress(mediaItems, watchProgress);
   const favoriteItems = selectFavoriteItems(mediaItems, favorites);
 
-  // Check 48-hour Trakt discovery window if enabled
+  // Check 48-hour discovery window if enabled (Simkl 100% free or Trakt)
   useEffect(() => {
     if (traktSettings?.enabled && traktSettings?.discoveryShelvesEnabled) {
-      refreshTraktDiscovery(false);
+      (async () => {
+        const ok = await refreshSimklDiscovery(false);
+        if (!ok) {
+          await refreshTraktDiscovery(false);
+        }
+      })();
     }
   }, [traktSettings?.enabled, traktSettings?.discoveryShelvesEnabled]);
 
@@ -189,7 +195,7 @@ export function HomePage() {
           );
         })}
 
-        {/* Opt-In Trakt Discovery Shelves (Strictly off by default, 0 telemetry) */}
+        {/* Opt-In Discovery Shelves (Strictly off by default, 0 telemetry) */}
         {traktSettings?.enabled && traktSettings?.discoveryShelvesEnabled && (
           <>
             {traktSettings.trendingMovies && traktSettings.trendingMovies.length > 0 && (
@@ -199,7 +205,7 @@ export function HomePage() {
                 className="mb-8"
               >
                 <MediaShelf
-                  title="Trending Movies · Trakt Discovery"
+                  title="Trending Movies · Discovery"
                   items={traktSettings.trendingMovies}
                   onItemClick={handleCardClick}
                 />
@@ -213,7 +219,7 @@ export function HomePage() {
                 className="mb-8"
               >
                 <MediaShelf
-                  title="Trending TV Shows · Trakt Discovery"
+                  title="Trending TV Shows · Discovery"
                   items={traktSettings.trendingShows}
                   onItemClick={handleCardClick}
                 />
@@ -227,7 +233,7 @@ export function HomePage() {
                 className="mb-8"
               >
                 <MediaShelf
-                  title="Anticipated Movies · Trakt Discovery"
+                  title="Anticipated Movies · Discovery"
                   items={traktSettings.anticipatedMovies}
                   onItemClick={handleCardClick}
                 />
@@ -241,7 +247,7 @@ export function HomePage() {
                 className="mb-8"
               >
                 <MediaShelf
-                  title="Anticipated TV Shows · Trakt Discovery"
+                  title="Anticipated TV Shows · Discovery"
                   items={traktSettings.anticipatedShows}
                   onItemClick={handleCardClick}
                 />

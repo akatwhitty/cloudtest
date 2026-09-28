@@ -112,40 +112,6 @@ export function SettingsPage() {
   const [savedTrakt, setSavedTrakt] = useState(false);
   const [refreshingTrakt, setRefreshingTrakt] = useState(false);
 
-  // Update checker states
-  const [checkingUpdates, setCheckingUpdates] = useState(false);
-  const [updateStatus, setUpdateStatus] = useState<{ isNewer: boolean; message: string; url?: string } | null>(null);
-
-  const handleCheckForUpdates = async () => {
-    setCheckingUpdates(true);
-    setUpdateStatus(null);
-    try {
-      const res = await fetch("https://api.github.com/repos/ashim3000/rcloneflix/releases/latest");
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json();
-      const latestTag = (data.tag_name || "").replace(/^v/, "").trim();
-      const currentVer = (version || "").replace(/^v/, "").trim();
-      if (latestTag && latestTag !== currentVer) {
-        setUpdateStatus({
-          isNewer: true,
-          message: `Update available: v${latestTag}`,
-          url: data.html_url,
-        });
-      } else {
-        setUpdateStatus({
-          isNewer: false,
-          message: "You're up to date!",
-        });
-      }
-    } catch {
-      setUpdateStatus({
-        isNewer: false,
-        message: "Could not reach GitHub releases.",
-      });
-    } finally {
-      setCheckingUpdates(false);
-    }
-  };
 
   // Telegram Drive WebDAV modal states
   const [showTelegramModal, setShowTelegramModal] = useState(false);
@@ -241,13 +207,19 @@ export function SettingsPage() {
   }, [section]);
 
   const handleSaveTraktCredentials = () => {
+    const cid = traktClientIdInput.trim();
     setTraktSettings({
-      clientId: traktClientIdInput.trim(),
+      clientId: cid,
       accessToken: traktTokenInput.trim(),
     });
     setSavedTrakt(true);
-    useToastStore.getState().addToast("Trakt credentials saved", "success");
+    useToastStore.getState().addToast("Credentials saved", "success");
     setTimeout(() => setSavedTrakt(false), 2000);
+    if (traktSettings?.enabled && traktSettings?.discoveryShelvesEnabled && cid) {
+      setTimeout(() => {
+        handleRefreshTraktDiscoveryNow();
+      }, 50);
+    }
   };
 
   const handleRefreshTraktDiscoveryNow = async () => {
@@ -532,34 +504,10 @@ export function SettingsPage() {
           </button>
         </nav>
 
-        <div className="mt-auto pt-4 border-t border-border space-y-2">
+        <div className="mt-auto pt-4 border-t border-border">
           <div className="flex items-center justify-between">
             <span className="font-mono text-xs text-subtle">RcloneFlix v{version || "—"}</span>
-            <button
-              onClick={handleCheckForUpdates}
-              disabled={checkingUpdates}
-              title="Check GitHub for latest release"
-              className="text-[11px] text-accent hover:underline flex items-center gap-1 font-body disabled:opacity-50"
-            >
-              <RefreshCw size={11} className={checkingUpdates ? "animate-spin" : ""} />
-              <span>{checkingUpdates ? "Checking…" : "Check updates"}</span>
-            </button>
           </div>
-          {updateStatus && (
-            <p className={`text-[10px] font-body ${updateStatus.isNewer ? "text-emerald-400 font-semibold" : "text-subtle"}`}>
-              {updateStatus.message}
-              {updateStatus.url && (
-                <a
-                  href={updateStatus.url}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="ml-1 text-accent underline inline-block"
-                >
-                  View
-                </a>
-              )}
-            </p>
-          )}
         </div>
       </div>
 
@@ -1772,11 +1720,17 @@ export function SettingsPage() {
                     </div>
                     <button
                       type="button"
-                      onClick={() =>
+                      onClick={() => {
+                        const nextVal = !traktSettings?.discoveryShelvesEnabled;
                         setTraktSettings({
-                          discoveryShelvesEnabled: !traktSettings?.discoveryShelvesEnabled,
-                        })
-                      }
+                          discoveryShelvesEnabled: nextVal,
+                        });
+                        if (nextVal && traktClientIdInput.trim()) {
+                          setTimeout(() => {
+                            handleRefreshTraktDiscoveryNow();
+                          }, 50);
+                        }
+                      }}
                       className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
                         traktSettings?.discoveryShelvesEnabled ? "bg-accent" : "bg-white/10"
                       }`}

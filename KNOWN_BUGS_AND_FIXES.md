@@ -1268,7 +1268,7 @@ switching, rclone bundling) that were never written, and the claims were believe
 * **Status:** `RESOLVED` (v0.6.41)
 
 ---
-*Document updated: 28 September 2026 — v0.6.41*
+*Document updated: 28 September 2026 — v0.7.0 Milestone*
 
 
 
