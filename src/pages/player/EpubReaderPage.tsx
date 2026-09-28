@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useMemo } from "react";
+import { useEffect, useRef, useState, useMemo, useCallback } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { AnimatePresence, motion } from "framer-motion";
 import {
@@ -18,6 +18,12 @@ import {
   findMatchingAudiobook,
   getCachedBookLocations,
   saveCachedBookLocations,
+  resolveAudiobookStreamUrl,
+  getCachedAlignment,
+  buildChapterAlignment,
+  type WhispersyncAlignment,
+  type AudioChapter,
+  type EpubChapterInfo,
 } from "../../lib/whispersync";
 import { CompanionAudioBar } from "../../components/audiobooks/CompanionAudioBar";
 import { PairAudiobookModal } from "../../components/audiobooks/PairAudiobookModal";
@@ -41,6 +47,30 @@ interface EpubBook {
   destroy(): void;
   on(event: string, callback: (...args: any[]) => void): void;
   ready: Promise<void>;
+  loaded: {
+    navigation: Promise<{
+      toc: Array<{
+        id: string;
+        href: string;
+        label: string;
+        subitems?: Array<{ id: string; href: string; label: string }>;
+      }>;
+    }>;
+  };
+  spine: {
+    get(target?: string | number): {
+      idref: string;
+      index: number;
+      href: string;
+      cfiBase: string;
+    };
+    items?: Array<{
+      idref: string;
+      index: number;
+      href: string;
+      cfiBase: string;
+    }>;
+  };
   locations: {
     generate(chars?: number): Promise<string[]>;
     save(): string;
@@ -68,6 +98,7 @@ export function EpubReaderPage() {
   };
   const {
     rcloneConfigPath,
+    libraries,
     updateWatchProgress,
     watchProgress,
     mediaItems,
@@ -79,6 +110,7 @@ export function EpubReaderPage() {
   const bookRef = useRef<EpubBook | null>(null);
   const currentCfiRef = useRef<string | null>(null);
   const currentPercentageRef = useRef<number>(0);
+  const epubChaptersRef = useRef<EpubChapterInfo[]>([]);
 
   const [settings, setSettings] = useState<ReaderSettings>({ fontSize: 16, theme: "dark" });
   const [showSettings, setShowSettings] = useState(false);
@@ -95,9 +127,13 @@ export function EpubReaderPage() {
   const [showCompanionAudio, setShowCompanionAudio] = useState(true);
   const [showPairModal, setShowPairModal] = useState(false);
 
+  // Alignment scan state
+  const [alignment, setAlignment] = useState<WhispersyncAlignment | null>(null);
+  const [isScanningAlignment, setIsScanningAlignment] = useState(false);
+
   const sessionId = useRef(`epub-${Date.now()}`);
 
-  // Download EPUB file and initialize ePub with ArrayBuffer in memory
+  // 1. Download EPUB file and initialize ePub with ArrayBuffer in memory
   useEffect(() => {
     if (!item) return;
 
@@ -120,8 +156,36 @@ export function EpubReaderPage() {
 
         if (!mounted || !containerRef.current) return;
 
-        const book = ePub(buffer) as EpubBook;
+        const book = ePub(buffer) as unknown as EpubBook;
         bookRef.current = book;
+
+        // Parse Table of Contents when navigation is ready
+        book.loaded.navigation
+          .then((nav) => {
+            if (!nav?.toc) return;
+            const chapters: EpubChapterInfo[] = [];
+
+            const extractItems = (items: typeof nav.toc) => {
+              for (const it of items) {
+                if (!it.label?.trim()) continue;
+                const section = book.spine?.get(it.href);
+                const cfi = section?.cfiBase;
+                chapters.push({
+                  id: it.id,
+                  title: it.label.trim(),
+                  href: it.href,
+                  cfi,
+                });
+                if (it.subitems && it.subitems.length > 0) {
+                  extractItems(it.subitems);
+                }
+              }
+            };
+
+            extractItems(nav.toc);
+            epubChaptersRef.current = chapters;
+          })
+          .catch(() => {});
 
         const rendition = book.renderTo(containerRef.current, {
           width: "100%",
@@ -237,6 +301,69 @@ export function EpubReaderPage() {
       invoke("cleanup_book_temp", { sessionId: sessionId.current }).catch(() => {});
     };
   }, [item?.id]);
+
+  // 2. Alignment Scanner: probes audiobook chapters and aligns with EPUB TOC
+  const runAlignmentScan = useCallback(async () => {
+    if (!item || !companionAudiobook) return;
+    setIsScanningAlignment(true);
+
+    try {
+      const audioUrl = await resolveAudiobookStreamUrl(companionAudiobook, rcloneConfigPath, libraries);
+      let audioChapters: AudioChapter[] = [];
+
+      try {
+        audioChapters = await invoke<AudioChapter[]>("get_audio_chapters", { fileUrl: audioUrl });
+      } catch (err) {
+        console.warn("Failed probing audio chapters:", err);
+      }
+
+      // Populate percentage for EPUB chapters if locations exist
+      const epubChs: EpubChapterInfo[] = epubChaptersRef.current.map((ech, idx) => {
+        let pct = ech.percentage;
+        if ((pct === undefined || pct <= 0) && ech.cfi && bookRef.current?.locations) {
+          try {
+            pct = bookRef.current.locations.percentageFromCfi(ech.cfi);
+          } catch {}
+        }
+        if (pct === undefined || pct <= 0) {
+          pct = idx / Math.max(1, epubChaptersRef.current.length);
+        }
+        return { ...ech, percentage: pct };
+      });
+
+      const totalDur = companionAudiobook.duration || 0;
+      const aligned = buildChapterAlignment(
+        item.id,
+        companionAudiobook.id,
+        audioChapters,
+        epubChs,
+        totalDur
+      );
+
+      setAlignment(aligned);
+    } catch (e) {
+      console.error("Alignment scan error:", e);
+    } finally {
+      setIsScanningAlignment(false);
+    }
+  }, [item?.id, companionAudiobook?.id, rcloneConfigPath, libraries]);
+
+  // Load cached alignment or initiate background scan
+  useEffect(() => {
+    if (!item || !companionAudiobook) {
+      setAlignment(null);
+      return;
+    }
+    const cached = getCachedAlignment(item.id, companionAudiobook.id);
+    if (cached) {
+      setAlignment(cached);
+    } else {
+      const timer = setTimeout(() => {
+        runAlignmentScan();
+      }, 1500);
+      return () => clearTimeout(timer);
+    }
+  }, [item?.id, companionAudiobook?.id, runAlignmentScan]);
 
   const changeFontSize = (delta: number) => {
     const next = Math.max(12, Math.min(28, settings.fontSize + delta));
@@ -395,15 +522,22 @@ export function EpubReaderPage() {
         )}
       </div>
 
-      {/* Companion Audiobook Immersion Bar */}
+      {/* Companion Audiobook Immersion Bar with Chapter Alignment */}
       {companionAudiobook && showCompanionAudio && !downloading && !error && (
         <CompanionAudioBar
           audiobook={companionAudiobook}
           initialPercentage={startPercentage ?? currentPercentageRef.current}
-          onSyncPageToAudio={(pct) => {
-            if (!bookRef.current || !renditionRef.current) return;
+          alignment={alignment}
+          onReScanAlignment={runAlignmentScan}
+          isScanningAlignment={isScanningAlignment}
+          onSyncPageToAudio={(pct, targetCfi) => {
+            if (!renditionRef.current) return;
+            if (targetCfi) {
+              renditionRef.current.display(targetCfi);
+              return;
+            }
             try {
-              const cfi = bookRef.current.locations?.cfiFromPercentage(pct);
+              const cfi = bookRef.current?.locations?.cfiFromPercentage(pct);
               if (cfi) renditionRef.current.display(cfi);
             } catch (e) {
               console.warn("Failed jumping to CFI from percentage:", e);

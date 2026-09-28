@@ -268,3 +268,346 @@ export function saveCachedBookLocations(bookId: string, locationsJson: string): 
   }
 }
 
+// ─── Structural Chapter Alignment System ─────────────────────────────────────
+
+export type AudioChapter = {
+  id: number;
+  start: number;
+  end: number;
+  title: string;
+};
+
+export type EpubChapterInfo = {
+  id?: string;
+  title: string;
+  href: string;
+  cfi?: string;
+  percentage?: number;
+};
+
+export type AlignedChapter = {
+  id: number;
+  title: string;
+  audioStartSec: number;
+  audioEndSec: number;
+  epubCfi?: string;
+  epubPercentage: number;
+  epubNextPercentage?: number;
+};
+
+export type WhispersyncAlignment = {
+  ebookId: string;
+  audiobookId: string;
+  alignedAt: number;
+  chapters: AlignedChapter[];
+};
+
+const ROMAN_TO_NUM: Record<string, string> = {
+  i: "1",
+  ii: "2",
+  iii: "3",
+  iv: "4",
+  v: "5",
+  vi: "6",
+  vii: "7",
+  viii: "8",
+  ix: "9",
+  x: "10",
+  xi: "11",
+  xii: "12",
+  xiii: "13",
+  xiv: "14",
+  xv: "15",
+  xvi: "16",
+  xvii: "17",
+  xviii: "18",
+  xix: "19",
+  xx: "20",
+  one: "1",
+  two: "2",
+  three: "3",
+  four: "4",
+  five: "5",
+  six: "6",
+  seven: "7",
+  eight: "8",
+  nine: "9",
+  ten: "10",
+};
+
+/**
+ * Normalizes chapter titles for structural matching across EPUB TOC and Audiobook markers.
+ * Standardizes Roman numerals, number words, and punctuation.
+ */
+export function normalizeChapterTitle(title: string): string {
+  if (!title) return "";
+  let t = title.toLowerCase();
+  // Strip HTML entities like &apos;
+  t = t.replace(/&[a-z0-9#]+;/gi, " ");
+  // Remove punctuation
+  t = t.replace(/[\.:,\-\(\)\[\]"'`~_]/g, " ");
+  const tokens = t.split(/\s+/).filter(Boolean);
+  const converted = tokens.map((w) => ROMAN_TO_NUM[w] || w);
+  return converted.join(" ").trim();
+}
+
+/**
+ * Extracts chapter / part number from a title if present (e.g. "Chapter 3", "Part II", "04.").
+ */
+export function extractChapterNumber(title: string): number | null {
+  if (!title) return null;
+  const norm = normalizeChapterTitle(title);
+  const match = norm.match(/\b(?:chapter|part|ch|act|book|section)\s*(\d+)\b/);
+  if (match) return parseInt(match[1], 10);
+  const leading = norm.match(/^(\d+)\b/);
+  if (leading) return parseInt(leading[1], 10);
+  return null;
+}
+
+const ALIGNMENT_CACHE_PREFIX = "rcloneflix_whispersync_align_";
+
+export function getCachedAlignment(ebookId: string, audiobookId: string): WhispersyncAlignment | null {
+  try {
+    const raw = localStorage.getItem(`${ALIGNMENT_CACHE_PREFIX}${ebookId}_${audiobookId}`);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveCachedAlignment(
+  ebookId: string,
+  audiobookId: string,
+  alignment: WhispersyncAlignment
+): void {
+  try {
+    localStorage.setItem(
+      `${ALIGNMENT_CACHE_PREFIX}${ebookId}_${audiobookId}`,
+      JSON.stringify(alignment)
+    );
+  } catch (e) {
+    console.warn("Failed saving cached alignment:", e);
+  }
+}
+
+/**
+ * Builds an alignment matrix between Audiobook chapters (ffprobe) and EPUB TOC chapters.
+ */
+export function buildChapterAlignment(
+  ebookId: string,
+  audiobookId: string,
+  audioChapters: AudioChapter[],
+  epubChapters: EpubChapterInfo[],
+  totalAudioDuration: number
+): WhispersyncAlignment {
+  const aligned: AlignedChapter[] = [];
+
+  // Case 1: Both Audiobook chapters and EPUB TOC chapters are available
+  if (audioChapters.length > 0 && epubChapters.length > 0) {
+    // Attempt title & number matching
+    let lastEpubIdx = -1;
+
+    for (let i = 0; i < audioChapters.length; i++) {
+      const ach = audioChapters[i];
+      const aNorm = normalizeChapterTitle(ach.title);
+      const aNum = extractChapterNumber(ach.title);
+
+      // Search matching EPUB chapter, prioritizing chapters after last matched index
+      let bestEpubIdx = -1;
+      let bestScore = 0.5;
+
+      for (let j = 0; j < epubChapters.length; j++) {
+        const ech = epubChapters[j];
+        const eNorm = normalizeChapterTitle(ech.title);
+        const eNum = extractChapterNumber(ech.title);
+
+        // Exact match
+        if (aNorm && eNorm && aNorm === eNorm) {
+          bestEpubIdx = j;
+          bestScore = 1.0;
+          break;
+        }
+
+        // Chapter number match
+        if (aNum !== null && eNum !== null && aNum === eNum) {
+          bestEpubIdx = j;
+          bestScore = 0.95;
+          break;
+        }
+
+        // Substring match
+        if (aNorm && eNorm && (aNorm.includes(eNorm) || eNorm.includes(aNorm))) {
+          bestEpubIdx = j;
+          bestScore = 0.8;
+          break;
+        }
+
+        // Fuzzy similarity
+        const sim = calculateTitleSimilarity(ach.title, ech.title);
+        if (sim > bestScore) {
+          bestScore = sim;
+          bestEpubIdx = j;
+        }
+      }
+
+      // If no fuzzy match, but chapter counts closely correspond, match sequentially
+      if (bestEpubIdx === -1 && audioChapters.length === epubChapters.length) {
+        bestEpubIdx = i;
+      } else if (bestEpubIdx === -1 && lastEpubIdx + 1 < epubChapters.length) {
+        bestEpubIdx = lastEpubIdx + 1;
+      }
+
+      if (bestEpubIdx !== -1) {
+        lastEpubIdx = bestEpubIdx;
+        const matchedEpub = epubChapters[bestEpubIdx];
+        const epubPct = matchedEpub.percentage ?? (bestEpubIdx / epubChapters.length);
+
+        aligned.push({
+          id: i,
+          title: ach.title || matchedEpub.title || `Chapter ${i + 1}`,
+          audioStartSec: Math.round(ach.start),
+          audioEndSec: Math.round(ach.end > ach.start ? ach.end : totalAudioDuration),
+          epubCfi: matchedEpub.cfi,
+          epubPercentage: epubPct,
+        });
+      }
+    }
+  }
+
+  // Case 2: Only EPUB TOC exists (Audiobook has no embedded chapters)
+  if (aligned.length === 0 && epubChapters.length > 0 && totalAudioDuration > 0) {
+    for (let j = 0; j < epubChapters.length; j++) {
+      const ech = epubChapters[j];
+      const startPct = ech.percentage ?? (j / epubChapters.length);
+      const nextPct =
+        j + 1 < epubChapters.length
+          ? (epubChapters[j + 1].percentage ?? ((j + 1) / epubChapters.length))
+          : 1.0;
+
+      aligned.push({
+        id: j,
+        title: ech.title || `Chapter ${j + 1}`,
+        audioStartSec: Math.round(startPct * totalAudioDuration),
+        audioEndSec: Math.round(nextPct * totalAudioDuration),
+        epubCfi: ech.cfi,
+        epubPercentage: startPct,
+        epubNextPercentage: nextPct,
+      });
+    }
+  }
+
+  // Case 3: Only Audiobook chapters exist (EPUB has no TOC)
+  if (aligned.length === 0 && audioChapters.length > 0 && totalAudioDuration > 0) {
+    for (let i = 0; i < audioChapters.length; i++) {
+      const ach = audioChapters[i];
+      const startPct = totalAudioDuration > 0 ? ach.start / totalAudioDuration : i / audioChapters.length;
+      const endPct =
+        totalAudioDuration > 0
+          ? (ach.end > ach.start ? ach.end / totalAudioDuration : (i + 1) / audioChapters.length)
+          : (i + 1) / audioChapters.length;
+
+      aligned.push({
+        id: i,
+        title: ach.title || `Chapter ${i + 1}`,
+        audioStartSec: Math.round(ach.start),
+        audioEndSec: Math.round(ach.end > ach.start ? ach.end : totalAudioDuration),
+        epubPercentage: Math.max(0, Math.min(1, startPct)),
+        epubNextPercentage: Math.max(0, Math.min(1, endPct)),
+      });
+    }
+  }
+
+  // Finalize next percentage boundaries
+  for (let k = 0; k < aligned.length; k++) {
+    if (!aligned[k].epubNextPercentage) {
+      if (k + 1 < aligned.length) {
+        aligned[k].epubNextPercentage = aligned[k + 1].epubPercentage;
+      } else {
+        aligned[k].epubNextPercentage = 1.0;
+      }
+    }
+  }
+
+  const result: WhispersyncAlignment = {
+    ebookId,
+    audiobookId,
+    alignedAt: Date.now(),
+    chapters: aligned,
+  };
+
+  saveCachedAlignment(ebookId, audiobookId, result);
+  return result;
+}
+
+/**
+ * Calculates exact EPUB target percentage and CFI from current audiobook playback time.
+ */
+export function syncAudioTimeToEpub(
+  audioSec: number,
+  alignment: WhispersyncAlignment
+): { targetPercentage: number; targetCfi?: string; activeChapter: AlignedChapter } | null {
+  if (!alignment.chapters || alignment.chapters.length === 0) return null;
+
+  let activeChapter = alignment.chapters.find(
+    (ch) => audioSec >= ch.audioStartSec && audioSec < ch.audioEndSec
+  );
+
+  if (!activeChapter) {
+    if (audioSec <= alignment.chapters[0].audioStartSec) {
+      activeChapter = alignment.chapters[0];
+    } else {
+      activeChapter = alignment.chapters[alignment.chapters.length - 1];
+    }
+  }
+
+  const chapterDur = Math.max(1, activeChapter.audioEndSec - activeChapter.audioStartSec);
+  const frac = Math.max(0, Math.min(1, (audioSec - activeChapter.audioStartSec) / chapterDur));
+
+  const epubStart = activeChapter.epubPercentage;
+  const epubEnd = activeChapter.epubNextPercentage ?? 1.0;
+  const targetPercentage = epubStart + frac * (epubEnd - epubStart);
+
+  return {
+    targetPercentage: Math.max(0, Math.min(1, targetPercentage)),
+    targetCfi: frac === 0 ? activeChapter.epubCfi : undefined,
+    activeChapter,
+  };
+}
+
+/**
+ * Calculates exact audiobook timestamp from current reader page percentage.
+ */
+export function syncEpubPercentageToAudio(
+  epubPct: number,
+  alignment: WhispersyncAlignment
+): { targetAudioSec: number; activeChapter: AlignedChapter } | null {
+  if (!alignment.chapters || alignment.chapters.length === 0) return null;
+
+  let activeChapter = alignment.chapters.find((ch) => {
+    const end = ch.epubNextPercentage ?? 1.0;
+    return epubPct >= ch.epubPercentage && epubPct <= end;
+  });
+
+  if (!activeChapter) {
+    if (epubPct <= alignment.chapters[0].epubPercentage) {
+      activeChapter = alignment.chapters[0];
+    } else {
+      activeChapter = alignment.chapters[alignment.chapters.length - 1];
+    }
+  }
+
+  const epubStart = activeChapter.epubPercentage;
+  const epubEnd = activeChapter.epubNextPercentage ?? 1.0;
+  const epubSpan = Math.max(0.0001, epubEnd - epubStart);
+  const frac = Math.max(0, Math.min(1, (epubPct - epubStart) / epubSpan));
+
+  const chapterDur = Math.max(1, activeChapter.audioEndSec - activeChapter.audioStartSec);
+  const targetAudioSec = activeChapter.audioStartSec + frac * chapterDur;
+
+  return {
+    targetAudioSec: Math.max(0, Math.round(targetAudioSec)),
+    activeChapter,
+  };
+}
+
+

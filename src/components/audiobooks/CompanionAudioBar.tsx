@@ -16,19 +16,34 @@ import {
   BookOpen,
   Link,
   Loader2,
+  Check,
+  RefreshCw,
+  SkipBack,
+  SkipForward,
+  Layers,
 } from "lucide-react";
 import type { MediaItem } from "../../store/appStore";
 import { useAppStore } from "../../store/appStore";
 import { useArtwork } from "../../lib/artwork";
-import { resolveAudiobookStreamUrl } from "../../lib/whispersync";
+import {
+  resolveAudiobookStreamUrl,
+  syncAudioTimeToEpub,
+  syncEpubPercentageToAudio,
+  type WhispersyncAlignment,
+  type AlignedChapter,
+} from "../../lib/whispersync";
+import { ChapterAlignmentModal } from "./ChapterAlignmentModal";
 
 type Props = {
   audiobook: MediaItem;
   initialPercentage?: number;
-  onSyncPageToAudio?: (percentage: number) => void;
+  onSyncPageToAudio?: (percentage: number, cfi?: string) => void;
   getCurrentReaderPercentage: () => number;
   onClose: () => void;
   onOpenPairModal?: () => void;
+  alignment: WhispersyncAlignment | null;
+  onReScanAlignment?: () => void;
+  isScanningAlignment?: boolean;
 };
 
 const SPEED_OPTIONS = [0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
@@ -53,6 +68,9 @@ export function CompanionAudioBar({
   getCurrentReaderPercentage,
   onClose,
   onOpenPairModal,
+  alignment,
+  onReScanAlignment,
+  isScanningAlignment = false,
 }: Props) {
   const { rcloneConfigPath, libraries, updateWatchProgress, watchProgress } = useAppStore();
 
@@ -70,6 +88,7 @@ export function CompanionAudioBar({
   const [showSpeedMenu, setShowSpeedMenu] = useState(false);
   const [isMinimized, setIsMinimized] = useState(false);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
+  const [showAlignmentModal, setShowAlignmentModal] = useState(false);
 
   const lastSavedTimeRef = useRef(0);
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -77,8 +96,17 @@ export function CompanionAudioBar({
   const triggerNotice = useCallback((msg: string) => {
     if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
     setSyncNotice(msg);
-    noticeTimerRef.current = setTimeout(() => setSyncNotice(null), 3000);
+    noticeTimerRef.current = setTimeout(() => setSyncNotice(null), 3500);
   }, []);
+
+  // Compute active chapter based on current playback time and alignment
+  const activeChapter = useMemo(() => {
+    if (!alignment || !alignment.chapters || alignment.chapters.length === 0) return null;
+    return (
+      alignment.chapters.find((ch) => currentTime >= ch.audioStartSec && currentTime < ch.audioEndSec) ||
+      alignment.chapters[0]
+    );
+  }, [alignment, currentTime]);
 
   // 1. Resolve audiobook stream URL
   useEffect(() => {
@@ -194,6 +222,35 @@ export function CompanionAudioBar({
     setCurrentTime(next);
   };
 
+  const skipToPrevChapter = () => {
+    if (!alignment || !alignment.chapters || alignment.chapters.length === 0 || !audioRef.current) return;
+    const currIdx = alignment.chapters.findIndex(
+      (ch) => currentTime >= ch.audioStartSec && currentTime < ch.audioEndSec
+    );
+    if (currIdx > 0) {
+      const prevCh = alignment.chapters[currIdx - 1];
+      audioRef.current.currentTime = prevCh.audioStartSec;
+      setCurrentTime(prevCh.audioStartSec);
+      triggerNotice(`Jumped to "${prevCh.title}"`);
+    } else if (currIdx === 0) {
+      audioRef.current.currentTime = alignment.chapters[0].audioStartSec;
+      setCurrentTime(alignment.chapters[0].audioStartSec);
+    }
+  };
+
+  const skipToNextChapter = () => {
+    if (!alignment || !alignment.chapters || alignment.chapters.length === 0 || !audioRef.current) return;
+    const currIdx = alignment.chapters.findIndex(
+      (ch) => currentTime >= ch.audioStartSec && currentTime < ch.audioEndSec
+    );
+    if (currIdx >= 0 && currIdx + 1 < alignment.chapters.length) {
+      const nextCh = alignment.chapters[currIdx + 1];
+      audioRef.current.currentTime = nextCh.audioStartSec;
+      setCurrentTime(nextCh.audioStartSec);
+      triggerNotice(`Jumped to "${nextCh.title}"`);
+    }
+  };
+
   const handleSeek = (e: React.ChangeEvent<HTMLInputElement>) => {
     const audio = audioRef.current;
     if (!audio) return;
@@ -216,11 +273,20 @@ export function CompanionAudioBar({
     audio.muted = next;
   };
 
-  // Sync Actions
+  // Sync Actions: Chapter-Aligned Precision
   const handleSyncPageToAudio = () => {
     const audio = audioRef.current;
     const dur = audio?.duration || duration || audiobook.duration || 0;
     if (dur <= 0 || !onSyncPageToAudio) return;
+
+    if (alignment && alignment.chapters.length > 0) {
+      const res = syncAudioTimeToEpub(currentTime, alignment);
+      if (res) {
+        onSyncPageToAudio(res.targetPercentage, res.targetCfi);
+        triggerNotice(`Synced reader to "${res.activeChapter.title}" (${Math.round(res.targetPercentage * 100)}%)`);
+        return;
+      }
+    }
 
     const pct = currentTime / dur;
     onSyncPageToAudio(pct);
@@ -234,6 +300,16 @@ export function CompanionAudioBar({
 
     const pagePct = getCurrentReaderPercentage();
     if (pagePct >= 0 && pagePct <= 1) {
+      if (alignment && alignment.chapters.length > 0) {
+        const res = syncEpubPercentageToAudio(pagePct, alignment);
+        if (res) {
+          audio.currentTime = res.targetAudioSec;
+          setCurrentTime(res.targetAudioSec);
+          triggerNotice(`Narrator set to "${res.activeChapter.title}" (${formatTime(res.targetAudioSec)})`);
+          return;
+        }
+      }
+
       const targetSec = Math.round(pagePct * dur);
       audio.currentTime = targetSec;
       setCurrentTime(targetSec);
@@ -268,13 +344,35 @@ export function CompanionAudioBar({
             initial={{ opacity: 0, y: 10, scale: 0.95 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: 10, scale: 0.95 }}
-            className="fixed bottom-24 left-1/2 -translate-x-1/2 z-40 px-4 py-2 rounded-xl bg-accent text-void font-semibold text-xs shadow-xl flex items-center gap-2 pointer-events-none"
+            className="fixed bottom-28 left-1/2 -translate-x-1/2 z-40 px-4 py-2 rounded-xl bg-accent text-void font-semibold text-xs shadow-xl flex items-center gap-2 pointer-events-none"
           >
             <ArrowRightLeft size={14} />
             <span>{syncNotice}</span>
           </motion.div>
         )}
       </AnimatePresence>
+
+      {/* Chapter Alignment Modal */}
+      <ChapterAlignmentModal
+        isOpen={showAlignmentModal}
+        onClose={() => setShowAlignmentModal(false)}
+        alignment={alignment}
+        onReScan={() => {
+          onReScanAlignment?.();
+        }}
+        isScanning={isScanningAlignment}
+        onJumpToChapter={(ch) => {
+          if (audioRef.current) {
+            audioRef.current.currentTime = ch.audioStartSec;
+            setCurrentTime(ch.audioStartSec);
+          }
+          if (onSyncPageToAudio) {
+            onSyncPageToAudio(ch.epubPercentage, ch.epubCfi);
+          }
+          setShowAlignmentModal(false);
+          triggerNotice(`Jumped to "${ch.title}"`);
+        }}
+      />
 
       {/* Minimized Capsule Bar */}
       {isMinimized ? (
@@ -335,11 +433,34 @@ export function CompanionAudioBar({
                 <div className="absolute inset-0 bg-gradient-to-t from-black/50 to-transparent" />
               </div>
               <div className="min-w-0">
-                <div className="flex items-center gap-1.5">
+                <div className="flex items-center gap-1.5 flex-wrap">
                   <span className="text-[10px] font-semibold uppercase tracking-wider text-accent flex items-center gap-1">
                     <Headphones size={10} />
                     Immersion Audio
                   </span>
+
+                  {/* Alignment Status Badge */}
+                  {alignment && alignment.chapters.length > 0 ? (
+                    <button
+                      onClick={() => setShowAlignmentModal(true)}
+                      title="Click to view chapter alignment map"
+                      className="flex items-center gap-1 px-1.5 py-0.2 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[10px] font-semibold hover:bg-emerald-500/30 transition-all"
+                    >
+                      <Check size={10} />
+                      <span>{alignment.chapters.length} Chs Aligned</span>
+                    </button>
+                  ) : (
+                    <button
+                      onClick={onReScanAlignment}
+                      disabled={isScanningAlignment}
+                      title="Scan and align audiobook chapters to EPUB Table of Contents"
+                      className="flex items-center gap-1 px-1.5 py-0.2 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 text-[10px] font-semibold hover:bg-amber-500/30 transition-all disabled:opacity-50"
+                    >
+                      <RefreshCw size={9} className={isScanningAlignment ? "animate-spin" : ""} />
+                      <span>{isScanningAlignment ? "Aligning…" : "Align Chapters"}</span>
+                    </button>
+                  )}
+
                   {onOpenPairModal && (
                     <button
                       onClick={onOpenPairModal}
@@ -351,9 +472,20 @@ export function CompanionAudioBar({
                     </button>
                   )}
                 </div>
-                <h4 className="text-xs font-semibold truncate text-white max-w-xs sm:max-w-md">
-                  {audiobook.title}
-                </h4>
+
+                {/* Chapter Title or Audiobook Title */}
+                <div className="flex items-center gap-1.5 mt-0.5 min-w-0">
+                  {activeChapter ? (
+                    <p className="text-xs font-semibold text-white truncate max-w-xs sm:max-w-md">
+                      <span className="text-accent mr-1">📖</span>
+                      {activeChapter.title}
+                    </p>
+                  ) : (
+                    <h4 className="text-xs font-semibold truncate text-white max-w-xs sm:max-w-md">
+                      {audiobook.title}
+                    </h4>
+                  )}
+                </div>
               </div>
             </div>
 
@@ -446,8 +578,18 @@ export function CompanionAudioBar({
               </AnimatePresence>
             </div>
 
-            {/* Core Playback Controls */}
-            <div className="flex items-center gap-3">
+            {/* Core Playback Controls (with Chapter Skip) */}
+            <div className="flex items-center gap-2 sm:gap-3">
+              {alignment && alignment.chapters.length > 1 && (
+                <button
+                  onClick={skipToPrevChapter}
+                  title="Previous Chapter"
+                  className="p-1.5 rounded-full hover:bg-white/10 text-white/60 hover:text-white transition-colors"
+                >
+                  <SkipBack size={15} />
+                </button>
+              )}
+
               <button
                 onClick={() => skipSeconds(-15)}
                 title="Rewind 15 seconds"
@@ -471,10 +613,30 @@ export function CompanionAudioBar({
               >
                 <RotateCw size={16} />
               </button>
+
+              {alignment && alignment.chapters.length > 1 && (
+                <button
+                  onClick={skipToNextChapter}
+                  title="Next Chapter"
+                  className="p-1.5 rounded-full hover:bg-white/10 text-white/60 hover:text-white transition-colors"
+                >
+                  <SkipForward size={15} />
+                </button>
+              )}
             </div>
 
-            {/* Mute Toggle */}
-            <div className="flex items-center gap-2">
+            {/* View Alignment / Mute */}
+            <div className="flex items-center gap-1.5">
+              {alignment && alignment.chapters.length > 0 && (
+                <button
+                  onClick={() => setShowAlignmentModal(true)}
+                  title="View Chapter Alignment Map"
+                  className="p-1.5 rounded-lg hover:bg-white/10 text-white/60 hover:text-white transition-colors"
+                >
+                  <Layers size={15} />
+                </button>
+              )}
+
               <button
                 onClick={toggleMute}
                 className="p-1.5 rounded-lg hover:bg-white/10 text-white/60 hover:text-white transition-colors"

@@ -130,6 +130,9 @@ switching, rclone bundling) that were never written, and the claims were believe
 **Resolved in v0.6.40**
 81. [Decoupled Whispersync & Immersion Reading Architecture (Non-blocking Cached Locations & Isolated Companion Bar)](#81-decoupled-whispersync--immersion-reading-architecture-non-blocking-cached-locations--isolated-companion-bar)
 
+**Resolved in v0.6.41**
+82. [Whispersync Chapter-Level Structural Scan & Intra-Chapter Progress Alignment Engine](#82-whispersync-chapter-level-structural-scan--intra-chapter-progress-alignment-engine)
+
 **Historical / Superseded**
 * Items 21, 22, 24 superseded by items 30 and 38.
 * Item 23 (OAuth State Parameter) remains open in legacy `google.rs` but is uncalled since sync switched to rclone.
@@ -1238,7 +1241,34 @@ switching, rclone bundling) that were never written, and the claims were believe
 * **Status:** `RESOLVED` (v0.6.40)
 
 ---
-*Document updated: 28 September 2026 — v0.6.40*
+
+### 82. Whispersync Chapter-Level Structural Scan & Intra-Chapter Progress Alignment Engine
+* **Symptom:**
+  - In real-world immersion reading, the naive global linear percentage sync (`currentTime / duration` mapped to `book.locations.cfiFromPercentage(pct)`) fails to sync readers to the correct page, often landing readers several chapters ahead or behind the audiobook narration.
+  - Multi-part or single-track audiobooks without embedded track durations caused position drift, or reset playback progress entirely.
+* **Root Cause:**
+  - Commercial EPUB publications contain significant front matter (half-title, title page, copyright notice, dedication, epigraph, foreword, preface, table of contents) spanning 10–40 pages, as well as extensive back matter (acknowledgments, appendices, endnotes, index, bibliography, author biography) spanning 50–150 pages.
+  - In contrast, unabridged audiobooks omit almost all front and back matter (starting narration directly at the Introduction or Chapter 1, and ending immediately after the Epilogue).
+  - Consequently, a linear mathematical percentage across the raw file length produces a severe structural skew that shifts book location by entire chapters (e.g. 20% audiobook progress mapping to 12% in the EPUB).
+* **Fix:**
+  1. **Chapter Alignment Engine (`whispersync.ts`):**
+     - Implemented `normalizeChapterTitle` to eliminate punctuation, common prefixes (`Chapter`, `Ch.`, `Part`, `Section`), HTML entities, Roman numerals (`I`..`XX`), and English number words (`One`..`Twenty`).
+     - Added fuzzy title similarity scoring and Roman/Arabic chapter number extraction (`extractChapterNumber`, `calculateTitleSimilarity`).
+     - Implemented `buildChapterAlignment` with greedy title matching and sequential alignment fallbacks to map each Audio Chapter ($[T_{\text{start}}, T_{\text{end}}]$) to its exact EPUB Table of Contents counterpart ($[P_{\text{start}}, P_{\text{end}}]$).
+     - Built `syncAudioTimeToEpub` and `syncEpubPercentageToAudio`: progress within any chapter is computed exclusively as an intra-chapter ratio ($(\text{time} - T_{\text{start}}) / (T_{\text{end}} - T_{\text{start}})$), completely neutralizing front-matter and back-matter drift.
+     - Added local persistence caching via `getCachedAlignment` and `saveCachedAlignment`.
+  2. **TOC & Chapter Probing Integration (`EpubReaderPage.tsx`):**
+     - Extracts EPUB Table of Contents recursively on book navigation ready and maps each item to spine section CFIs and locations percentages.
+     - Probes audiobook chapters via native `get_audio_chapters` (`ffprobe`) and triggers automatic structural alignment scan.
+  3. **Companion Audio Bar Chapter Awareness (`CompanionAudioBar.tsx`):**
+     - Displays the currently playing chapter title, alignment status badge (`✓ N Chs Aligned` / `Align Chapters`), and chapter skip buttons.
+     - Bidirectional sync buttons ("Sync Page to Audio" and "Sync Audio to Page") use chapter-level interpolation.
+  4. **Alignment Inspector Modal (`ChapterAlignmentModal.tsx`):**
+     - Added interactive modal displaying the full alignment matrix with chapter titles, audio timestamps, EPUB percentages, and instant jump testing buttons.
+* **Status:** `RESOLVED` (v0.6.41)
+
+---
+*Document updated: 28 September 2026 — v0.6.41*
 
 
 
