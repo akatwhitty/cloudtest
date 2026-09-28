@@ -127,6 +127,9 @@ switching, rclone bundling) that were never written, and the claims were believe
 **Resolved in v0.6.39**
 80. [Windows WebView2 & Linux WebKitGTK IPC Breakdown ("missing Origin header" & Empty Libraries)](#80-windows-webview2--linux-webkitgtk-ipc-breakdown-missing-origin-header--empty-libraries)
 
+**Resolved in v0.6.40**
+81. [Decoupled Whispersync & Immersion Reading Architecture (Non-blocking Cached Locations & Isolated Companion Bar)](#81-decoupled-whispersync--immersion-reading-architecture-non-blocking-cached-locations--isolated-companion-bar)
+
 **Historical / Superseded**
 * Items 21, 22, 24 superseded by items 30 and 38.
 * Item 23 (OAuth State Parameter) remains open in legacy `google.rs` but is uncalled since sync switched to rclone.
@@ -1213,7 +1216,30 @@ switching, rclone bundling) that were never written, and the claims were believe
 * **Status:** `RESOLVED` (v0.6.39)
 
 ---
-*Document updated: 27 September 2026 — v0.6.39*
+
+### 81. Decoupled Whispersync & Immersion Reading Architecture (Non-blocking Cached Locations & Isolated Companion Bar)
+* **Symptom:**
+  - Prior attempts to integrate Whispersync and immersion reading broke the entire application on Windows (missing Origin header IPC rejection), froze WebKitGTK on Linux for 30+ seconds during EPUB loading, and rendered blank reader containers due to DOM thrashing.
+* **Root Cause:**
+  1. Synchronous location generation `book.locations.generate(1024)` executed on the single JS thread before initial rendering, blocking `rendition.display()`.
+  2. Embedding audio state and real-time playback controls directly inside `EpubReaderPage.tsx` caused component re-render loops (4x per second) that disrupted the `epubjs` iframe DOM container layout.
+  3. Attempting to bypass video CORS with webview security flags corrupted Tauri's IPC router.
+* **Fix:**
+  1. **Non-blocking & Cached Location Indexing (`whispersync.ts` & `EpubReaderPage.tsx`):**
+     - Initial book rendering (`rendition.display()`) is always executed immediately without waiting for locations.
+     - Location indexing runs asynchronously in a detached background promise with lightweight chunking (2048 chars) and caches the serialized location array to `localStorage` (`getCachedBookLocations` / `saveCachedBookLocations`) so books only generate locations once.
+  2. **Decoupled Companion Audio Component (`CompanionAudioBar.tsx`):**
+     - Isolated all audio streaming, state management (`currentTime`, `duration`, `playing`, `volume`, `speed`), scrubber sliders, and skip controls into an independent child component.
+     - `EpubReaderPage` never re-renders on audio playback ticks, keeping the EPUB iframe container 100% stable and isolated.
+     - Added bidirectional sync actions: "Sync Page to Audio" (jumps reader to narrator position) and "Sync Audio to Page" (seeks narrator to current reader page).
+     - Added collapsible mini-capsule mode and close controls.
+  3. **Audiobook Pairing Modal (`PairAudiobookModal.tsx`):**
+     - Added interactive modal allowing users to search, pair, switch, or unpair any audiobook counterpart from their library.
+* **Status:** `RESOLVED` (v0.6.40)
+
+---
+*Document updated: 28 September 2026 — v0.6.40*
+
 
 
 

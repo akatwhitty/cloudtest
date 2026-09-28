@@ -1,6 +1,6 @@
 [package]
 name = "rcloneflix"
-version = "0.6.39"
+version = "0.6.40"
 description = "RcloneFlix - Stream media from rclone remotes"
 authors = ["RcloneFlix"]
 edition = "2021"

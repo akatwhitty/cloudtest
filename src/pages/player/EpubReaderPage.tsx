@@ -1,11 +1,26 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useMemo } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { AnimatePresence, motion } from "framer-motion";
-import { ChevronLeft, ChevronRight, ArrowLeft, Type, BookOpen, Loader2 } from "lucide-react";
+import {
+  ChevronLeft,
+  ChevronRight,
+  ArrowLeft,
+  Type,
+  BookOpen,
+  Loader2,
+  Headphones,
+} from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import type { MediaItem } from "../../store/appStore";
 import { useAppStore } from "../../store/appStore";
 import { getDownloadedFilePath } from "../../lib/downloadManager";
+import {
+  findMatchingAudiobook,
+  getCachedBookLocations,
+  saveCachedBookLocations,
+} from "../../lib/whispersync";
+import { CompanionAudioBar } from "../../components/audiobooks/CompanionAudioBar";
+import { PairAudiobookModal } from "../../components/audiobooks/PairAudiobookModal";
 import ePub from "epubjs";
 
 interface EpubRendition {
@@ -25,6 +40,14 @@ interface EpubBook {
   renderTo(el: Element, options?: Record<string, unknown>): EpubRendition;
   destroy(): void;
   on(event: string, callback: (...args: any[]) => void): void;
+  ready: Promise<void>;
+  locations: {
+    generate(chars?: number): Promise<string[]>;
+    save(): string;
+    load(json: string): void;
+    percentageFromCfi(cfi: string): number;
+    cfiFromPercentage(percentage: number): string;
+  };
 }
 
 type ReaderSettings = {
@@ -39,17 +62,38 @@ interface EpubLocation {
 export function EpubReaderPage() {
   const location = useLocation();
   const navigate = useNavigate();
-  const { item } = (location.state ?? {}) as { item: MediaItem };
-  const { rcloneConfigPath, updateWatchProgress, watchProgress } = useAppStore();
+  const { item, startPercentage } = (location.state ?? {}) as {
+    item: MediaItem;
+    startPercentage?: number;
+  };
+  const {
+    rcloneConfigPath,
+    updateWatchProgress,
+    watchProgress,
+    mediaItems,
+    whispersyncPairs,
+  } = useAppStore();
 
   const containerRef = useRef<HTMLDivElement>(null);
   const renditionRef = useRef<EpubRendition | null>(null);
+  const bookRef = useRef<EpubBook | null>(null);
+  const currentCfiRef = useRef<string | null>(null);
+  const currentPercentageRef = useRef<number>(0);
 
   const [settings, setSettings] = useState<ReaderSettings>({ fontSize: 16, theme: "dark" });
   const [showSettings, setShowSettings] = useState(false);
   const [loading, setLoading] = useState(true);
   const [downloading, setDownloading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
+  // Companion audiobook state
+  const allMediaItems = useMemo(() => Object.values(mediaItems), [mediaItems]);
+  const companionAudiobook = useMemo(
+    () => (item ? findMatchingAudiobook(item, allMediaItems, whispersyncPairs) : undefined),
+    [item, allMediaItems, whispersyncPairs]
+  );
+  const [showCompanionAudio, setShowCompanionAudio] = useState(true);
+  const [showPairModal, setShowPairModal] = useState(false);
 
   const sessionId = useRef(`epub-${Date.now()}`);
 
@@ -77,6 +121,8 @@ export function EpubReaderPage() {
         if (!mounted || !containerRef.current) return;
 
         const book = ePub(buffer) as EpubBook;
+        bookRef.current = book;
+
         const rendition = book.renderTo(containerRef.current, {
           width: "100%",
           height: "100%",
@@ -87,30 +133,87 @@ export function EpubReaderPage() {
 
         // Register themes
         rendition.themes.register("dark", {
-          "body": { background: "#080A0F", color: "#C8D0DC" },
-          "p": { "line-height": "1.8" },
+          body: { background: "#080A0F", color: "#C8D0DC" },
+          p: { "line-height": "1.8" },
         });
         rendition.themes.register("sepia", {
-          "body": { background: "#F4ECD8", color: "#3B2D1A" },
+          body: { background: "#F4ECD8", color: "#3B2D1A" },
         });
         rendition.themes.register("light", {
-          "body": { background: "#FFFFFF", color: "#1A1A2E" },
+          body: { background: "#FFFFFF", color: "#1A1A2E" },
         });
         rendition.themes.select(settings.theme);
         rendition.themes.fontSize(`${settings.fontSize}px`);
 
         const existing = watchProgress[item.id];
-        await rendition.display(existing?.cfi);
+        currentCfiRef.current = existing?.cfi || null;
+        currentPercentageRef.current = existing?.percentage || 0;
+
+        // Always display saved CFI or beginning of the book immediately!
+        await rendition.display(existing?.cfi || undefined);
         setLoading(false);
+
+        // Check if locations are already cached
+        const cachedLoc = getCachedBookLocations(item.id);
+        if (cachedLoc) {
+          try {
+            book.locations.load(cachedLoc);
+            // If requested a start percentage (e.g. from Read Along), navigate immediately
+            if (startPercentage !== undefined && startPercentage > 0) {
+              const targetCfi = book.locations.cfiFromPercentage(startPercentage);
+              if (targetCfi) {
+                await rendition.display(targetCfi);
+              }
+            }
+          } catch (e) {
+            console.warn("Failed loading cached locations:", e);
+          }
+        } else {
+          // Asynchronously index locations in background without blocking UI
+          setTimeout(() => {
+            if (!mounted) return;
+            book.ready
+              .then(() => book.locations.generate(2048))
+              .then(() => {
+                if (!mounted) return;
+                try {
+                  const saved = book.locations.save();
+                  saveCachedBookLocations(item.id, saved);
+                  if (startPercentage !== undefined && startPercentage > 0) {
+                    const targetCfi = book.locations.cfiFromPercentage(startPercentage);
+                    if (targetCfi && renditionRef.current) {
+                      renditionRef.current.display(targetCfi);
+                    }
+                  }
+                } catch {}
+              })
+              .catch(() => {});
+          }, 1000);
+        }
 
         rendition.on("relocated", (loc: EpubLocation) => {
           if (loc?.start?.cfi && item) {
+            const cfi = loc.start.cfi;
+            currentCfiRef.current = cfi;
+
+            let pct = currentPercentageRef.current;
+            if (bookRef.current?.locations) {
+              try {
+                const calculated = bookRef.current.locations.percentageFromCfi(cfi);
+                if (!isNaN(calculated) && calculated >= 0) {
+                  pct = calculated;
+                  currentPercentageRef.current = pct;
+                }
+              } catch {}
+            }
+
             updateWatchProgress({
               itemId: item.id,
               position: 0,
               duration: 0,
-              cfi: loc.start.cfi,
-              completed: false,
+              cfi,
+              percentage: pct,
+              completed: pct >= 0.95,
               lastWatchedAt: Date.now(),
             });
           }
@@ -127,7 +230,9 @@ export function EpubReaderPage() {
     return () => {
       mounted = false;
       if (renditionRef.current) {
-        try { renditionRef.current.destroy(); } catch {}
+        try {
+          renditionRef.current.destroy();
+        } catch {}
       }
       invoke("cleanup_book_temp", { sessionId: sessionId.current }).catch(() => {});
     };
@@ -176,12 +281,42 @@ export function EpubReaderPage() {
           </div>
         </div>
 
-        <button
-          onClick={() => setShowSettings(!showSettings)}
-          className="p-2 rounded-lg bg-white/5 hover:bg-white/10 text-white/80 transition-colors"
-        >
-          <Type size={18} />
-        </button>
+        <div className="flex items-center gap-2">
+          {companionAudiobook ? (
+            <button
+              onClick={() => setShowCompanionAudio(!showCompanionAudio)}
+              title={
+                showCompanionAudio
+                  ? "Hide companion audio player"
+                  : `Show companion audiobook ("${companionAudiobook.title}")`
+              }
+              className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition-all ${
+                showCompanionAudio
+                  ? "bg-accent/20 border-accent/40 text-accent shadow-sm"
+                  : "bg-white/5 border-white/10 text-white/70 hover:text-white"
+              }`}
+            >
+              <Headphones size={15} />
+              <span className="hidden sm:inline">Immersion Audio</span>
+            </button>
+          ) : (
+            <button
+              onClick={() => setShowPairModal(true)}
+              title="Pair an audiobook from your library for Immersion Reading"
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-white/60 hover:text-white text-xs font-medium transition-all"
+            >
+              <Headphones size={14} />
+              <span className="hidden sm:inline">Pair Audio</span>
+            </button>
+          )}
+
+          <button
+            onClick={() => setShowSettings(!showSettings)}
+            className="p-2 rounded-lg bg-white/5 hover:bg-white/10 text-white/80 transition-colors"
+          >
+            <Type size={18} />
+          </button>
+        </div>
       </div>
 
       {/* Settings Modal */}
@@ -259,6 +394,34 @@ export function EpubReaderPage() {
           </>
         )}
       </div>
+
+      {/* Companion Audiobook Immersion Bar */}
+      {companionAudiobook && showCompanionAudio && !downloading && !error && (
+        <CompanionAudioBar
+          audiobook={companionAudiobook}
+          initialPercentage={startPercentage ?? currentPercentageRef.current}
+          onSyncPageToAudio={(pct) => {
+            if (!bookRef.current || !renditionRef.current) return;
+            try {
+              const cfi = bookRef.current.locations?.cfiFromPercentage(pct);
+              if (cfi) renditionRef.current.display(cfi);
+            } catch (e) {
+              console.warn("Failed jumping to CFI from percentage:", e);
+            }
+          }}
+          getCurrentReaderPercentage={() => currentPercentageRef.current}
+          onClose={() => setShowCompanionAudio(false)}
+          onOpenPairModal={() => setShowPairModal(true)}
+        />
+      )}
+
+      {/* Manual Audiobook Pairing Modal */}
+      <PairAudiobookModal
+        ebook={item}
+        currentPair={companionAudiobook}
+        isOpen={showPairModal}
+        onClose={() => setShowPairModal(false)}
+      />
     </div>
   );
 }

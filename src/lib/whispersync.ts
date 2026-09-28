@@ -243,3 +243,28 @@ export async function resolveAudiobookStreamUrl(
 
   return res.file_url;
 }
+
+const LOCATION_CACHE_PREFIX = "rcloneflix_epub_locations_";
+
+/**
+ * Retrieves serialized EPUB locations from local cache for instant CFI <-> percentage translation.
+ */
+export function getCachedBookLocations(bookId: string): string | null {
+  try {
+    return localStorage.getItem(`${LOCATION_CACHE_PREFIX}${bookId}`);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Saves serialized EPUB locations to local cache.
+ */
+export function saveCachedBookLocations(bookId: string, locationsJson: string): void {
+  try {
+    localStorage.setItem(`${LOCATION_CACHE_PREFIX}${bookId}`, locationsJson);
+  } catch (e) {
+    console.warn("Failed caching EPUB locations to localStorage:", e);
+  }
+}
+
