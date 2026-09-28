@@ -465,7 +465,7 @@ async function resolve(anilistId, episode) {
   const hash = crypto.createHash("sha256").update(anilistId + _SALT).digest();
   const key = new Uint8Array(hash);
 
-  const cachePath = "/tmp/cinextream_decrypt.wasm";
+  const cachePath = require("path").join(require("os").tmpdir(), "cinextream_decrypt.wasm");
   let wasmBuf;
   if (fs.existsSync(cachePath) && fs.statSync(cachePath).size > 10000) {
     wasmBuf = fs.readFileSync(cachePath);
@@ -558,6 +558,73 @@ resolve(id, ep).catch(err => {
     Err("No stream_url in CineXtream response".to_string())
 }
 
+/// Fetches the raw CineXtream encrypted payload and decrypt.wasm bytes so the frontend
+/// can decrypt in-browser via WebAssembly without requiring a local Node.js binary.
+#[tauri::command]
+pub async fn get_cinextream_payload(anilist_id: String, episode: String) -> Result<serde_json::Value, String> {
+    let client = build_client()?;
+
+    // 1. Try English Dub first
+    let mut category_used = "dub";
+    let mut api_url = format!("https://cinextream.cc/api/anime-stream?anilistId={}&episode={}&category=dub", anilist_id, episode);
+    let mut referer = format!("https://cinextream.cc/api/embed/anime/dub/{}/{}", anilist_id, episode);
+
+    let resp = client.get(&api_url).header("Referer", &referer).send().await;
+    let mut json_val: Option<serde_json::Value> = None;
+    if let Ok(r) = resp {
+        if let Ok(t) = r.text().await {
+            if let Ok(j) = serde_json::from_str::<serde_json::Value>(&t) {
+                if j.get("enc").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false) {
+                    json_val = Some(j);
+                }
+            }
+        }
+    }
+
+    // 2. Fallback to Subtitles if Dub is unavailable
+    if json_val.is_none() {
+        category_used = "sub";
+        api_url = format!("https://cinextream.cc/api/anime-stream?anilistId={}&episode={}&category=sub", anilist_id, episode);
+        referer = format!("https://cinextream.cc/api/embed/anime/sub/{}/{}", anilist_id, episode);
+        let resp_sub = client.get(&api_url).header("Referer", &referer).send().await;
+        if let Ok(r) = resp_sub {
+            if let Ok(t) = r.text().await {
+                if let Ok(j) = serde_json::from_str::<serde_json::Value>(&t) {
+                    if j.get("enc").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false) {
+                        json_val = Some(j);
+                    }
+                }
+            }
+        }
+    }
+
+    let payload = json_val.ok_or_else(|| "No encrypted stream payload returned from CineXtream for dub or sub".to_string())?;
+    let enc_str = payload["enc"].as_str().ok_or_else(|| "Missing enc in CineXtream response".to_string())?;
+
+    // 3. Fetch decrypt.wasm bytes (cached in temp dir)
+    let temp_wasm = std::env::temp_dir().join("cinextream_decrypt.wasm");
+    let wasm_bytes = if temp_wasm.exists() && std::fs::metadata(&temp_wasm).map(|m| m.len() > 10000).unwrap_or(false) {
+        std::fs::read(&temp_wasm).map_err(|e| format!("Failed reading cached wasm: {}", e))?
+    } else {
+        let wasm_resp = client.get("https://cinextream.cc/decrypt.wasm").send().await
+            .map_err(|e| format!("Failed to download decrypt.wasm: {}", e))?;
+        let bytes = wasm_resp.bytes().await.map_err(|e| format!("Failed reading wasm bytes: {}", e))?;
+        let _ = std::fs::write(&temp_wasm, &bytes);
+        bytes.to_vec()
+    };
+
+    use base64::Engine;
+    let wasm_base64 = base64::engine::general_purpose::STANDARD.encode(&wasm_bytes);
+
+    Ok(serde_json::json!({
+        "enc": enc_str,
+        "wasm_base64": wasm_base64,
+        "category": category_used,
+        "anilist_id": anilist_id,
+        "episode": episode
+    }))
+}
+
 /// Yomi.to Anime Watch URL Extractor:
 /// Resolves /watch/{slug}-{anilist_id}/{episode} via CineXtream HLS resolver (with 4Animo fallback) to get direct master.m3u8 playlist.
 async fn extract_yomi(url: &str, _client: &reqwest::Client) -> Result<WebStreamInfo, String> {
@@ -601,10 +668,25 @@ async fn extract_yomi(url: &str, _client: &reqwest::Client) -> Result<WebStreamI
         });
     }
 
-    Err(format!(
-        "Stream unavailable: Episode {} of '{}' is not currently hosted on video servers.",
-        ep, clean_title
-    ))
+    // 2. Fallback when local Node.js is unavailable (e.g. standard Windows installations):
+    // Delegate to in-browser WebAssembly decryptor using get_cinextream_payload
+    let title_formatted = format!("{} Episode {} [Dub]", clean_title, ep);
+    info!(target: "stream", "Node decryptor not available; delegating CineXtream stream resolution to frontend WebAssembly: ani_id={}, ep={}", ani_id, ep);
+    Ok(WebStreamInfo {
+        original_url: url.to_string(),
+        direct_stream_url: Some(format!("cinextream://{}/{}", ani_id, ep)),
+        raw_title: title_formatted.clone(),
+        clean_title: title_formatted,
+        description: None,
+        poster_url: None,
+        provider: "Yomi.to (English Dub)".to_string(),
+        is_direct_media: false,
+        media_type: "tv".to_string(),
+        year: None,
+        format: Some("m3u8".to_string()),
+        season: Some(1),
+        episode: ep_num,
+    })
 }
 
 /// Extracts direct MP4/HLS stream URL for PornHub video URLs.
@@ -2769,6 +2851,13 @@ pub async fn resolve_web_stream_url(url: String) -> Result<String, String> {
     }
 
     if is_direct_media_url(&trimmed) && !trimmed.contains("streamtape") && !trimmed.contains("moviebite") && !trimmed.contains("pornhub") {
+        let lower = trimmed.to_lowercase();
+        if lower.contains("vidmoly") || lower.contains("saturn.") || lower.contains("jupiter.") || lower.contains("phncdn") {
+            let referer = crate::commands::stream_proxy::infer_referer(&trimmed);
+            if let Ok(proxied) = crate::commands::stream_proxy::get_stream_proxy_url(trimmed.clone(), Some(referer)).await {
+                return Ok(proxied);
+            }
+        }
         info!(target: "stream", "URL is already a direct media file: {}", trimmed);
         return Ok(trimmed);
     }
@@ -2777,6 +2866,18 @@ pub async fn resolve_web_stream_url(url: String) -> Result<String, String> {
     let info = fetch_web_stream_info(trimmed.clone()).await?;
     if let Some(stream) = info.direct_stream_url {
         info!(target: "stream", "Successfully resolved direct stream via provider '{}': {}", info.provider, stream);
+        let lower = stream.to_lowercase();
+        let orig_lower = trimmed.to_lowercase();
+        if lower.contains("vidmoly") || lower.contains("saturn.") || lower.contains("jupiter.")
+            || lower.contains("moviebite") || lower.contains("pornhub") || lower.contains("phncdn")
+            || orig_lower.contains("vidmoly") || orig_lower.contains("moviebite") || orig_lower.contains("baddieseast") || orig_lower.contains("pornhub")
+        {
+            let referer = crate::commands::stream_proxy::infer_referer(&stream);
+            if let Ok(proxied) = crate::commands::stream_proxy::get_stream_proxy_url(stream.clone(), Some(referer)).await {
+                info!(target: "stream", "Wrapped CDN stream in local stream proxy: {}", proxied);
+                return Ok(proxied);
+            }
+        }
         Ok(stream)
     } else {
         warn!(target: "stream", "No direct stream extracted for {}; fallback to original URL", trimmed);

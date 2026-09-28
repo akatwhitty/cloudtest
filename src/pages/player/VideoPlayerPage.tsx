@@ -792,7 +792,15 @@ export function VideoPlayerPage() {
 
   // ── HTML5 Video Handlers ───────────────────────────────────────────────────
 
-  const isHls = Boolean(streamUrl && (streamUrl.includes(".m3u8") || streamUrl.includes("/hls/")));
+  const isHls = Boolean(
+    streamUrl &&
+      (streamUrl.includes(".m3u8") ||
+        streamUrl.includes("/hls/") ||
+        streamUrl.includes("m3u8") ||
+        (streamUrl.includes("/stream?") &&
+          (streamUrl.toLowerCase().includes(".m3u8") ||
+            streamUrl.toLowerCase().includes("%2em3u8"))))
+  );
 
   // HLS stream handler
   useEffect(() => {
@@ -830,9 +838,17 @@ export function VideoPlayerPage() {
           console.error("HLS video fatal error:", data);
           hls.destroy();
           hlsRef.current = null;
-          // Fallback to VLC
-          setStreamUrl(null);
-          void startVlcPlayback();
+          // Fallback to VLC on Linux WebKitGTK only (avoid Windows airspace overdraw)
+          if (!isWindows) {
+            setStreamUrl(null);
+            void startVlcPlayback();
+          } else {
+            setPs((s) => ({
+              ...s,
+              error: `Stream error: ${data.details || "Failed to load stream"}. Please try another server mirror.`,
+              buffering: false,
+            }));
+          }
         }
       });
 

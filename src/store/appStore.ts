@@ -165,6 +165,7 @@ export type WatchProgress = {
   completed: boolean;
   lastWatchedAt: number;
   cfi?: string;           // epubjs CFI string for epub resume
+  percentage?: number;    // 0.0 to 1.0 (Whispersync progress)
 };
 
 // ─── Scan State ───────────────────────────────────────────────────────────────
@@ -250,10 +251,12 @@ export type AppConfig = {
 };
 
 export type IptvConfig = {
-  provider: "apollo" | "generic";
+  provider: "apollo" | "generic" | "xtream";
   username?: string;
   password?: string;
   domain?: string;
+  serverUrl?: string;
+  outputFormat?: "ts" | "m3u8";
   m3uUrl?: string;
   epgUrl?: string;
   favoriteChannels: string[];
@@ -290,6 +293,11 @@ type AppStore = AppConfig & {
   scanState: ScanState;
   adultSettings: AdultSettings;
   syncState: SyncState;
+  whispersyncPairs: Record<string, string>; // ebookId <-> audiobookId
+
+  // Whispersync
+  setWhispersyncPair: (ebookId: string, audiobookId: string) => void;
+  removeWhispersyncPair: (id: string) => void;
 
   // Config
   setTmdbApiKey: (key: string) => void;
@@ -448,6 +456,8 @@ const defaultIptvConfig: IptvConfig = {
   username: "akatwhitty",
   password: "143532",
   domain: "tvnow.best",
+  serverUrl: "",
+  outputFormat: "ts",
   m3uUrl: "",
   epgUrl: "",
   favoriteChannels: [],
@@ -463,9 +473,28 @@ export const useAppStore = create<AppStore>()(
       favorites: {},
       galleries: {},
       audioBookmarks: {},
+      whispersyncPairs: {},
       scanState: defaultScanState,
       adultSettings: defaultAdultSettings,
       syncState: { syncing: false },
+
+      setWhispersyncPair: (ebookId, audiobookId) =>
+        set((s) => ({
+          whispersyncPairs: {
+            ...s.whispersyncPairs,
+            [ebookId]: audiobookId,
+            [audiobookId]: ebookId,
+          },
+        })),
+
+      removeWhispersyncPair: (id) =>
+        set((s) => {
+          const next = { ...s.whispersyncPairs };
+          const paired = next[id];
+          delete next[id];
+          if (paired) delete next[paired];
+          return { whispersyncPairs: next };
+        }),
 
       setTmdbApiKey: (key) => set({ tmdbApiKey: key }),
       setThePornDbApiKey: (key) => set({ thePornDbApiKey: key }),
@@ -658,6 +687,34 @@ export const useAppStore = create<AppStore>()(
             for (const other of Object.values(s.mediaItems)) {
               if (other.id !== progress.itemId && getMediaItemDeduplicationKey(other) === key) {
                 next[other.id] = { ...progress, itemId: other.id };
+              }
+            }
+
+            // Whispersync: propagate progress percentage to paired ebook or audiobook
+            const pairedId = s.whispersyncPairs[progress.itemId];
+            if (pairedId && s.mediaItems[pairedId]) {
+              const pairedItem = s.mediaItems[pairedId];
+              const pct =
+                progress.percentage ??
+                (progress.duration > 0 ? progress.position / progress.duration : undefined);
+              if (pct !== undefined) {
+                const existingPaired = s.watchProgress[pairedId];
+                const pairedDur = pairedItem.duration || existingPaired?.duration || 0;
+                const pairedPos = pairedDur > 0 ? Math.round(pct * pairedDur) : existingPaired?.position || 0;
+                next[pairedId] = {
+                  ...(existingPaired || {
+                    position: 0,
+                    duration: pairedDur,
+                    completed: false,
+                    lastWatchedAt: Date.now(),
+                  }),
+                  itemId: pairedId,
+                  percentage: pct,
+                  position: pairedPos,
+                  duration: pairedDur,
+                  completed: pct >= 0.95,
+                  lastWatchedAt: Date.now(),
+                };
               }
             }
           }

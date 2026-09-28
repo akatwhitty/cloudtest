@@ -21,6 +21,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Info,
+  Loader2,
 } from "lucide-react";
 import { useAppStore, type MediaItem } from "../../store/appStore";
 import { useToastStore } from "../../store/toastStore";
@@ -28,6 +29,8 @@ import { persistItems } from "../../lib/libraryDb";
 import {
   fetchIptvPlaylist,
   buildApolloUrls,
+  buildXtreamUrls,
+  checkXtreamAccount,
   getCinemetaPosterUrl,
   type IptvItem,
   type IptvPlaylist,
@@ -61,13 +64,17 @@ export function LiveTvPage() {
   const [currentPage, setCurrentPage] = useState(1);
 
   // Account Form State
-  const [provider, setProvider] = useState<"apollo" | "generic">(iptvConfig.provider || "apollo");
+  const [provider, setProvider] = useState<"apollo" | "generic" | "xtream">(iptvConfig.provider || "apollo");
   const [username, setUsername] = useState(iptvConfig.username || "akatwhitty");
   const [password, setPassword] = useState(iptvConfig.password || "143532");
   const [domain, setDomain] = useState(iptvConfig.domain || "tvnow.best");
+  const [serverUrl, setServerUrl] = useState(iptvConfig.serverUrl || "http://proxpanel.me:8080");
+  const [outputFormat, setOutputFormat] = useState<"ts" | "m3u8">(iptvConfig.outputFormat || "ts");
   const [genericM3u, setGenericM3u] = useState(iptvConfig.m3uUrl || "");
   const [genericEpg, setGenericEpg] = useState(iptvConfig.epgUrl || "");
   const [saveSuccess, setSaveSuccess] = useState(false);
+  const [xtreamAccount, setXtreamAccount] = useState<any>(null);
+  const [isTestingXtream, setIsTestingXtream] = useState(false);
 
   // Cloud Transcode Modal State
   const [transcodeModalOpen, setTranscodeModalOpen] = useState(false);
@@ -84,6 +91,13 @@ export function LiveTvPage() {
       const p = iptvConfig.password || "143532";
       const d = iptvConfig.domain || "tvnow.best";
       return buildApolloUrls(u, p, d);
+    }
+    if (iptvConfig.provider === "xtream") {
+      const s = iptvConfig.serverUrl || "http://proxpanel.me:8080";
+      const u = iptvConfig.username || "";
+      const p = iptvConfig.password || "";
+      const out = iptvConfig.outputFormat || "ts";
+      return buildXtreamUrls(s, u, p, out);
     }
     return {
       liveTv: iptvConfig.m3uUrl || "",
@@ -163,6 +177,8 @@ export function LiveTvPage() {
       username: username.trim(),
       password: password.trim(),
       domain: domain.trim(),
+      serverUrl: serverUrl.trim(),
+      outputFormat,
       m3uUrl: genericM3u.trim(),
       epgUrl: genericEpg.trim(),
     });
@@ -174,6 +190,28 @@ export function LiveTvPage() {
     setLivePlaylist(null);
     setMoviesPlaylist(null);
     setSeriesPlaylist(null);
+  };
+
+  const handleTestXtream = async () => {
+    if (!serverUrl || !username || !password) {
+      addToast("Please enter server URL, username, and password", "error");
+      return;
+    }
+    setIsTestingXtream(true);
+    try {
+      const data = await checkXtreamAccount(serverUrl, username, password);
+      if (data?.user_info?.auth === 1 || data?.user_info?.status === "Active") {
+        setXtreamAccount(data);
+        addToast(`Xtream Connection Successful! Status: ${data.user_info.status}`, "success");
+      } else {
+        const msg = data?.user_info?.message || "Authentication failed";
+        addToast(`Xtream Connection Failed: ${msg}`, "error");
+      }
+    } catch (err: any) {
+      addToast(`Connection error: ${err.message || String(err)}`, "error");
+    } finally {
+      setIsTestingXtream(false);
+    }
   };
 
   const handleForceRefreshAll = async () => {
@@ -479,10 +517,27 @@ export function LiveTvPage() {
             </div>
 
             {/* Provider selector */}
-            <div className="flex gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <button
+                onClick={() => setProvider("xtream")}
+                className={`p-4 rounded-xl border text-left transition-all ${
+                  provider === "xtream"
+                    ? "border-amber-500/80 bg-amber-500/10 text-text ring-1 ring-amber-500/50"
+                    : "border-border bg-panel/50 text-subtle hover:border-border/80"
+                }`}
+              >
+                <div className="flex items-center justify-between mb-1">
+                  <span className="font-semibold text-sm text-text">Xtream Codes API</span>
+                  {provider === "xtream" && <Check size={16} className="text-amber-400" />}
+                </div>
+                <p className="text-xs text-muted">
+                  Connect via Server URL, Username & Password (proxpanel, standard XC panels).
+                </p>
+              </button>
+
               <button
                 onClick={() => setProvider("apollo")}
-                className={`flex-1 p-4 rounded-xl border text-left transition-all ${
+                className={`p-4 rounded-xl border text-left transition-all ${
                   provider === "apollo"
                     ? "border-amber-500/80 bg-amber-500/10 text-text ring-1 ring-amber-500/50"
                     : "border-border bg-panel/50 text-subtle hover:border-border/80"
@@ -499,24 +554,141 @@ export function LiveTvPage() {
 
               <button
                 onClick={() => setProvider("generic")}
-                className={`flex-1 p-4 rounded-xl border text-left transition-all ${
+                className={`p-4 rounded-xl border text-left transition-all ${
                   provider === "generic"
                     ? "border-amber-500/80 bg-amber-500/10 text-text ring-1 ring-amber-500/50"
                     : "border-border bg-panel/50 text-subtle hover:border-border/80"
                 }`}
               >
                 <div className="flex items-center justify-between mb-1">
-                  <span className="font-semibold text-sm text-text">Generic M3U / XC Playlist</span>
+                  <span className="font-semibold text-sm text-text">Generic M3U Playlist</span>
                   {provider === "generic" && <Check size={16} className="text-amber-400" />}
                 </div>
                 <p className="text-xs text-muted">
-                  Use any custom IPTV provider M3U URL or local file path with optional EPG XML.
+                  Use any custom direct M3U/M3U8 URL or local file path with optional EPG XML.
                 </p>
               </button>
             </div>
 
-            {/* Apollo Credentials Form */}
-            {provider === "apollo" ? (
+            {/* Xtream Codes Form */}
+            {provider === "xtream" ? (
+              <div className="space-y-4 pt-2">
+                <div className="p-3.5 rounded-xl bg-amber-500/5 border border-amber-500/20 text-xs text-text/80 space-y-1">
+                  <p className="font-semibold text-amber-400 flex items-center gap-1.5">
+                    <Info size={14} />
+                    Xtream Codes API Connection
+                  </p>
+                  <p>
+                    Enter your IPTV panel host (e.g. <code>http://proxpanel.me:8080</code>), username, and password. Live TV channels, VOD movies, and TV series playlists are generated automatically.
+                  </p>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-text mb-1.5">
+                    Server URL / Host
+                  </label>
+                  <input
+                    type="text"
+                    value={serverUrl}
+                    onChange={(e) => setServerUrl(e.target.value)}
+                    placeholder="http://proxpanel.me:8080"
+                    className="w-full px-3.5 py-2 rounded-xl bg-panel border border-border text-sm text-text focus:outline-none focus:border-amber-500"
+                  />
+                  <p className="text-[11px] text-muted mt-1">
+                    Include the protocol and port (e.g. <code>http://proxpanel.me:8080</code>).
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-xs font-semibold text-text mb-1.5">
+                      Username
+                    </label>
+                    <input
+                      type="text"
+                      value={username}
+                      onChange={(e) => setUsername(e.target.value)}
+                      placeholder="e.g. diazbents4258"
+                      className="w-full px-3.5 py-2 rounded-xl bg-panel border border-border text-sm text-text focus:outline-none focus:border-amber-500"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-text mb-1.5">
+                      Password
+                    </label>
+                    <input
+                      type="text"
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder="e.g. talktow180"
+                      className="w-full px-3.5 py-2 rounded-xl bg-panel border border-border text-sm text-text focus:outline-none focus:border-amber-500"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-text mb-1.5">
+                    Stream Output Format
+                  </label>
+                  <div className="flex gap-4 items-center">
+                    <label className="flex items-center gap-2 text-xs text-text cursor-pointer">
+                      <input
+                        type="radio"
+                        name="outputFormat"
+                        value="ts"
+                        checked={outputFormat === "ts"}
+                        onChange={() => setOutputFormat("ts")}
+                        className="text-amber-500 focus:ring-amber-400"
+                      />
+                      <span>MPEG-TS (<code>output=ts</code> - Recommended for live streams)</span>
+                    </label>
+                    <label className="flex items-center gap-2 text-xs text-text cursor-pointer">
+                      <input
+                        type="radio"
+                        name="outputFormat"
+                        value="m3u8"
+                        checked={outputFormat === "m3u8"}
+                        onChange={() => setOutputFormat("m3u8")}
+                        className="text-amber-500 focus:ring-amber-400"
+                      />
+                      <span>HLS (<code>output=m3u8</code>)</span>
+                    </label>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-3 pt-1">
+                  <button
+                    type="button"
+                    onClick={handleTestXtream}
+                    disabled={isTestingXtream}
+                    className="px-4 py-2 rounded-xl bg-panel hover:bg-white/5 border border-border text-text text-xs font-semibold flex items-center gap-2 transition-colors disabled:opacity-50"
+                  >
+                    {isTestingXtream ? (
+                      <>
+                        <Loader2 size={14} className="animate-spin text-amber-400" />
+                        <span>Testing Connection...</span>
+                      </>
+                    ) : (
+                      <>
+                        <RefreshCw size={14} className="text-amber-400" />
+                        <span>Test Connection</span>
+                      </>
+                    )}
+                  </button>
+
+                  {xtreamAccount && xtreamAccount.user_info && (
+                    <div className="flex items-center gap-2 text-xs px-3 py-1.5 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-emerald-400">
+                      <Check size={14} />
+                      <span>
+                        Status: <strong>{xtreamAccount.user_info.status}</strong> · Max Cons: <strong>{xtreamAccount.user_info.max_connections || "1"}</strong>
+                      </span>
+                    </div>
+                  )}
+                </div>
+              </div>
+            ) : provider === "apollo" ? (
+              /* Apollo Credentials Form */
               <div className="space-y-4 pt-2">
                 <div className="p-3.5 rounded-xl bg-amber-500/5 border border-amber-500/20 text-xs text-text/80 space-y-1">
                   <p className="font-semibold text-amber-400 flex items-center gap-1.5">

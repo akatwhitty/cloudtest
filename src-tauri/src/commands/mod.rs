@@ -12,3 +12,4 @@ pub mod stream_ingest;
 pub mod vault_crypto;
 pub mod kaggle;
 pub mod iptv;
+pub mod stream_proxy;

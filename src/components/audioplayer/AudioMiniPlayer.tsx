@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState, useCallback } from "react";
+import { useEffect, useRef, useState, useCallback, useMemo } from "react";
+import { useNavigate } from "react-router-dom";
 import { motion } from "framer-motion";
 import {
   Play, Pause, SkipBack, SkipForward, Volume2, VolumeX,
@@ -11,6 +12,7 @@ import Hls from "hls.js";
 import { useAppStore, type MediaItem, type AudioBookmark } from "../../store/appStore";
 import { useArtwork } from "../../lib/artwork";
 import { downloadSingleItem, getDownloadedFilePath } from "../../lib/downloadManager";
+import { findMatchingEbook, isAudiobookItem } from "../../lib/whispersync";
 import { FavoriteButton } from "../common/FavoriteButton";
 import { AddToPlaylistButton } from "../playlist/AddToPlaylistButton";
 import { FixMatchModal } from "../library/FixMatchModal";
@@ -31,6 +33,7 @@ type Props = {
 };
 
 export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playToken, onClose }: Props) {
+  const navigate = useNavigate();
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
   const prefetchAudioRef = useRef<HTMLAudioElement | null>(null);
@@ -44,6 +47,8 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playTok
     audioBookmarks,
     addAudioBookmark,
     removeAudioBookmark,
+    mediaItems,
+    whispersyncPairs,
   } = useAppStore();
 
   const [currentIndex, setCurrentIndex] = useState(initialIndex);
@@ -137,6 +142,12 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playTok
 
   const currentTrack = playlist[currentIndex] ?? null;
   const posterSrc = useArtwork(currentTrack?.posterUrl);
+
+  const allMediaItems = useMemo(() => Object.values(mediaItems), [mediaItems]);
+  const matchingEbook = useMemo(() => {
+    if (!currentTrack || !isAudiobookItem(currentTrack)) return undefined;
+    return findMatchingEbook(currentTrack, allMediaItems, whispersyncPairs);
+  }, [currentTrack, allMediaItems, whispersyncPairs]);
 
   // Stream URL fetcher: checks local download first (< 0.2ms), then falls back to rclone HTTP daemon
   const getStreamUrlForTrack = useCallback(
@@ -962,6 +973,24 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playTok
                 )}
               </button>
 
+              {matchingEbook && (
+                <button
+                  onClick={() => {
+                    navigate("/play/epub", {
+                      state: {
+                        item: matchingEbook,
+                        startPercentage: duration > 0 ? currentTime / duration : undefined,
+                      },
+                    });
+                  }}
+                  title={`Read along with "${matchingEbook.title}" (Whispersync)`}
+                  className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-accent/20 hover:bg-accent/30 text-accent font-semibold text-xs border border-accent/40 transition-all shadow-sm"
+                >
+                  <BookOpen size={13} />
+                  <span className="hidden sm:inline">Read Along</span>
+                </button>
+              )}
+
               <FavoriteButton itemId={currentTrack.id} size="sm" />
               <AddToPlaylistButton items={currentTrack} size="sm" />
               <button
@@ -1125,6 +1154,23 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playTok
                 </button>
               </div>
               <div className="flex items-center gap-1.5">
+                {matchingEbook && (
+                  <button
+                    onClick={() => {
+                      navigate("/play/epub", {
+                        state: {
+                          item: matchingEbook,
+                          startPercentage: duration > 0 ? currentTime / duration : undefined,
+                        },
+                      });
+                    }}
+                    title={`Read along with "${matchingEbook.title}" (Whispersync)`}
+                    className="px-2.5 py-1 rounded-lg bg-accent/20 hover:bg-accent/30 text-accent font-semibold text-xs border border-accent/40 transition-all flex items-center gap-1 shadow-sm"
+                  >
+                    <BookOpen size={12} />
+                    <span>Read Along</span>
+                  </button>
+                )}
                 <button
                   onClick={() => setShowFixMatch(true)}
                   title="Edit / Fix Book Metadata"

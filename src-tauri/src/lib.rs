@@ -165,6 +165,7 @@ pub fn run() {
             commands::stream_ingest::search_jiosaavn_streams,
             commands::stream_ingest::search_streamed_sports,
             commands::stream_ingest::search_libgen_books,
+            commands::stream_ingest::get_cinextream_payload,
             commands::kaggle::save_kaggle_credentials,
             commands::kaggle::load_kaggle_credentials,
             commands::kaggle::import_kaggle_json,
@@ -173,6 +174,8 @@ pub fn run() {
             commands::kaggle::get_kaggle_transcode_status,
             commands::kaggle::get_kaggle_transcode_output,
             commands::iptv::fetch_iptv_playlist,
+            commands::iptv::check_xtream_account,
+            commands::stream_proxy::get_stream_proxy_url,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

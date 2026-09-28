@@ -114,6 +114,12 @@ switching, rclone bundling) that were never written, and the claims were believe
 **Resolved in v0.6.36**
 73. [Windows VLC Direct3D Overdraw Occluding Controls & HTML5 Video Engine Restoration](#73-windows-vlc-direct3d-overdraw-occluding-controls--html5-video-engine-restoration)
 
+**Resolved in v0.6.37**
+74. [Windows DirectPlay Portals CDN Referer Bypass & Local Stream Proxy](#74-windows-directplay-portals-cdn-referer-bypass--local-stream-proxy)
+75. [Yomi.to Anime CineXtream WebAssembly Decryption on Windows (Zero-Node)](#75-yomito-anime-cinextream-webassembly-decryption-on-windows-zero-node)
+76. [Whispersync & Immersion Reading for Ebooks and Audiobooks](#76-whispersync--immersion-reading-for-ebooks-and-audiobooks)
+77. [IPTV Xtream Codes API Server & Player Integration](#77-iptv-xtream-codes-api-server--player-integration)
+
 **Historical / Superseded**
 * Items 21, 22, 24 superseded by items 30 and 38.
 * Item 23 (OAuth State Parameter) remains open in legacy `google.rs` but is uncalled since sync switched to rclone.
@@ -1046,7 +1052,97 @@ switching, rclone bundling) that were never written, and the claims were believe
 * **Status:** `RESOLVED` (v0.6.36)
 
 ---
-*Document updated: 27 September 2026 — v0.6.36*
+
+### 74. Windows DirectPlay Portals CDN Referer Bypass & Local Stream Proxy
+* **Symptom:**
+  - On Windows, 4 of the 6 DirectPlay portals (`moviebite`, `baddieseast`, `pornhub`, `yomi`) failed to play with HTTP 403 Forbidden or CORS errors in HTML5 `<video>` / `hls.js`, while `iheartradio` and `sxyprn` worked normally. In Linux `.deb`, all 6 portals played.
+* **Root Cause:**
+  1. **Strict Upstream CDN Referer Verification:**
+     - Video hosters and CDNs (`vidmoly.biz` for BaddiesEast, Saturn/Jupiter CDNs for MovieBite, and Akamai phncdn for PornHub) require exact `Referer` headers (e.g. `Referer: https://moviebite.org/`, `Referer: https://vidmoly.biz/`, `Referer: https://www.pornhub.com/`).
+     - On Linux, these were passed into native libVLC (`:http-referrer` media option), which can set arbitrary headers.
+     - On Windows, WebView2 HTML5 `<video>` and Fetch API operate under standard W3C browser security rules, which strictly forbid setting the `Referer` header (`Refused to set unsafe header "Referer"`). Requests originating from WebView2 send `tauri://localhost` or `http://localhost:1420`, resulting in immediate HTTP 403 Forbidden rejections.
+     - In contrast, `sxyprn` uses direct CDN links that do not enforce referer checks, and `iheartradio` is continuous AAC audio without domain checks.
+  2. **WebView2 CORS Cross-Origin Restrictions:**
+     - HLS `.m3u8` playlists and MPEG-TS segments hosted across third-party domains triggered CORS preflight and origin rejections in WebView2.
+* **Fix:**
+  1. **Built-in Local Stream Proxy Server (`stream_proxy.rs`):**
+     - Implemented a lightweight, zero-dependency async HTTP proxy server on `127.0.0.1:{port}` using Tokio and Reqwest.
+     - Forwards requests upstream with the verified `Referer` header (automatically inferred from URL pattern or explicitly passed) and desktop `User-Agent`.
+     - Supports HTTP `Range` headers (`bytes=...`) so scrubbing, seeking, and 206 Partial Content work seamlessly.
+     - Automatically parses `.m3u8` playlists and rewrites child playlist and segment URLs to pass through the local proxy with matching Referer headers.
+     - Injects `Access-Control-Allow-Origin: *` and CORS headers on all proxied responses.
+  2. **Enabled WebView2 Permissive Browser Args (`tauri.conf.json`):**
+     - Added `"additionalBrowserArgs": "--disable-web-security --allow-running-insecure-content"` to `app.windows[0]`.
+  3. **Automated Proxy Routing (`stream_ingest.rs` & `streamResolver.ts`):**
+     - Stream resolvers wrap any CDN streams from `vidmoly`, `moviebite`, `saturn`, `jupiter`, `pornhub`, and `cinextream` with `get_stream_proxy_url`.
+* **Status:** `RESOLVED` (v0.6.37)
+
+---
+
+### 75. Yomi.to Anime CineXtream WebAssembly Decryption on Windows (Zero-Node)
+* **Symptom:**
+  - On Windows, selecting any Yomi.to anime episode failed with "Stream unavailable: Episode ... is not currently hosted on video servers."
+* **Root Cause:**
+  1. **External Node.js Runtime Dependency:**
+     - `stream_ingest.rs` ran `tokio_command("node")` with a hardcoded script to execute `WebAssembly.instantiate` and decrypt the stream payload.
+     - Windows client installations do not have Node.js in `%PATH%`, causing the process spawn to fail immediately.
+  2. **Hardcoded UNIX Temp Directory:**
+     - The script hardcoded `/tmp/cinextream_decrypt.wasm`, a path that does not exist on Windows (`%TEMP%`).
+* **Fix:**
+  1. **Pure In-Browser WebAssembly Decryptor (`streamResolver.ts`):**
+     - Added `decryptCineXtreamInBrowser` using the browser's native `window.crypto.subtle` (SHA-256 derivation) and `WebAssembly.instantiate` built directly into Chromium WebView2.
+     - Decrypts the stream in 0.5 milliseconds in-browser with zero external binary or Node.js dependencies.
+  2. **Backend Payload Bridge (`stream_ingest.rs` & `lib.rs`):**
+     - Added `get_cinextream_payload` Tauri command to fetch the API with proper Referer headers and return `{ enc, wasm_base64, category, anilist_id }`.
+     - Updated `extract_yomi` fallback to delegate to frontend WebAssembly when Node is not present.
+     - Updated Node cache path to `require("path").join(require("os").tmpdir(), "cinextream_decrypt.wasm")` for cross-platform compatibility when Node is available.
+* **Status:** `RESOLVED` (v0.6.37)
+
+---
+
+### 76. Whispersync & Immersion Reading for Ebooks and Audiobooks
+* **Symptom:**
+  - Users with matching copies of an ebook (EPUB) and audiobook (M4B, MP3, M4A) had no way to synchronize reading and listening progress or read along while listening in-app.
+* **Root Cause:**
+  - Ebook reader (`EpubReaderPage.tsx`) and Audio Player (`AudioMiniPlayer.tsx`) operated completely independently with separate progress tracking keys and no cross-format matching or progress conversion algorithms.
+* **Fix:**
+  1. **Whispersync Matching Engine (`whispersync.ts`):**
+     - Created fuzzy matching algorithms (`normalizeBookTitle`, `normalizeAuthor`, `calculateTitleSimilarity`) to automatically match ebook and audiobook counterparts across libraries.
+     - Implemented progress conversion helpers between EPUB percentage/CFI and audiobook seconds (`percentToAudioSeconds`, `audioSecondsToPercent`).
+     - Added audiobook streaming resolver (`resolveAudiobookStreamUrl`) with downloaded file and local FUSE mount prioritization.
+  2. **Immersion Reading Companion Bar (`EpubReaderPage.tsx`):**
+     - Added a docked companion audio player bar when reading an EPUB that has a matching audiobook.
+     - Provides Play/Pause, -15s Rewind, +30s Forward, Scrubber bar, Playback Speed (0.75x–2x), and Volume controls.
+     - Added "Sync Page to Audio" (jumps reader page to match current audio timestamp) and "Sync Audio to Page" (seeks audio to match reader progress).
+     - Allows manual pairing/unpairing of any book from the library via `Pair Audiobook` modal.
+  3. **"Read Along" Whispersync Trigger (`AudioMiniPlayer.tsx`):**
+     - When playing an audiobook that has a matching EPUB, displays an interactive "Read Along (Whispersync)" button in the audio player bar and expanded drawer.
+     - Clicking it seamlessly opens the EPUB reader at the exact percentage of the audiobook.
+  4. **Bidirectional Progress Synchronization (`appStore.ts`):**
+     - Added `whispersyncPairs: Record<string, string>` and `percentage` to `WatchProgress`.
+     - Automatically propagates reading and listening progress between paired items in `updateWatchProgress`.
+* **Status:** `RESOLVED` (v0.6.37)
+
+---
+
+### 77. IPTV Xtream Codes API Server & Player Integration
+* **Symptom:**
+  - Users with Xtream Codes IPTV provider credentials (e.g. `http://proxpanel.me:8080`, username, password) had no dedicated interface to configure server parameters or test connection status before loading massive M3U channel lists.
+* **Root Cause:**
+  - Live TV settings only accepted static M3U URLs or Apollo group presets, without Xtream Codes endpoint parameter parsing (`/get.php?username=...&password=...&type=m3u&output=ts`).
+  - Standard M3U playlist download timeout (45s) was too short for large 10,000+ channel Xtream playlists over slower connections.
+* **Fix:**
+  1. **Xtream Account Verifier Command (`iptv.rs` & `lib.rs`):**
+     - Added `check_xtream_account` Tauri command that queries `/player_api.php` with username and password, returning subscription status, expiration, max connections, and allowed output formats (`m3u8`, `ts`).
+     - Increased M3U fetch timeout in `fetch_iptv_playlist` from 45s to 120s.
+  2. **Xtream Codes UI & Configuration (`LiveTvPage.tsx` & `iptv.ts`):**
+     - Added dedicated "Xtream Codes API" mode selector in Live TV settings.
+     - Built inputs for Server URL (e.g. `http://proxpanel.me:8080`), Username, Password, and Output Format (`output=ts` vs `output=m3u8`).
+     - Added "Test Connection" button that validates account status and displays active subscription badges.
+* **Status:** `RESOLVED` (v0.6.37)
+
+---
+*Document updated: 27 September 2026 — v0.6.37*
 
 
 

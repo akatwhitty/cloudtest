@@ -1,0 +1,383 @@
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::OnceCell;
+
+static PROXY_PORT: AtomicU16 = AtomicU16::new(0);
+static PROXY_INIT: OnceCell<u16> = OnceCell::const_new();
+
+/// Infers the required Referer header for CDNs that restrict playback by referrer domain.
+pub fn infer_referer(target_url: &str) -> String {
+    let lower = target_url.to_lowercase();
+    if lower.contains("vidmoly") {
+        "https://vidmoly.biz/".to_string()
+    } else if lower.contains("saturn.") || lower.contains("jupiter.") || lower.contains("moviebite") {
+        "https://moviebite.org/".to_string()
+    } else if lower.contains("pornhub") || lower.contains("phncdn") {
+        "https://www.pornhub.com/".to_string()
+    } else if lower.contains("cinextream") || lower.contains("workers.dev") {
+        "https://cinextream.cc/".to_string()
+    } else if let Ok(parsed) = reqwest::Url::parse(target_url) {
+        if let Some(host) = parsed.host_str() {
+            let scheme = parsed.scheme();
+            format!("{}://{}/", scheme, host)
+        } else {
+            "https://google.com/".to_string()
+        }
+    } else {
+        "https://google.com/".to_string()
+    }
+}
+
+pub fn url_encode(input: &str) -> String {
+    let mut encoded = String::with_capacity(input.len() * 3);
+    for b in input.bytes() {
+        match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(b as char);
+            }
+            _ => {
+                encoded.push_str(&format!("%{:02X}", b));
+            }
+        }
+    }
+    encoded
+}
+
+/// Starts the local HTTP stream proxy server if it is not already running.
+pub async fn get_or_start_proxy_server() -> Result<u16, String> {
+    let port = *PROXY_INIT
+        .get_or_init(|| async {
+            let listener = match TcpListener::bind("127.0.0.1:0").await {
+                Ok(l) => l,
+                Err(e) => {
+                    log::error!(target: "stream_proxy", "Failed to bind proxy listener: {}", e);
+                    return 0;
+                }
+            };
+            let local_port = match listener.local_addr() {
+                Ok(addr) => addr.port(),
+                Err(e) => {
+                    log::error!(target: "stream_proxy", "Failed to get proxy local addr: {}", e);
+                    return 0;
+                }
+            };
+            PROXY_PORT.store(local_port, Ordering::SeqCst);
+            log::info!(target: "stream_proxy", "Started DirectPlay WebStream Proxy on 127.0.0.1:{}", local_port);
+
+            let http_client = Arc::new(
+                reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::limited(10))
+                    .danger_accept_invalid_certs(true)
+                    .build()
+                    .unwrap_or_default(),
+            );
+
+            tokio::spawn(async move {
+                loop {
+                    match listener.accept().await {
+                        Ok((mut socket, _)) => {
+                            let client = Arc::clone(&http_client);
+                            let port_num = local_port;
+                            tokio::spawn(async move {
+                                let _ = handle_proxy_connection(&mut socket, client, port_num).await;
+                            });
+                        }
+                        Err(e) => {
+                            log::warn!(target: "stream_proxy", "Proxy listener accept error: {}", e);
+                        }
+                    }
+                }
+            });
+
+            local_port
+        })
+        .await;
+
+    if port == 0 {
+        Err("Failed to initialize WebStream proxy server".to_string())
+    } else {
+        Ok(port)
+    }
+}
+
+async fn handle_proxy_connection(
+    socket: &mut tokio::net::TcpStream,
+    client: Arc<reqwest::Client>,
+    proxy_port: u16,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut buf = vec![0u8; 8192];
+    let n = socket.read(&mut buf).await?;
+    if n == 0 {
+        return Ok(());
+    }
+
+    let request_str = String::from_utf8_lossy(&buf[..n]);
+    let mut lines = request_str.lines();
+    let request_line = match lines.next() {
+        Some(l) => l,
+        None => return Ok(()),
+    };
+
+    let parts: Vec<&str> = request_line.split_whitespace().collect();
+    if parts.len() < 2 {
+        return Ok(());
+    }
+    let method = parts[0];
+    let path = parts[1];
+
+    // Handle CORS preflight OPTIONS requests immediately
+    if method.eq_ignore_ascii_case("OPTIONS") {
+        let resp = "HTTP/1.1 204 No Content\r\n\
+Access-Control-Allow-Origin: *\r\n\
+Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n\
+Access-Control-Allow-Headers: *\r\n\
+Access-Control-Max-Age: 86400\r\n\
+Connection: close\r\n\r\n";
+        socket.write_all(resp.as_bytes()).await?;
+        return Ok(());
+    }
+
+    // Extract headers (e.g. Range) from client request
+    let mut client_range = None;
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        let lower = line.to_lowercase();
+        if lower.starts_with("range:") {
+            if let Some(val) = line.split(':').nth(1) {
+                client_range = Some(val.trim().to_string());
+            }
+        }
+    }
+
+    // Parse query params from /stream?url=...&referer=...
+    let (target_url, custom_referer) = parse_proxy_query(path);
+    let target_url = match target_url {
+        Some(u) => u,
+        None => {
+            let not_found = "HTTP/1.1 400 Bad Request\r\n\
+Access-Control-Allow-Origin: *\r\n\
+Content-Type: text/plain\r\n\
+Connection: close\r\n\r\n\
+Missing url parameter";
+            socket.write_all(not_found.as_bytes()).await?;
+            return Ok(());
+        }
+    };
+
+    let referer = custom_referer.unwrap_or_else(|| infer_referer(&target_url));
+
+    let mut req_builder = if method.eq_ignore_ascii_case("HEAD") {
+        client.head(&target_url)
+    } else {
+        client.get(&target_url)
+    };
+
+    req_builder = req_builder
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+        )
+        .header("Referer", &referer)
+        .header("Accept", "*/*");
+
+    if let Some(range) = client_range {
+        req_builder = req_builder.header("Range", range);
+    }
+
+    let mut upstream_resp = match req_builder.send().await {
+        Ok(resp) => resp,
+        Err(e) => {
+            log::warn!(target: "stream_proxy", "Upstream request failed for {}: {}", target_url, e);
+            let err_resp = format!(
+                "HTTP/1.1 502 Bad Gateway\r\n\
+Access-Control-Allow-Origin: *\r\n\
+Content-Type: text/plain\r\n\
+Connection: close\r\n\r\n\
+Upstream error: {}",
+                e
+            );
+            socket.write_all(err_resp.as_bytes()).await?;
+            return Ok(());
+        }
+    };
+
+    let status = upstream_resp.status();
+    let headers = upstream_resp.headers().clone();
+
+    let content_type = headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream")
+        .to_string();
+
+    let is_m3u8 = target_url.contains(".m3u8")
+        || content_type.contains("mpegurl")
+        || content_type.contains("application/x-mpegurl")
+        || content_type.contains("application/vnd.apple.mpegurl");
+
+    if is_m3u8 && status.is_success() {
+        // Read full playlist text and rewrite all segment and sub-playlist links to route through proxy
+        let body = upstream_resp.text().await.unwrap_or_default();
+        let rewritten = rewrite_m3u8_playlist(&body, &target_url, &referer, proxy_port);
+
+        let header_str = format!(
+            "HTTP/1.1 200 OK\r\n\
+Content-Type: application/vnd.apple.mpegurl\r\n\
+Content-Length: {}\r\n\
+Access-Control-Allow-Origin: *\r\n\
+Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n\
+Access-Control-Allow-Headers: *\r\n\
+Connection: close\r\n\r\n",
+            rewritten.len()
+        );
+
+        socket.write_all(header_str.as_bytes()).await?;
+        socket.write_all(rewritten.as_bytes()).await?;
+    } else {
+        // Stream media chunk / video bytes
+        let mut header_str = format!(
+            "HTTP/1.1 {} {}\r\n\
+Access-Control-Allow-Origin: *\r\n\
+Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n\
+Access-Control-Allow-Headers: *\r\n\
+Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\n\
+Accept-Ranges: bytes\r\n\
+Content-Type: {}\r\n",
+            status.as_u16(),
+            status.canonical_reason().unwrap_or("OK"),
+            content_type
+        );
+
+        if let Some(cl) = headers.get("content-length").and_then(|v| v.to_str().ok()) {
+            header_str.push_str(&format!("Content-Length: {}\r\n", cl));
+        }
+        if let Some(cr) = headers.get("content-range").and_then(|v| v.to_str().ok()) {
+            header_str.push_str(&format!("Content-Range: {}\r\n", cr));
+        }
+
+        header_str.push_str("Connection: close\r\n\r\n");
+        socket.write_all(header_str.as_bytes()).await?;
+
+        // Stream body chunks directly into socket
+        while let Ok(Some(chunk)) = upstream_resp.chunk().await {
+            if socket.write_all(&chunk).await.is_err() {
+                break;
+            }
+        }
+    }
+
+    let _ = socket.flush().await;
+    Ok(())
+}
+
+fn parse_proxy_query(path: &str) -> (Option<String>, Option<String>) {
+    let dummy_url = format!("http://127.0.0.1{}", path);
+    let parsed = match reqwest::Url::parse(&dummy_url) {
+        Ok(u) => u,
+        Err(_) => return (None, None),
+    };
+
+    let mut target_url = None;
+    let mut custom_referer = None;
+
+    for (k, v) in parsed.query_pairs() {
+        if k == "url" {
+            target_url = Some(v.into_owned());
+        } else if k == "referer" {
+            custom_referer = Some(v.into_owned());
+        }
+    }
+
+    (target_url, custom_referer)
+}
+
+/// Rewrites an HLS M3U8 playlist so that every relative/absolute chunk, key, and initialization
+/// segment passes through the local proxy with the matching Referer header.
+fn rewrite_m3u8_playlist(
+    content: &str,
+    base_url: &str,
+    referer: &str,
+    proxy_port: u16,
+) -> String {
+    let base = match reqwest::Url::parse(base_url) {
+        Ok(u) => u,
+        Err(_) => return content.to_string(),
+    };
+
+    let mut out = String::with_capacity(content.len() + 1024);
+    let proxy_base = format!("http://127.0.0.1:{}/stream", proxy_port);
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            out.push('\n');
+            continue;
+        }
+
+        if trimmed.starts_with("#EXT-X-KEY:") || trimmed.starts_with("#EXT-X-MAP:") {
+            // Rewrite URI="something" inside tag
+            let mut rewritten_tag = trimmed.to_string();
+            if let Some(uri_start) = trimmed.find("URI=\"") {
+                let after = &trimmed[uri_start + 5..];
+                if let Some(uri_end) = after.find('"') {
+                    let raw_uri = &after[..uri_end];
+                    if let Ok(resolved) = base.join(raw_uri) {
+                        let proxied = format!(
+                            "http://127.0.0.1:{}/stream?url={}&referer={}",
+                            proxy_port,
+                            url_encode(resolved.as_str()),
+                            url_encode(referer)
+                        );
+                        rewritten_tag = format!(
+                            "{}URI=\"{}\"{}",
+                            &trimmed[..uri_start],
+                            proxied,
+                            &after[uri_end + 1..]
+                        );
+                    }
+                }
+            }
+            out.push_str(&rewritten_tag);
+            out.push('\n');
+        } else if trimmed.starts_with('#') {
+            out.push_str(trimmed);
+            out.push('\n');
+        } else {
+            // Line is a media segment URL or child playlist URL
+            if let Ok(resolved) = base.join(trimmed) {
+                let proxied_url = format!(
+                    "{}?url={}&referer={}",
+                    proxy_base,
+                    url_encode(resolved.as_str()),
+                    url_encode(referer)
+                );
+                out.push_str(&proxied_url);
+                out.push('\n');
+            } else {
+                out.push_str(trimmed);
+                out.push('\n');
+            }
+        }
+    }
+
+    out
+}
+
+/// Tauri command to construct a local proxy URL for any stream requiring CDN Referer headers
+/// or CORS bypass.
+#[tauri::command]
+pub async fn get_stream_proxy_url(url: String, referer: Option<String>) -> Result<String, String> {
+    let port = get_or_start_proxy_server().await?;
+    let ref_str = referer.unwrap_or_else(|| infer_referer(&url));
+    let proxied = format!(
+        "http://127.0.0.1:{}/stream?url={}&referer={}",
+        port,
+        url_encode(&url),
+        url_encode(&ref_str)
+    );
+    Ok(proxied)
+}

@@ -63,22 +63,137 @@ export async function downloadWebStream(req: WebStreamDownloadRequest): Promise<
   return invoke<string>("download_web_stream", { req });
 }
 
+export type CinextreamPayload = {
+  enc: string;
+  wasm_base64: string;
+  category: string;
+  anilist_id: string;
+  episode: string;
+};
+
+/**
+ * Pure in-browser WebAssembly decryptor for CineXtream / Yomi.to streams.
+ * Runs natively in WebView2/Chromium using WebAssembly and crypto.subtle with zero Node.js dependency.
+ */
+export async function decryptCineXtreamInBrowser(payload: CinextreamPayload): Promise<string> {
+  const encoder = new TextEncoder();
+  const salt = "c1n3t4r-0bf5c4t10n-s4lt-v1-2024-09";
+  const keyBuf = await window.crypto.subtle.digest(
+    "SHA-256",
+    encoder.encode(payload.anilist_id + salt)
+  );
+  const key = new Uint8Array(keyBuf);
+
+  const wasmBinary = Uint8Array.from(atob(payload.wasm_base64), (c) => c.charCodeAt(0));
+  const { instance } = await WebAssembly.instantiate(wasmBinary, {
+    env: { abort: () => {} },
+  });
+  const exports = instance.exports as any;
+  const { memory, allocBuffer, freeBuffer, normalizeBuffer } = exports;
+
+  const encBytes = Uint8Array.from(atob(payload.enc), (c) => c.charCodeAt(0));
+  const encPtr = allocBuffer(encBytes.length);
+  const keyPtr = allocBuffer(32);
+  const outPtr = allocBuffer(encBytes.length);
+
+  let view = new Uint8Array(memory.buffer);
+  view.set(encBytes, encPtr);
+  view.set(key, keyPtr);
+  const len = normalizeBuffer(encPtr, encBytes.length, keyPtr, outPtr);
+  view = new Uint8Array(memory.buffer);
+  const out = view.slice(outPtr, outPtr + len);
+  freeBuffer(encPtr);
+  freeBuffer(keyPtr);
+  freeBuffer(outPtr);
+
+  const decrypted = JSON.parse(new TextDecoder().decode(out));
+  if (!decrypted || !decrypted.stream_url) {
+    throw new Error("Missing stream_url in decrypted CineXtream output");
+  }
+  return decrypted.stream_url;
+}
+
+/**
+ * Get a local proxy URL for a stream to bypass strict CDN Referer or CORS restrictions.
+ */
+export async function getStreamProxyUrl(url: string, referer?: string): Promise<string> {
+  return invoke<string>("get_stream_proxy_url", { url: url.trim(), referer: referer ?? null });
+}
+
 /**
  * Fetch web stream metadata, OpenGraph tags, and direct stream links via native Rust.
  */
 export async function fetchWebStreamInfo(url: string): Promise<WebStreamInfo> {
-  return invoke<WebStreamInfo>("fetch_web_stream_info", { url: url.trim() });
+  const info = await invoke<WebStreamInfo>("fetch_web_stream_info", { url: url.trim() });
+  if (info.direct_stream_url?.startsWith("cinextream://")) {
+    try {
+      const parts = info.direct_stream_url.replace("cinextream://", "").split("/");
+      const payload = await invoke<CinextreamPayload>("get_cinextream_payload", {
+        anilistId: parts[0],
+        episode: parts[1] || "1",
+      });
+      const decrypted = await decryptCineXtreamInBrowser(payload);
+      info.direct_stream_url = await getStreamProxyUrl(decrypted);
+    } catch (e) {
+      console.warn("Failed in-browser CineXtream decryption during fetchWebStreamInfo:", e);
+    }
+  }
+  return info;
 }
 
 /**
  * Just-in-time stream URL resolver for playback (e.g. bypasses expiring CDN tokens).
  */
 export async function resolveWebStreamUrl(url: string): Promise<string> {
+  const trimmed = url.trim();
+
+  // If URL is a cinextream marker, resolve via in-browser WebAssembly
+  if (trimmed.startsWith("cinextream://")) {
+    try {
+      const parts = trimmed.replace("cinextream://", "").split("/");
+      const payload = await invoke<CinextreamPayload>("get_cinextream_payload", {
+        anilistId: parts[0],
+        episode: parts[1] || "1",
+      });
+      const decrypted = await decryptCineXtreamInBrowser(payload);
+      return await getStreamProxyUrl(decrypted);
+    } catch (e) {
+      console.error("In-browser CineXtream resolution failed:", e);
+    }
+  }
+
+  // If URL is a Yomi watch page and backend couldn't decrypt with node
+  if (trimmed.includes("yomi.to/watch/")) {
+    const match = trimmed.match(/yomi\.to\/watch\/[^/?#]+-(\d+)\/(\d+)/i);
+    if (match) {
+      try {
+        const payload = await invoke<CinextreamPayload>("get_cinextream_payload", {
+          anilistId: match[1],
+          episode: match[2],
+        });
+        const decrypted = await decryptCineXtreamInBrowser(payload);
+        return await getStreamProxyUrl(decrypted);
+      } catch (e) {
+        console.warn("Direct Yomi payload resolution failed, falling back to resolve_web_stream_url:", e);
+      }
+    }
+  }
+
   try {
-    return await invoke<string>("resolve_web_stream_url", { url: url.trim() });
+    const resolved = await invoke<string>("resolve_web_stream_url", { url: trimmed });
+    if (resolved.startsWith("cinextream://")) {
+      const parts = resolved.replace("cinextream://", "").split("/");
+      const payload = await invoke<CinextreamPayload>("get_cinextream_payload", {
+        anilistId: parts[0],
+        episode: parts[1] || "1",
+      });
+      const decrypted = await decryptCineXtreamInBrowser(payload);
+      return await getStreamProxyUrl(decrypted);
+    }
+    return resolved;
   } catch (err) {
     console.warn("Failed to resolve stream URL JIT, falling back to original:", err);
-    return url;
+    return trimmed;
   }
 }
 

@@ -20,10 +20,12 @@ export type IptvPlaylist = {
 };
 
 export type IptvAccountConfig = {
-  provider: "apollo" | "generic";
+  provider: "apollo" | "generic" | "xtream";
   username?: string;
   password?: string;
   domain?: string;
+  serverUrl?: string;
+  outputFormat?: "ts" | "m3u8";
   m3uUrl?: string;
   epgUrl?: string;
 };
@@ -40,6 +42,46 @@ export async function fetchIptvPlaylist(
     url: url.trim(),
     forceRefresh,
   });
+}
+
+/**
+ * Check Xtream Codes account info and connection status via player_api.php.
+ */
+export async function checkXtreamAccount(
+  serverUrl: string,
+  username: string,
+  password: string
+): Promise<any> {
+  return invoke("check_xtream_account", {
+    serverUrl: serverUrl.trim(),
+    username: username.trim(),
+    password: password.trim(),
+  });
+}
+
+/**
+ * Xtream Codes API endpoint builders.
+ */
+export function buildXtreamUrls(
+  serverUrl: string,
+  username: string,
+  password: string,
+  outputFormat: "ts" | "m3u8" = "ts"
+) {
+  let cleanServer = serverUrl.trim().replace(/\/$/, "");
+  if (!cleanServer.startsWith("http://") && !cleanServer.startsWith("https://")) {
+    cleanServer = `http://${cleanServer}`;
+  }
+  const u = encodeURIComponent(username.trim());
+  const p = encodeURIComponent(password.trim());
+  const out = outputFormat || "ts";
+  return {
+    liveTv: `${cleanServer}/get.php?username=${u}&password=${p}&type=m3u&output=${out}`,
+    movies: `${cleanServer}/get.php?username=${u}&password=${p}&type=m3u&output=${out}&category=vod`,
+    tvShows: `${cleanServer}/get.php?username=${u}&password=${p}&type=m3u&output=${out}&category=series`,
+    epg: `${cleanServer}/xmltv.php?username=${u}&password=${p}`,
+    playerApi: `${cleanServer}/player_api.php?username=${u}&password=${p}`,
+  };
 }
 
 /**

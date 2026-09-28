@@ -72,7 +72,7 @@ pub async fn fetch_iptv_playlist(url: String, force_refresh: bool) -> Result<Ipt
         None => {
             info!(target: "iptv", "Fetching remote playlist: {}", trimmed);
             let client = reqwest::Client::builder()
-                .timeout(Duration::from_secs(45))
+                .timeout(Duration::from_secs(120))
                 .build()
                 .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
 
@@ -195,4 +195,42 @@ fn parse_m3u_text(content: &str) -> IptvPlaylist {
         categories,
         total_count,
     }
+}
+
+/// Check Xtream Codes account info and connection status via player_api.php
+#[tauri::command]
+pub async fn check_xtream_account(
+    server_url: String,
+    username: String,
+    password: String,
+) -> Result<serde_json::Value, String> {
+    let mut clean_server = server_url.trim().trim_end_matches('/').to_string();
+    if !clean_server.starts_with("http://") && !clean_server.starts_with("https://") {
+        clean_server = format!("http://{}", clean_server);
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
+
+    let api_url = format!("{}/player_api.php", clean_server);
+
+    let resp = client
+        .get(&api_url)
+        .query(&[("username", &username), ("password", &password)])
+        .header("User-Agent", "TiviMate/4.7.0 (Linux; Android 11)")
+        .send()
+        .await
+        .map_err(|e| format!("Network request failed: {}", e))?;
+
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("Failed to read response from Xtream Codes server: {}", e))?;
+
+    let val: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| format!("Invalid JSON response from Xtream Codes server: {}", e))?;
+
+    Ok(val)
 }
