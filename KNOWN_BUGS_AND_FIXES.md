@@ -124,6 +124,9 @@ switching, rclone bundling) that were never written, and the claims were believe
 78. [Windows Web Stream CDN "Origin Header Missing" CORS Policy Failure](#78-windows-web-stream-cdn-origin-header-missing-cors-policy-failure)
 79. [EPUB Reader Rendering Regression on Linux WebKitGTK](#79-epub-reader-rendering-regression-on-linux-webkitgtk)
 
+**Resolved in v0.6.39**
+80. [Windows WebView2 & Linux WebKitGTK IPC Breakdown ("missing Origin header" & Empty Libraries)](#80-windows-webview2--linux-webkitgtk-ipc-breakdown-missing-origin-header--empty-libraries)
+
 **Historical / Superseded**
 * Items 21, 22, 24 superseded by items 30 and 38.
 * Item 23 (OAuth State Parameter) remains open in legacy `google.rs` but is uncalled since sync switched to rclone.
@@ -1190,7 +1193,28 @@ switching, rclone bundling) that were never written, and the claims were believe
 * **Status:** `RESOLVED` (v0.6.38)
 
 ---
-*Document updated: 27 September 2026 — v0.6.38*
+
+### 80. Windows WebView2 & Linux WebKitGTK IPC Breakdown ("missing Origin header" & Empty Libraries)
+* **Symptom:**
+  - On the Windows build, all libraries appear empty, scan fails with `odrivecrypt:/TV Shows: missing Origin header`, reading logs fails with `Could not read log, missing Origin header`, and all backend `invoke` commands fail immediately.
+  - On Linux WebKitGTK, opening EPUB files threw `IPC custom protocol failed, Tauri will now use the postMessage interface instead TypeError: Load failed` when invoking `read_binary_file`.
+* **Root Cause:**
+  - In v0.6.37, `"additionalBrowserArgs": "--disable-web-security --allow-running-insecure-content"` was added to the main window configuration in `tauri.conf.json`.
+  - When `--disable-web-security` is passed to Chromium WebView2 on Windows, Chromium disables or suppresses sending the standard `Origin` header (`Origin: http://tauri.localhost` or `tauri://localhost`) on internal IPC fetch/POST requests.
+  - Tauri 2's custom protocol IPC router enforces strict Origin validation to prevent arbitrary web contexts from triggering native backend commands. When the `Origin` header is absent, Tauri immediately rejects all IPC requests with `missing Origin header`.
+  - On Linux, WebKitGTK also failed to register the custom URI scheme when insecure content execution flags were supplied, forcing fallback to an unsupported postMessage interface for binary transfers.
+* **Fix:**
+  1. **Purged Insecure Webview Flags (`tauri.conf.json`):**
+     - Completely removed `additionalBrowserArgs: "--disable-web-security --allow-running-insecure-content"` from `tauri.conf.json`, restoring standard Tauri 2 IPC origin headers across Windows WebView2 and Linux WebKitGTK.
+  2. **Dedicated Stream Proxy Isolation (`stream_proxy.rs`):**
+     - Retained the local HTTP stream proxy (`127.0.0.1:{port}`) to satisfy external CDN Referer and Origin requirements for web video streams in isolation, without weakening webview process security or tampering with Tauri IPC.
+  3. **Restored Proven Rock-Solid EPUB Reader (`EpubReaderPage.tsx`):**
+     - Reverted `EpubReaderPage.tsx` directly to the stable v0.6.36 implementation, ensuring immediate book display without IPC custom protocol failures.
+* **Status:** `RESOLVED` (v0.6.39)
+
+---
+*Document updated: 27 September 2026 — v0.6.39*
+
 
 
 
