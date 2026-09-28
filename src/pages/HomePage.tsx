@@ -31,9 +31,9 @@ export function HomePage() {
   const inProgress = selectInProgress(mediaItems, watchProgress);
   const favoriteItems = selectFavoriteItems(mediaItems, favorites);
 
-  // Check 48-hour discovery window if enabled (Simkl 100% free or Trakt)
+  // Check 48-hour discovery window if clientId configured (Simkl 100% free or Trakt)
   useEffect(() => {
-    if (traktSettings?.enabled && traktSettings?.discoveryShelvesEnabled) {
+    if (traktSettings?.clientId) {
       (async () => {
         const ok = await refreshSimklDiscovery(false);
         if (!ok) {
@@ -41,7 +41,7 @@ export function HomePage() {
         }
       })();
     }
-  }, [traktSettings?.enabled, traktSettings?.discoveryShelvesEnabled]);
+  }, [traktSettings?.clientId, traktSettings?.enabled]);
 
   // Filter out adult if hidden
   const visibleLibraries = libraries.filter(
@@ -195,8 +195,8 @@ export function HomePage() {
           );
         })}
 
-        {/* Opt-In Discovery Shelves (Strictly off by default, 0 telemetry) */}
-        {traktSettings?.enabled && traktSettings?.discoveryShelvesEnabled && (
+        {/* Discovery Shelves (Simkl / Trakt) */}
+        {traktSettings?.clientId && (traktSettings?.discoveryShelvesEnabled !== false) && (
           <>
             {traktSettings.trendingMovies && traktSettings.trendingMovies.length > 0 && (
               <motion.div

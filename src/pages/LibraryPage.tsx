@@ -1,4 +1,4 @@
-import { useState, useMemo, useCallback, useRef } from "react";
+import { useState, useEffect, useMemo, useCallback, useRef } from "react";
 import { useNavigate } from "react-router-dom";
 import { Search, SortAsc, BookOpen, Sparkles, RefreshCw, Heart, Globe, Plus } from "lucide-react";
 import { AddStreamBookmarkModal } from "../components/library/AddStreamBookmarkModal";
@@ -20,6 +20,8 @@ import { ExpiredPassBanner } from "../components/accessPass/ExpiredPassBanner";
 import { scanLibrary, refreshLibraryMetadata } from "../lib/scanner";
 import { AUDIO_EXTENSIONS } from "../lib/mediaTypes";
 import { AudiobookConverterModal } from "../components/audiobooks/AudiobookConverterModal";
+import { refreshSimklDiscovery } from "../lib/simkl";
+import { refreshTraktDiscovery } from "../lib/trakt";
 
 type SortKey = "addedAt" | "title" | "year" | "rating";
 
@@ -40,6 +42,7 @@ export function LibraryPage({ libraryType }: Props) {
     thePornDbApiKey,
     scanState,
     favorites,
+    traktSettings,
   } = useAppStore();
 
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -54,6 +57,17 @@ export function LibraryPage({ libraryType }: Props) {
   };
   const [onlyFavorites, setOnlyFavorites] = useState(false);
   const [showAddBookmarkModal, setShowAddBookmarkModal] = useState(false);
+
+  useEffect(() => {
+    if (traktSettings?.clientId && (libraryType === "movies" || libraryType === "tv")) {
+      (async () => {
+        const ok = await refreshSimklDiscovery(false);
+        if (!ok) {
+          await refreshTraktDiscovery(false);
+        }
+      })();
+    }
+  }, [traktSettings?.clientId, libraryType]);
 
   const matchingLibraries = useMemo(
     () => libraries.filter((l) => l.type === libraryType),
@@ -365,6 +379,27 @@ export function LibraryPage({ libraryType }: Props) {
                 tracksByCardId={tracksByCardId}
                 scrollRef={scrollRef}
               />
+            )}
+
+            {/* Discovery Shelves */}
+            {libraryType === "movies" && traktSettings?.trendingMovies && traktSettings.trendingMovies.length > 0 && (
+              <div className="px-8 mt-12 mb-8">
+                <MediaShelf
+                  title="Trending Movies · Discovery"
+                  items={traktSettings.trendingMovies}
+                  onItemClick={(item) => navigate("/detail", { state: { item } })}
+                />
+              </div>
+            )}
+
+            {libraryType === "tv" && traktSettings?.trendingShows && traktSettings.trendingShows.length > 0 && (
+              <div className="px-8 mt-12 mb-8">
+                <MediaShelf
+                  title="Trending TV Shows · Discovery"
+                  items={traktSettings.trendingShows}
+                  onItemClick={(item) => navigate("/detail", { state: { item } })}
+                />
+              </div>
             )}
           </>
         )}

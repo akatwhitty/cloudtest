@@ -61,6 +61,8 @@ pub fn run() {
 
             let vlc = VlcManager::new(app.handle().clone());
             app.manage(vlc);
+            let dlna = commands::dlna::DlnaManager::new();
+            app.manage(dlna);
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -176,6 +178,10 @@ pub fn run() {
             commands::iptv::fetch_iptv_playlist,
             commands::iptv::check_xtream_account,
             commands::stream_proxy::get_stream_proxy_url,
+            commands::dlna::start_dlna_server,
+            commands::dlna::stop_dlna_server,
+            commands::dlna::get_dlna_status,
+            commands::dlna::get_tailscale_status,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

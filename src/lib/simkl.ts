@@ -86,26 +86,28 @@ export async function simklScrobble(
  * Strictly throttled to 1 refresh per 48 hours unless force=true.
  */
 export async function refreshSimklDiscovery(force = false): Promise<boolean> {
-  const { traktSettings, setTraktDiscoveryData } = useAppStore.getState();
+  const { traktSettings, setTraktDiscoveryData, setTraktSettings } = useAppStore.getState();
 
-  if (
-    !traktSettings?.enabled ||
-    !traktSettings?.discoveryShelvesEnabled ||
-    !traktSettings?.clientId
-  ) {
+  const clientId = traktSettings?.clientId?.trim();
+  if (!clientId) {
+    return false;
+  }
+
+  // If user explicitly switched discovery shelves OFF, and it's not a forced manual refresh, skip
+  if (!force && traktSettings?.discoveryShelvesEnabled === false) {
     return false;
   }
 
   const now = Date.now();
   if (
     !force &&
-    traktSettings.lastDiscoveryFetchAt &&
+    traktSettings?.lastDiscoveryFetchAt &&
     now - traktSettings.lastDiscoveryFetchAt < FORTY_EIGHT_HOURS_MS
   ) {
     return true;
   }
 
-  const headers = getSimklHeaders(traktSettings.clientId, traktSettings.accessToken);
+  const headers = getSimklHeaders(clientId, traktSettings?.accessToken);
 
   try {
     const [moviesRes, showsRes] = await Promise.all([
@@ -165,6 +167,7 @@ export async function refreshSimklDiscovery(force = false): Promise<boolean> {
       anticipatedShows: [],
       lastDiscoveryFetchAt: now,
     });
+    setTraktSettings({ discoveryShelvesEnabled: true, enabled: true });
 
     return true;
   } catch (e) {

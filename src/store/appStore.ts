@@ -439,7 +439,7 @@ const defaultConfig: AppConfig = {
     enabled: false,
     clientId: "",
     scrobbleEnabled: false,
-    discoveryShelvesEnabled: false,
+    discoveryShelvesEnabled: true,
     lastDiscoveryFetchAt: 0,
     trendingMovies: [],
     anticipatedMovies: [],

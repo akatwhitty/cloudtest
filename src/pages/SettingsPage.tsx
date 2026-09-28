@@ -2,9 +2,17 @@ import { useState, useEffect, useMemo } from "react";
 import {
   Folder, Lock, RefreshCw, Key, Shield, AlertCircle, Play,
   Trash2, Plus, Edit2, X, Cloud, EyeOff, Save, Check, HardDrive, Share2, Compass,
-  Zap, ExternalLink, Loader2,
+  Zap, ExternalLink, Loader2, Radio, Tv, Wifi, Copy,
 } from "lucide-react";
 import { getVersion } from "@tauri-apps/api/app";
+import {
+  startDlnaServer,
+  stopDlnaServer,
+  getDlnaStatus,
+  getTailscaleStatus,
+  type DlnaStatus,
+  type TailscaleStatusResult,
+} from "../lib/dlna";
 import {
   useAppStore,
   isLocalPath,
@@ -32,7 +40,7 @@ import {
   useCloudTranscodeStore,
 } from "../lib/kaggleTranscode";
 
-type SettingsSection = "libraries" | "passes" | "apikeys" | "playback" | "adult" | "sync" | "diagnostics" | "trakt" | "transcoder";
+type SettingsSection = "libraries" | "passes" | "apikeys" | "playback" | "adult" | "sync" | "diagnostics" | "trakt" | "transcoder" | "dlna";
 
 const LIBRARY_TYPES: { value: LibraryType; label: string }[] = [
   { value: "movies", label: "Movies" },
@@ -115,12 +123,75 @@ export function SettingsPage() {
 
   // Telegram Drive WebDAV modal states
   const [showTelegramModal, setShowTelegramModal] = useState(false);
-  const [telegramRemoteName, setTelegramRemoteName] = useState("telegram");
-  const [telegramUrl, setTelegramUrl] = useState("http://127.0.0.1:8080/webdav");
+  const [telegramRemoteName, setTelegramRemoteName] = useState("telegram-drive");
+  const [telegramUrl, setTelegramUrl] = useState("http://127.0.0.1:8551/dav/fd881c0f554f776020c2b1edeae05899af73142dc3d768ab029638b9f01ca33d/");
   const [telegramUser, setTelegramUser] = useState("");
   const [telegramPass, setTelegramPass] = useState("");
   const [isConnectingTelegram, setIsConnectingTelegram] = useState(false);
   const [telegramError, setTelegramError] = useState<string | null>(null);
+
+  // DLNA & Xbox Casting state
+  const [dlnaStatus, setDlnaStatus] = useState<DlnaStatus | null>(null);
+  const [dlnaRemote, setDlnaRemote] = useState<string>("telegram-drive");
+  const [dlnaPath, setDlnaPath] = useState<string>("");
+  const [dlnaPort, setDlnaPort] = useState<number>(8200);
+  const [dlnaFriendlyName, setDlnaFriendlyName] = useState<string>("RcloneFlix (Xbox & TV)");
+  const [isOperatingDlna, setIsOperatingDlna] = useState<boolean>(false);
+
+  // Tailscale state
+  const [tailscaleStatus, setTailscaleStatus] = useState<TailscaleStatusResult | null>(null);
+  const [loadingTailscale, setLoadingTailscale] = useState<boolean>(false);
+
+  const fetchTailscaleStatus = async () => {
+    setLoadingTailscale(true);
+    try {
+      const res = await getTailscaleStatus();
+      setTailscaleStatus(res);
+    } catch {
+      setTailscaleStatus(null);
+    } finally {
+      setLoadingTailscale(false);
+    }
+  };
+
+  useEffect(() => {
+    if (section === "dlna" || section === "libraries") {
+      getDlnaStatus().then(setDlnaStatus).catch(() => {});
+      fetchTailscaleStatus();
+    }
+  }, [section]);
+
+  useEffect(() => {
+    if (remotes.length > 0 && !remotes.some((r) => r.name === dlnaRemote)) {
+      const td = remotes.find((r) => r.name === "telegram-drive" || r.name === "telegram");
+      setDlnaRemote(td ? td.name : remotes[0].name);
+    }
+  }, [remotes]);
+
+  const handleToggleDlna = async () => {
+    setIsOperatingDlna(true);
+    try {
+      if (dlnaStatus?.running) {
+        const res = await stopDlnaServer();
+        setDlnaStatus(res);
+        useToastStore.getState().addToast("DLNA Media Server stopped", "success");
+      } else {
+        const res = await startDlnaServer(
+          rcloneConfigPath,
+          dlnaRemote,
+          dlnaPath,
+          dlnaPort,
+          dlnaFriendlyName
+        );
+        setDlnaStatus(res);
+        useToastStore.getState().addToast(`DLNA Server active on port ${res.port}! Ready for Xbox & Smart TVs.`, "success");
+      }
+    } catch (err: any) {
+      useToastStore.getState().addToast(err?.message || String(err) || "Failed to operate DLNA server", "error");
+    } finally {
+      setIsOperatingDlna(false);
+    }
+  };
 
   const handleConnectTelegram = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -501,6 +572,14 @@ export function SettingsPage() {
             }`}
           >
             <Zap size={16} /> Cloud Transcoder
+          </button>
+          <button
+            onClick={() => setSection("dlna")}
+            className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg font-body text-sm transition-colors ${
+              section === "dlna" ? "bg-panel text-accent font-semibold" : "text-subtle hover:text-text"
+            }`}
+          >
+            <Radio size={16} /> DLNA &amp; Xbox
           </button>
         </nav>
 
@@ -1943,6 +2022,231 @@ export function SettingsPage() {
               </div>
 
               <CloudJobsActivityList />
+            </div>
+          </div>
+        )}
+
+        {/* DLNA Media Server & Xbox Streaming */}
+        {section === "dlna" && (
+          <div className="max-w-2xl space-y-6">
+            <div>
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-lg bg-accent/15 border border-accent/30 flex items-center justify-center text-accent">
+                  <Radio size={18} />
+                </div>
+                <h2 className="font-display text-3xl text-bright tracking-wide">DLNA &amp; XBOX STREAMING</h2>
+              </div>
+              <p className="text-subtle font-body text-sm mt-1">
+                Broadcast your cloud remotes directly across your home network. Xbox Media Player, Kodi, PlayStation, and Smart TVs auto-discover RcloneFlix with zero setup or transcoding lag.
+              </p>
+            </div>
+
+            {/* Server Controls Card */}
+            <div className="bg-panel border border-border rounded-xl p-5 space-y-5">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-3">
+                  <div className={`w-3 h-3 rounded-full ${dlnaStatus?.running ? "bg-emerald-400 animate-pulse ring-4 ring-emerald-500/20" : "bg-white/20"}`} />
+                  <div>
+                    <h3 className="font-heading font-semibold text-white text-sm">
+                      {dlnaStatus?.running ? "DLNA Server Active" : "DLNA Server Inactive"}
+                    </h3>
+                    <p className="text-xs text-subtle font-body mt-0.5">
+                      {dlnaStatus?.running
+                        ? `Broadcasting on 0.0.0.0:${dlnaStatus.port} (${dlnaStatus.friendly_name})`
+                        : "Turn on to share media with Xbox, Kodi, and Smart TVs on your Wi-Fi."}
+                    </p>
+                  </div>
+                </div>
+
+                <button
+                  onClick={handleToggleDlna}
+                  disabled={isOperatingDlna}
+                  className={`text-xs py-2 px-4 rounded-lg font-medium transition-colors flex items-center gap-1.5 ${
+                    dlnaStatus?.running
+                      ? "btn-danger"
+                      : "btn-accent"
+                  }`}
+                >
+                  {isOperatingDlna && <Loader2 size={13} className="animate-spin" />}
+                  <span>{dlnaStatus?.running ? "Stop Server" : "Start DLNA Server"}</span>
+                </button>
+              </div>
+
+              {dlnaStatus?.error && (
+                <div className="p-3 rounded-lg bg-red-950/40 border border-red-800/40 text-red-300 text-xs flex items-center gap-2">
+                  <AlertCircle size={14} className="shrink-0" />
+                  <span>{dlnaStatus.error}</span>
+                </div>
+              )}
+
+              {/* Configuration Inputs */}
+              <div className="grid grid-cols-2 gap-4 border-t border-border/80 pt-4">
+                <div>
+                  <label className="block text-xs font-medium text-white mb-1.5">Source Remote</label>
+                  <select
+                    value={dlnaRemote}
+                    onChange={(e) => setDlnaRemote(e.target.value)}
+                    disabled={dlnaStatus?.running}
+                    className="input-field w-full text-xs font-mono"
+                  >
+                    {remotes.map((r) => (
+                      <option key={r.name} value={r.name}>
+                        {r.name} ({r.type})
+                      </option>
+                    ))}
+                    {remotes.length === 0 && <option value="telegram-drive">telegram-drive</option>}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-white mb-1.5">Subfolder (Optional)</label>
+                  <input
+                    type="text"
+                    value={dlnaPath}
+                    onChange={(e) => setDlnaPath(e.target.value)}
+                    disabled={dlnaStatus?.running}
+                    placeholder="e.g. Movies TD or leave empty for root"
+                    className="input-field w-full text-xs font-mono"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-white mb-1.5">Friendly Server Name</label>
+                  <input
+                    type="text"
+                    value={dlnaFriendlyName}
+                    onChange={(e) => setDlnaFriendlyName(e.target.value)}
+                    disabled={dlnaStatus?.running}
+                    placeholder="RcloneFlix (Xbox & TV)"
+                    className="input-field w-full text-xs"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-white mb-1.5">LAN Port</label>
+                  <input
+                    type="number"
+                    value={dlnaPort}
+                    onChange={(e) => setDlnaPort(parseInt(e.target.value) || 8200)}
+                    disabled={dlnaStatus?.running}
+                    className="input-field w-full text-xs font-mono"
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Device Quick Connect Instructions */}
+            <div className="bg-panel border border-border rounded-xl p-5 space-y-4">
+              <h3 className="font-heading font-semibold text-white text-sm flex items-center gap-2">
+                <Tv size={15} className="text-accent" />
+                How to Play Media on Your Devices
+              </h3>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs text-subtle font-body">
+                <div className="p-3.5 rounded-lg bg-surface/50 border border-border/70 space-y-1.5">
+                  <div className="flex items-center gap-2 text-white font-medium">
+                    <span className="text-accent font-mono text-sm">🎮</span>
+                    <span>Xbox (One, Series X/S)</span>
+                  </div>
+                  <p className="leading-relaxed">
+                    Open <strong className="text-white">Xbox Media Player</strong> or <strong className="text-white">Kodi</strong> on your console. Navigate to <em>Media Servers</em>. Choose <em>"{dlnaFriendlyName}"</em> to stream immediately!
+                  </p>
+                </div>
+
+                <div className="p-3.5 rounded-lg bg-surface/50 border border-border/70 space-y-1.5">
+                  <div className="flex items-center gap-2 text-white font-medium">
+                    <span className="text-accent font-mono text-sm">📺</span>
+                    <span>Smart TVs &amp; Media Boxes</span>
+                  </div>
+                  <p className="leading-relaxed">
+                    Open <strong className="text-white">VLC</strong>, <strong className="text-white">Infuse</strong>, or your TV's built-in media browser. Select <em>Local Network</em> &rarr; <em>RcloneFlix</em>. Zero transcoding, direct 4K playback.
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            {/* Tailscale Remote WebDAV Assistant */}
+            <div className="bg-panel border border-border rounded-xl p-5 space-y-4">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <Wifi size={16} className="text-accent" />
+                  <h3 className="font-heading font-semibold text-white text-sm">
+                    Tailscale Remote Access (WebDAV Funnel)
+                  </h3>
+                </div>
+                <button
+                  onClick={fetchTailscaleStatus}
+                  disabled={loadingTailscale}
+                  className="btn-secondary text-[11px] py-1 px-2.5 flex items-center gap-1"
+                >
+                  <RefreshCw size={11} className={loadingTailscale ? "animate-spin" : ""} />
+                  <span>Refresh</span>
+                </button>
+              </div>
+
+              <p className="text-xs text-subtle font-body">
+                Make your local Telegram-Drive WebDAV accessible from any device or web app in the world using Tailscale Funnel with automatic HTTPS certificates.
+              </p>
+
+              {tailscaleStatus?.installed ? (
+                <div className="p-3.5 rounded-lg bg-surface/60 border border-border/80 space-y-2.5 text-xs">
+                  <div className="flex items-center justify-between">
+                    <span className="text-subtle">Tailscale Status:</span>
+                    <span className={`font-mono text-xs font-semibold px-2 py-0.5 rounded ${
+                      tailscaleStatus.running ? "bg-emerald-950/50 text-emerald-400 border border-emerald-800/40" : "bg-amber-950/50 text-amber-400 border border-amber-800/40"
+                    }`}>
+                      {tailscaleStatus.backend_state}
+                    </span>
+                  </div>
+
+                  {tailscaleStatus.dns_name && (
+                    <div className="flex items-center justify-between pt-1">
+                      <span className="text-subtle">Machine DNS:</span>
+                      <span className="font-mono text-white text-xs">{tailscaleStatus.dns_name}</span>
+                    </div>
+                  )}
+
+                  {tailscaleStatus.running && tailscaleStatus.dns_name ? (
+                    <div className="pt-2 border-t border-border/60 space-y-2">
+                      <p className="text-subtle">Your Public WebDAV Funnel URL:</p>
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="text"
+                          readOnly
+                          value={`https://${tailscaleStatus.dns_name}:8443/dav/fd881c0f554f776020c2b1edeae05899af73142dc3d768ab029638b9f01ca33d/`}
+                          className="input-field text-xs font-mono flex-1 text-emerald-400"
+                        />
+                        <button
+                          onClick={() => {
+                            navigator.clipboard.writeText(`https://${tailscaleStatus.dns_name}:8443/dav/fd881c0f554f776020c2b1edeae05899af73142dc3d768ab029638b9f01ca33d/`);
+                            useToastStore.getState().addToast("Public WebDAV Funnel URL copied!", "success");
+                          }}
+                          className="btn-secondary text-xs py-2 px-3 flex items-center gap-1 shrink-0"
+                        >
+                          <Copy size={12} /> Copy
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="pt-2 border-t border-border/60">
+                      <p className="text-amber-300/90 text-xs">
+                        Tailscale is installed but logged out. Run <code className="font-mono bg-black/40 px-1 py-0.5 rounded text-white">tailscale up</code> or log in to generate your public URL.
+                      </p>
+                    </div>
+                  )}
+
+                  <div className="pt-2 border-t border-border/40 text-[11px] text-subtle space-y-1">
+                    <p className="font-medium text-white/80">Funnel Terminal Command:</p>
+                    <code className="block bg-black/50 p-2 rounded text-accent font-mono select-all">
+                      tailscale serve --bg --https 8443 http://127.0.0.1:8551 &amp;&amp; tailscale funnel 8443 on
+                    </code>
+                  </div>
+                </div>
+              ) : (
+                <div className="p-3.5 rounded-lg bg-surface/40 border border-border/60 text-xs text-subtle">
+                  Tailscale CLI is not detected on this system. Install Tailscale to enable public zero-configuration HTTPS tunnels for WebDAV.
+                </div>
+              )}
             </div>
           </div>
         )}
