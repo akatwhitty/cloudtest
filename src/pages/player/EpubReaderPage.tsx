@@ -109,6 +109,9 @@ export function EpubReaderPage() {
 
   const [currentCfi, setCurrentCfi] = useState<string | null>(null);
   const [currentPercentage, setCurrentPercentage] = useState<number>(0);
+  const currentCfiRef = useRef<string | null>(null);
+  const currentPercentageRef = useRef<number>(0);
+  const lastSavedAudioTimeRef = useRef<number>(0);
   const sessionId = useRef(`epub-${Date.now()}`);
 
   // ── Whispersync & Immersion Reading State ─────────────────────────────────
@@ -304,32 +307,52 @@ export function EpubReaderPage() {
 
         const existing = watchProgress[item.id];
 
-        // Generate location index for accurate percentage mapping
-        book.ready.then(() => {
-          book.locations.generate(1024).then(() => {
-            if (startPercentage !== undefined && startPercentage > 0) {
-              const cfi = book.locations.cfiFromPercentage(startPercentage);
-              if (cfi) rendition.display(cfi);
-            }
-          }).catch(() => {});
-        });
-
-        if (startPercentage === undefined) {
-          await rendition.display(existing?.cfi);
+        // 1. Immediately display the book (at saved CFI or start of book)
+        try {
+          if (existing?.cfi) {
+            await rendition.display(existing.cfi);
+          } else {
+            await rendition.display();
+          }
+        } catch (dispErr) {
+          console.warn("Failed to display target CFI, falling back to beginning:", dispErr);
+          try {
+            await rendition.display();
+          } catch (innerErr) {
+            console.error("Failed to display EPUB start:", innerErr);
+          }
         }
         setLoading(false);
+
+        // 2. Non-blocking background generation of location CFI map
+        book.ready.then(() => {
+          book.locations.generate(1600).then(() => {
+            if (mounted && startPercentage !== undefined && startPercentage > 0 && !existing?.cfi) {
+              try {
+                const targetCfi = book.locations.cfiFromPercentage(startPercentage);
+                if (targetCfi) rendition.display(targetCfi);
+              } catch (e) {
+                console.warn("Failed jumping to startPercentage:", e);
+              }
+            }
+          }).catch((err) => {
+            console.warn("Background locations.generate error (non-fatal):", err);
+          });
+        }).catch(() => {});
 
         rendition.on("relocated", (loc: EpubLocation) => {
           if (loc?.start?.cfi && item) {
             const cfi = loc.start.cfi;
-            setCurrentCfi(cfi);
+            currentCfiRef.current = cfi;
 
             let pct = loc.start.percentage ?? 0;
             if ((!pct || pct <= 0) && bookRef.current?.locations) {
               try {
-                pct = bookRef.current.locations.percentageFromCfi(cfi);
+                pct = bookRef.current.locations.percentageFromCfi(cfi) || 0;
               } catch {}
             }
+            currentPercentageRef.current = pct;
+            setCurrentCfi(cfi);
             setCurrentPercentage(pct);
 
             updateWatchProgress({
@@ -363,21 +386,23 @@ export function EpubReaderPage() {
     };
   }, [item?.id]);
 
-  // Save audiobook progress when unmounting or audio time updates
+  // Save audiobook progress periodically (throttled to avoid re-render loops)
   useEffect(() => {
     if (!matchingAudiobook || !audioCurrentTime) return;
     const dur = audioDuration || matchingAudiobook.duration || 0;
-    const pct = dur > 0 ? audioCurrentTime / dur : currentPercentage;
-
-    updateWatchProgress({
-      itemId: matchingAudiobook.id,
-      position: audioCurrentTime,
-      duration: dur,
-      percentage: pct,
-      completed: pct >= 0.95,
-      lastWatchedAt: Date.now(),
-    });
-  }, [matchingAudiobook?.id, audioCurrentTime, audioDuration]);
+    if (Math.abs(audioCurrentTime - lastSavedAudioTimeRef.current) >= 5) {
+      lastSavedAudioTimeRef.current = audioCurrentTime;
+      const pct = dur > 0 ? audioCurrentTime / dur : currentPercentageRef.current;
+      updateWatchProgress({
+        itemId: matchingAudiobook.id,
+        position: audioCurrentTime,
+        duration: dur,
+        percentage: pct,
+        completed: pct >= 0.95,
+        lastWatchedAt: Date.now(),
+      });
+    }
+  }, [matchingAudiobook?.id, audioCurrentTime, audioDuration, updateWatchProgress]);
 
   const changeFontSize = (delta: number) => {
     const next = Math.max(12, Math.min(28, settings.fontSize + delta));
@@ -426,9 +451,36 @@ export function EpubReaderPage() {
               setAudioDuration(audioRef.current.duration);
             }
           }}
-          onEnded={() => setAudioPlaying(false)}
+          onEnded={() => {
+            setAudioPlaying(false);
+            if (matchingAudiobook) {
+              const dur = audioDuration || matchingAudiobook.duration || 0;
+              updateWatchProgress({
+                itemId: matchingAudiobook.id,
+                position: dur,
+                duration: dur,
+                percentage: 1.0,
+                completed: true,
+                lastWatchedAt: Date.now(),
+              });
+            }
+          }}
           onPlay={() => setAudioPlaying(true)}
-          onPause={() => setAudioPlaying(false)}
+          onPause={() => {
+            setAudioPlaying(false);
+            if (matchingAudiobook && audioRef.current) {
+              const pos = audioRef.current.currentTime;
+              const dur = audioDuration || matchingAudiobook.duration || 0;
+              updateWatchProgress({
+                itemId: matchingAudiobook.id,
+                position: pos,
+                duration: dur,
+                percentage: dur > 0 ? pos / dur : currentPercentageRef.current,
+                completed: dur > 0 && pos >= dur * 0.95,
+                lastWatchedAt: Date.now(),
+              });
+            }
+          }}
         />
       )}
 

@@ -30,6 +30,33 @@ pub fn infer_referer(target_url: &str) -> String {
     }
 }
 
+/// Infers the matching Origin header (without trailing slash) for CDNs enforcing origin protection.
+pub fn infer_origin(referer_or_url: &str) -> String {
+    let lower = referer_or_url.to_lowercase();
+    if lower.contains("vidmoly") {
+        "https://vidmoly.biz".to_string()
+    } else if lower.contains("saturn.") || lower.contains("jupiter.") || lower.contains("moviebite") {
+        "https://moviebite.org".to_string()
+    } else if lower.contains("pornhub") || lower.contains("phncdn") {
+        "https://www.pornhub.com".to_string()
+    } else if lower.contains("cinextream") || lower.contains("workers.dev") {
+        "https://cinextream.cc".to_string()
+    } else if let Ok(parsed) = reqwest::Url::parse(referer_or_url) {
+        if let Some(host) = parsed.host_str() {
+            let scheme = parsed.scheme();
+            if let Some(port) = parsed.port() {
+                format!("{}://{}:{}", scheme, host, port)
+            } else {
+                format!("{}://{}", scheme, host)
+            }
+        } else {
+            referer_or_url.trim_end_matches('/').to_string()
+        }
+    } else {
+        referer_or_url.trim_end_matches('/').to_string()
+    }
+}
+
 pub fn url_encode(input: &str) -> String {
     let mut encoded = String::with_capacity(input.len() * 3);
     for b in input.bytes() {
@@ -133,6 +160,7 @@ async fn handle_proxy_connection(
 Access-Control-Allow-Origin: *\r\n\
 Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n\
 Access-Control-Allow-Headers: *\r\n\
+Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges, Content-Type\r\n\
 Access-Control-Max-Age: 86400\r\n\
 Connection: close\r\n\r\n";
         socket.write_all(resp.as_bytes()).await?;
@@ -160,6 +188,8 @@ Connection: close\r\n\r\n";
         None => {
             let not_found = "HTTP/1.1 400 Bad Request\r\n\
 Access-Control-Allow-Origin: *\r\n\
+Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n\
+Access-Control-Allow-Headers: *\r\n\
 Content-Type: text/plain\r\n\
 Connection: close\r\n\r\n\
 Missing url parameter";
@@ -169,6 +199,7 @@ Missing url parameter";
     };
 
     let referer = custom_referer.unwrap_or_else(|| infer_referer(&target_url));
+    let origin = infer_origin(&referer);
 
     let mut req_builder = if method.eq_ignore_ascii_case("HEAD") {
         client.head(&target_url)
@@ -182,6 +213,7 @@ Missing url parameter";
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
         )
         .header("Referer", &referer)
+        .header("Origin", &origin)
         .header("Accept", "*/*");
 
     if let Some(range) = client_range {
@@ -195,6 +227,8 @@ Missing url parameter";
             let err_resp = format!(
                 "HTTP/1.1 502 Bad Gateway\r\n\
 Access-Control-Allow-Origin: *\r\n\
+Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n\
+Access-Control-Allow-Headers: *\r\n\
 Content-Type: text/plain\r\n\
 Connection: close\r\n\r\n\
 Upstream error: {}",
@@ -231,6 +265,7 @@ Content-Length: {}\r\n\
 Access-Control-Allow-Origin: *\r\n\
 Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n\
 Access-Control-Allow-Headers: *\r\n\
+Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges, Content-Type\r\n\
 Connection: close\r\n\r\n",
             rewritten.len()
         );
@@ -244,7 +279,7 @@ Connection: close\r\n\r\n",
 Access-Control-Allow-Origin: *\r\n\
 Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n\
 Access-Control-Allow-Headers: *\r\n\
-Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\n\
+Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges, Content-Type\r\n\
 Accept-Ranges: bytes\r\n\
 Content-Type: {}\r\n",
             status.as_u16(),

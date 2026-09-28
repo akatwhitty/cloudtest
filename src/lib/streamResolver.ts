@@ -190,6 +190,15 @@ export async function resolveWebStreamUrl(url: string): Promise<string> {
       const decrypted = await decryptCineXtreamInBrowser(payload);
       return await getStreamProxyUrl(decrypted);
     }
+    // If on Windows and resolved stream is a remote HTTP(S) m3u8 or video not yet proxied, wrap it with getStreamProxyUrl to guarantee zero CORS/Origin errors
+    const isWin = typeof navigator !== "undefined" && /win/i.test(navigator.platform || navigator.userAgent);
+    if (isWin && resolved.startsWith("http") && !resolved.includes("127.0.0.1") && (resolved.includes(".m3u8") || resolved.includes("workers.dev") || resolved.includes("moviebite") || resolved.includes("vidmoly") || resolved.includes("bright") || resolved.includes("nebula"))) {
+      try {
+        return await getStreamProxyUrl(resolved);
+      } catch {
+        return resolved;
+      }
+    }
     return resolved;
   } catch (err) {
     console.warn("Failed to resolve stream URL JIT, falling back to original:", err);

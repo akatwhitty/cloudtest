@@ -1,6 +1,6 @@
 # RcloneFlix: Known Bugs, Root Cause Analysis & Fix Documentation
 
-Authoritative record of identified bugs, their root causes, and resolution status for **RcloneFlix v0.6.35**.
+Authoritative record of identified bugs, their root causes, and resolution status for **RcloneFlix v0.6.38**.
 
 **Status values mean exactly what they say.** `RESOLVED` requires the fix to be present in
 committed code and verified — by `cargo check` / `tsc`, by grepping for the symbol the fix
@@ -119,6 +119,10 @@ switching, rclone bundling) that were never written, and the claims were believe
 75. [Yomi.to Anime CineXtream WebAssembly Decryption on Windows (Zero-Node)](#75-yomito-anime-cinextream-webassembly-decryption-on-windows-zero-node)
 76. [Whispersync & Immersion Reading for Ebooks and Audiobooks](#76-whispersync--immersion-reading-for-ebooks-and-audiobooks)
 77. [IPTV Xtream Codes API Server & Player Integration](#77-iptv-xtream-codes-api-server--player-integration)
+
+**Resolved in v0.6.38**
+78. [Windows Web Stream CDN "Origin Header Missing" CORS Policy Failure](#78-windows-web-stream-cdn-origin-header-missing-cors-policy-failure)
+79. [EPUB Reader Rendering Regression on Linux WebKitGTK](#79-epub-reader-rendering-regression-on-linux-webkitgtk)
 
 **Historical / Superseded**
 * Items 21, 22, 24 superseded by items 30 and 38.
@@ -1142,7 +1146,51 @@ switching, rclone bundling) that were never written, and the claims were believe
 * **Status:** `RESOLVED` (v0.6.37)
 
 ---
-*Document updated: 27 September 2026 — v0.6.37*
+
+### 78. Windows Web Stream CDN "Origin Header Missing" CORS Policy Failure
+* **Symptom:**
+  - On the Windows build, web stream video playback for DirectPlay portals (MovieBite, CineXtream/Yomi, BaddiesEast, Vidmoly, Pornhub) failed with "origin header missing" or CORS access violations, whereas the same streams played in the Linux package.
+* **Root Cause:**
+  - On Linux (.deb), streams containing `.m3u8` or from external video portals were automatically handed off to native libVLC, which runs outside the browser sandbox and bypasses browser CORS.
+  - On Windows, video playback was intentionally routed to Chromium WebView2 (`useHtml5Video = true`) with `hls.js` to eliminate VLC airspace window overdraw over HTML app controls.
+  - Chromium WebView2 enforces strict CORS policies for in-browser `fetch` / `XHR` requests. When streams were fetched directly without the local proxy, or when the local async proxy forwarded requests upstream without spoofing the `Origin` header (`req_builder` previously set only `Referer` and `User-Agent`), Cloudflare and upstream CDNs rejected requests with `403 Forbidden` / `"origin header missing"`.
+* **Fix:**
+  1. **Upstream Origin Header Spoofing (`stream_proxy.rs`):**
+     - Implemented `infer_origin(referer_or_url)` to derive the exact matching origin (e.g. `https://moviebite.org`, `https://vidmoly.biz`, `https://cinextream.cc`, `https://www.pornhub.com`) without a trailing slash.
+     - Added `.header("Origin", &origin)` and `.header("Referer", &referer)` on all upstream requests dispatched by the local proxy.
+  2. **Full Permissive CORS Headers on Proxy Responses (`stream_proxy.rs`):**
+     - Ensured all proxy responses (including 200 M3U8, 204 OPTIONS preflight, media chunks, and error responses) return:
+       `Access-Control-Allow-Origin: *`
+       `Access-Control-Allow-Methods: GET, HEAD, OPTIONS`
+       `Access-Control-Allow-Headers: *`
+       `Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges, Content-Type`
+  3. **Universal Web Video Stream Proxy Wrapping (`stream_ingest.rs` & `streamResolver.ts`):**
+     - Updated `resolve_web_stream_url` to automatically wrap any scraped web video streams, HLS playlists, or CDN URLs in `get_stream_proxy_url`, ensuring Windows WebView2 requests are routed through `127.0.0.1:{port}` and completely immune to CORS or hotlink rejections.
+* **Status:** `RESOLVED` (v0.6.38)
+
+---
+
+### 79. EPUB Reader Rendering Regression on Linux WebKitGTK
+* **Symptom:**
+  - On the Linux `.deb` package, opening an EPUB book left the reader stuck on "Downloading EPUB from remote…" or displaying a blank container without rendering book pages.
+* **Root Cause:**
+  - When Whispersync immersion reading was introduced, `rendition.display()` was wrapped inside a conditional block that awaited `book.locations.generate(1024)`.
+  - On WebKitGTK / JavaScriptCore on Linux, `locations.generate(1024)` performs synchronous, heavy DOM traversal across all EPUB spine documents, which takes 20–30+ seconds or freezes on large books.
+  - When `startPercentage` was 0 or undefined, `rendition.display()` was delayed or skipped.
+  - Furthermore, `rendition.on("relocated")` fired state updates (`setCurrentPercentage`) that triggered component re-renders while `rendition.display()` was still attaching iframes into the container DOM, resetting the WebKitGTK layout. Additionally, companion audio time updates (`onTimeUpdate`) triggered unthrottled `updateWatchProgress` calls 4 times per second, flooding Zustand and causing re-render storms.
+* **Fix:**
+  1. **Immediate Unblocked `rendition.display()` (`EpubReaderPage.tsx`):**
+     - Restored immediate, unconditional `await rendition.display(existing?.cfi || undefined)` and `setLoading(false)`.
+     - Wrapped target CFI display in a try/catch that automatically falls back to the beginning of the book (`rendition.display()`) if a saved CFI is stale or invalid.
+  2. **Non-blocking Background Location Generation (`EpubReaderPage.tsx`):**
+     - Decoupled `book.locations.generate(1600)` into a separate, non-blocking background task with `.catch(() => {})`. If `startPercentage > 0` was requested, the reader navigates to `cfiFromPercentage` only once background locations are ready, without delaying initial page render.
+  3. **DOM Stabilization & Throttled Progress Saves (`EpubReaderPage.tsx`):**
+     - Added `currentCfiRef` and `currentPercentageRef` to track position without causing React render cascades.
+     - Throttled companion audiobook progress updates to >= 5 seconds or upon pause/ended/unmount, preventing render loops in WebKitGTK.
+* **Status:** `RESOLVED` (v0.6.38)
+
+---
+*Document updated: 27 September 2026 — v0.6.38*
 
 
 

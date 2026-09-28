@@ -2852,7 +2852,7 @@ pub async fn resolve_web_stream_url(url: String) -> Result<String, String> {
 
     if is_direct_media_url(&trimmed) && !trimmed.contains("streamtape") && !trimmed.contains("moviebite") && !trimmed.contains("pornhub") {
         let lower = trimmed.to_lowercase();
-        if lower.contains("vidmoly") || lower.contains("saturn.") || lower.contains("jupiter.") || lower.contains("phncdn") {
+        if !trimmed.starts_with("http://127.0.0.1") && (lower.contains("vidmoly") || lower.contains("saturn.") || lower.contains("jupiter.") || lower.contains("phncdn") || lower.contains(".m3u8")) {
             let referer = crate::commands::stream_proxy::infer_referer(&trimmed);
             if let Ok(proxied) = crate::commands::stream_proxy::get_stream_proxy_url(trimmed.clone(), Some(referer)).await {
                 return Ok(proxied);
@@ -2868,10 +2868,27 @@ pub async fn resolve_web_stream_url(url: String) -> Result<String, String> {
         info!(target: "stream", "Successfully resolved direct stream via provider '{}': {}", info.provider, stream);
         let lower = stream.to_lowercase();
         let orig_lower = trimmed.to_lowercase();
-        if lower.contains("vidmoly") || lower.contains("saturn.") || lower.contains("jupiter.")
-            || lower.contains("moviebite") || lower.contains("pornhub") || lower.contains("phncdn")
-            || orig_lower.contains("vidmoly") || orig_lower.contains("moviebite") || orig_lower.contains("baddieseast") || orig_lower.contains("pornhub")
-        {
+        if !stream.starts_with("http://127.0.0.1") && (
+            lower.contains(".m3u8")
+                || lower.contains("vidmoly")
+                || lower.contains("saturn.")
+                || lower.contains("jupiter.")
+                || lower.contains("moviebite")
+                || lower.contains("pornhub")
+                || lower.contains("phncdn")
+                || lower.contains("workers.dev")
+                || lower.contains("bright")
+                || lower.contains("nebula")
+                || lower.contains("gogoanime")
+                || orig_lower.contains("vidmoly")
+                || orig_lower.contains("moviebite")
+                || orig_lower.contains("baddieseast")
+                || orig_lower.contains("yomi")
+                || orig_lower.contains("cinextream")
+                || orig_lower.contains("brokensilenze")
+                || orig_lower.contains("gogoanime")
+                || orig_lower.contains("pornhub")
+        ) {
             let referer = crate::commands::stream_proxy::infer_referer(&stream);
             if let Ok(proxied) = crate::commands::stream_proxy::get_stream_proxy_url(stream.clone(), Some(referer)).await {
                 info!(target: "stream", "Wrapped CDN stream in local stream proxy: {}", proxied);
