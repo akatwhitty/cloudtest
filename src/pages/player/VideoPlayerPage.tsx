@@ -14,8 +14,14 @@ import { FavoriteButton } from "../../components/common/FavoriteButton";
 import { AddToPlaylistButton } from "../../components/playlist/AddToPlaylistButton";
 import { resolveWebStreamUrl } from "../../lib/streamResolver";
 import { traktScrobble } from "../../lib/trakt";
+import { simklScrobble } from "../../lib/simkl";
 import { useToastStore } from "../../store/toastStore";
 import Hls from "hls.js";
+
+function scrobblePlayback(action: "start" | "pause" | "stop", item: MediaItem, pct: number) {
+  simklScrobble(action, item, pct);
+  traktScrobble(action, item, pct);
+}
 
 type PlayerState = {
   playing: boolean;
@@ -421,7 +427,7 @@ export function VideoPlayerPage() {
       lastWatchedAt: Date.now(),
     });
     if (dur > 0) {
-      traktScrobble("stop", item, 100);
+      scrobblePlayback("stop", item, 100);
     }
 
     if (nextEpisode) {
@@ -454,7 +460,7 @@ export function VideoPlayerPage() {
         lastWatchedAt: Date.now(),
       });
       if (dur > 0) {
-        traktScrobble("stop", item, (pos / dur) * 100);
+        scrobblePlayback("stop", item, (pos / dur) * 100);
       }
     }
     if (window.history.state && window.history.state.idx > 0) {
@@ -962,7 +968,7 @@ export function VideoPlayerPage() {
           completed: pos / dur > 0.9,
           lastWatchedAt: Date.now(),
         });
-        traktScrobble("stop", item, (pos / dur) * 100);
+        scrobblePlayback("stop", item, (pos / dur) * 100);
       }
     };
   }, [item?.id]);
@@ -987,21 +993,21 @@ export function VideoPlayerPage() {
       if (videoRef.current.paused) {
         videoRef.current.play();
         setPs((s) => ({ ...s, playing: true }));
-        if (item) traktScrobble("start", item, curPct);
+        if (item) scrobblePlayback("start", item, curPct);
       } else {
         videoRef.current.pause();
         setPs((s) => ({ ...s, playing: false }));
-        if (item) traktScrobble("pause", item, curPct);
+        if (item) scrobblePlayback("pause", item, curPct);
       }
     } else {
       setPs((s) => {
         if (s.playing) {
           invoke("player_pause").catch(() => {});
-          if (item) traktScrobble("pause", item, curPct);
+          if (item) scrobblePlayback("pause", item, curPct);
           return { ...s, playing: false };
         } else {
           invoke("player_play").catch(() => {});
-          if (item) traktScrobble("start", item, curPct);
+          if (item) scrobblePlayback("start", item, curPct);
           return { ...s, playing: true };
         }
       });

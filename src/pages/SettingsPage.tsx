@@ -24,6 +24,7 @@ import { CreateAccessPassModal } from "../components/accessPass/CreateAccessPass
 import { ImportAccessPassModal } from "../components/accessPass/ImportAccessPassModal";
 import { removeSharedPass, revokeIssuedPass, formatDuration, syncIssuedPasses } from "../lib/accessPass";
 import { refreshTraktDiscovery } from "../lib/trakt";
+import { refreshSimklDiscovery } from "../lib/simkl";
 import {
   testKaggleConnection,
   loadKaggleCredentials,
@@ -89,7 +90,6 @@ export function SettingsPage() {
   // Form states
   const [tmdbInput, setTmdbInput] = useState(tmdbApiKey);
   const [pornDbInput, setPornDbInput] = useState(thePornDbApiKey);
-  const [googleClientIdInput, setGoogleClientIdInput] = useState(googleClientId);
   const [savedApiKeys, setSavedApiKeys] = useState(false);
 
   // Kaggle Transcoder states
@@ -111,6 +111,41 @@ export function SettingsPage() {
   const [traktTokenInput, setTraktTokenInput] = useState(traktSettings?.accessToken || "");
   const [savedTrakt, setSavedTrakt] = useState(false);
   const [refreshingTrakt, setRefreshingTrakt] = useState(false);
+
+  // Update checker states
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [updateStatus, setUpdateStatus] = useState<{ isNewer: boolean; message: string; url?: string } | null>(null);
+
+  const handleCheckForUpdates = async () => {
+    setCheckingUpdates(true);
+    setUpdateStatus(null);
+    try {
+      const res = await fetch("https://api.github.com/repos/ashim3000/rcloneflix/releases/latest");
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      const latestTag = (data.tag_name || "").replace(/^v/, "").trim();
+      const currentVer = (version || "").replace(/^v/, "").trim();
+      if (latestTag && latestTag !== currentVer) {
+        setUpdateStatus({
+          isNewer: true,
+          message: `Update available: v${latestTag}`,
+          url: data.html_url,
+        });
+      } else {
+        setUpdateStatus({
+          isNewer: false,
+          message: "You're up to date!",
+        });
+      }
+    } catch {
+      setUpdateStatus({
+        isNewer: false,
+        message: "Could not reach GitHub releases.",
+      });
+    } finally {
+      setCheckingUpdates(false);
+    }
+  };
 
   // Telegram Drive WebDAV modal states
   const [showTelegramModal, setShowTelegramModal] = useState(false);
@@ -217,12 +252,15 @@ export function SettingsPage() {
 
   const handleRefreshTraktDiscoveryNow = async () => {
     setRefreshingTrakt(true);
-    const ok = await refreshTraktDiscovery(true);
+    let ok = await refreshSimklDiscovery(true);
+    if (!ok) {
+      ok = await refreshTraktDiscovery(true);
+    }
     setRefreshingTrakt(false);
     if (ok) {
-      useToastStore.getState().addToast("Trakt discovery shelves updated!", "success");
+      useToastStore.getState().addToast("Discovery shelves updated!", "success");
     } else {
-      useToastStore.getState().addToast("Failed to refresh Trakt discovery. Check Client ID.", "error");
+      useToastStore.getState().addToast("Failed to refresh discovery shelves. Check your API Client ID.", "error");
     }
   };
 
@@ -313,16 +351,14 @@ export function SettingsPage() {
   useEffect(() => {
     setTmdbInput(tmdbApiKey);
     setPornDbInput(thePornDbApiKey);
-    setGoogleClientIdInput(googleClientId);
     setKaggleUserInput(kaggleUsername);
     setKaggleKeyInput(kaggleKey);
-  }, [tmdbApiKey, thePornDbApiKey, googleClientId, kaggleUsername, kaggleKey]);
+  }, [tmdbApiKey, thePornDbApiKey, kaggleUsername, kaggleKey]);
 
 
   const handleSaveApiKeys = () => {
     setTmdbApiKey(tmdbInput.trim());
     setThePornDbApiKey(pornDbInput.trim());
-    setGoogleClientId(googleClientIdInput.trim());
     setSavedApiKeys(true);
     useToastStore.getState().addToast("Settings & API keys saved successfully!", "success");
     setTimeout(() => setSavedApiKeys(false), 2500);
@@ -476,7 +512,7 @@ export function SettingsPage() {
               section === "sync" ? "bg-panel text-accent font-semibold" : "text-subtle hover:text-text"
             }`}
           >
-            <Cloud size={16} /> Google Sync
+            <Cloud size={16} /> Backup & Restore
           </button>
           <button
             onClick={() => setSection("trakt")}
@@ -484,7 +520,7 @@ export function SettingsPage() {
               section === "trakt" ? "bg-panel text-accent font-semibold" : "text-subtle hover:text-text"
             }`}
           >
-            <Compass size={16} /> Trakt & Discovery
+            <Compass size={16} /> Scrobbling & Discovery
           </button>
           <button
             onClick={() => setSection("transcoder")}
@@ -496,8 +532,34 @@ export function SettingsPage() {
           </button>
         </nav>
 
-        <div className="mt-auto pt-4 border-t border-border">
-          <span className="font-mono text-xs text-subtle">RcloneFlix v{version || "—"}</span>
+        <div className="mt-auto pt-4 border-t border-border space-y-2">
+          <div className="flex items-center justify-between">
+            <span className="font-mono text-xs text-subtle">RcloneFlix v{version || "—"}</span>
+            <button
+              onClick={handleCheckForUpdates}
+              disabled={checkingUpdates}
+              title="Check GitHub for latest release"
+              className="text-[11px] text-accent hover:underline flex items-center gap-1 font-body disabled:opacity-50"
+            >
+              <RefreshCw size={11} className={checkingUpdates ? "animate-spin" : ""} />
+              <span>{checkingUpdates ? "Checking…" : "Check updates"}</span>
+            </button>
+          </div>
+          {updateStatus && (
+            <p className={`text-[10px] font-body ${updateStatus.isNewer ? "text-emerald-400 font-semibold" : "text-subtle"}`}>
+              {updateStatus.message}
+              {updateStatus.url && (
+                <a
+                  href={updateStatus.url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="ml-1 text-accent underline inline-block"
+                >
+                  View
+                </a>
+              )}
+            </p>
+          )}
         </div>
       </div>
 
@@ -847,8 +909,8 @@ export function SettingsPage() {
         {section === "apikeys" && (
           <div className="max-w-xl space-y-6">
             <div>
-              <h2 className="font-display text-3xl text-bright tracking-wide">API KEYS & CLIENT ID</h2>
-              <p className="text-subtle font-body text-sm mt-1">Configure metadata providers and Google OAuth authentication.</p>
+              <h2 className="font-display text-3xl text-bright tracking-wide">API KEYS</h2>
+              <p className="text-subtle font-body text-sm mt-1">Configure metadata providers and API credentials.</p>
             </div>
 
             <div className="space-y-4">
@@ -877,18 +939,6 @@ export function SettingsPage() {
                   placeholder="theporndb_api_token"
                   className="input-field font-mono text-xs"
                 />
-              </div>
-
-              <div>
-                <label className="text-sm font-heading font-medium text-white mb-1.5 block">Google OAuth Client ID (Optional Custom App)</label>
-                <input
-                  type="text"
-                  value={googleClientIdInput}
-                  onChange={(e) => setGoogleClientIdInput(e.target.value)}
-                  placeholder="your-client-id.apps.googleusercontent.com"
-                  className="input-field font-mono text-xs"
-                />
-                <p className="text-xs text-subtle mt-1">Leave blank to use the built-in RcloneFlix OAuth client ID.</p>
               </div>
 
               <button onClick={handleSaveApiKeys} className="btn-primary text-xs py-2 px-5 flex items-center gap-1.5">
@@ -1120,7 +1170,7 @@ export function SettingsPage() {
         {section === "sync" && (
           <div className="max-w-xl space-y-6">
             <div>
-              <h2 className="font-display text-3xl text-bright tracking-wide">SYNC</h2>
+              <h2 className="font-display text-3xl text-bright tracking-wide">BACKUP & RESTORE</h2>
               <p className="text-subtle font-body text-sm mt-1">
                 Back up your library and watch progress to any rclone remote, and pick it
                 back up on another machine. No sign-in needed — it uses the same rclone
@@ -1578,9 +1628,9 @@ export function SettingsPage() {
         {section === "trakt" && (
           <div className="max-w-2xl space-y-8">
             <div>
-              <h3 className="font-display text-2xl text-bright mb-1">TRAKT & DISCOVERY</h3>
+              <h3 className="font-display text-2xl text-bright mb-1">SCROBBLING & DISCOVERY</h3>
               <p className="text-subtle font-body text-sm">
-                Optional scrobbling and curated discovery shelves powered by Trakt.tv.
+                Optional playback scrobbling and curated discovery shelves powered by Simkl (100% Free) or Trakt.tv.
               </p>
             </div>
 
@@ -1591,7 +1641,7 @@ export function SettingsPage() {
                 <p className="font-semibold text-bright text-sm">Zero Forced Telemetry Guarantee</p>
                 <p className="text-subtle leading-relaxed">
                   Unlike Plex, RcloneFlix does <span className="text-white font-medium">not</span> phone home, inject unwanted recommendation algorithms, or track your media.
-                  All Trakt.tv features and discovery shelves are <span className="text-accent font-medium">100% opt-in</span> and disabled by default. If disabled, zero network requests are ever made.
+                  All scrobbling features and discovery shelves are <span className="text-accent font-medium">100% opt-in</span> and disabled by default. If disabled, zero network requests are ever made.
                 </p>
               </div>
             </div>
@@ -1599,7 +1649,7 @@ export function SettingsPage() {
             {/* Master Toggle */}
             <div className="p-5 rounded-xl bg-panel border border-border flex items-center justify-between">
               <div>
-                <p className="text-sm font-body font-semibold text-bright">Enable Trakt.tv Integration</p>
+                <p className="text-sm font-body font-semibold text-bright">Enable Scrobbler & Discovery</p>
                 <p className="text-xs text-subtle font-body mt-0.5">
                   Allows scrobbling watch progress and enabling 48-hour discovery shelves.
                 </p>
@@ -1626,7 +1676,7 @@ export function SettingsPage() {
                   <h4 className="text-sm font-body font-semibold text-bright">API Credentials</h4>
                   <div>
                     <label className="block text-xs font-body text-subtle mb-1.5">
-                      Trakt Client ID
+                      Client ID (Simkl or Trakt)
                     </label>
                     <input
                       type="text"
@@ -1635,8 +1685,17 @@ export function SettingsPage() {
                       placeholder="e.g. 5f8a2..."
                       className="input-field w-full text-sm font-mono"
                     />
-                    <p className="text-[11px] text-subtle mt-1">
-                      Create an application at{" "}
+                    <p className="text-[11px] text-subtle mt-1.5 leading-relaxed">
+                      <span className="text-accent font-semibold">Simkl (Recommended — 100% Free, No VIP):</span> Register a free app at{" "}
+                      <a
+                        href="https://simkl.com/apps/"
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-accent hover:underline"
+                      >
+                        simkl.com/apps
+                      </a>{" "}
+                      to get your Client ID. Or for Trakt:{" "}
                       <a
                         href="https://trakt.tv/oauth/applications"
                         target="_blank"
@@ -1644,14 +1703,13 @@ export function SettingsPage() {
                         className="text-accent hover:underline"
                       >
                         trakt.tv/oauth/applications
-                      </a>{" "}
-                      to obtain your Client ID.
+                      </a>.
                     </p>
                   </div>
 
                   <div>
                     <label className="block text-xs font-body text-subtle mb-1.5">
-                      Trakt Access Token (Required for Scrobbling)
+                      Access Token (Required for Scrobbling)
                     </label>
                     <input
                       type="password"

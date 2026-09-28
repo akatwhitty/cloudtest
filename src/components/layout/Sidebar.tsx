@@ -88,20 +88,6 @@ export function Sidebar() {
 
       {/* Bottom actions */}
       <div className="px-3 pb-4 pt-2 border-t border-border space-y-1">
-        <NavLink
-          to="/livetv"
-          className={({ isActive }) =>
-            `w-full flex items-center gap-2.5 px-3 py-2 rounded-lg font-body text-xs font-semibold transition-all border mb-1.5 shadow-sm ${
-              isActive
-                ? "bg-amber-500 text-void border-amber-500"
-                : "text-amber-400 hover:bg-amber-400/15 border-amber-400/25 bg-amber-400/5"
-            }`
-          }
-          title="Live TV & IPTV: Apollo Group TV & M3U Live Channels / On-Demand"
-        >
-          <Tv size={15} />
-          <span>Live TV & IPTV</span>
-        </NavLink>
 
         <NavLink
           to="/directplay"

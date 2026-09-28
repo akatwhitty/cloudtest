@@ -288,20 +288,32 @@ export function RcloneConfigStep({ onNext, onBack }: Props) {
       </div>
 
       {/* Navigation */}
-      <div className="flex gap-3 justify-between pt-4 mt-2 sticky bottom-0 bg-void/95 backdrop-blur-sm z-10 border-t border-border/40">
+      <div className="flex gap-3 justify-between items-center pt-4 mt-2 sticky bottom-0 bg-void/95 backdrop-blur-sm z-10 border-t border-border/40">
         <button onClick={onBack} className="btn-ghost">
           Back
         </button>
-        <motion.button
-          onClick={onNext}
-          disabled={state !== "success"}
-          className="btn-primary flex items-center gap-2 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:shadow-none disabled:active:scale-100"
-          whileHover={state === "success" ? { scale: 1.02 } : {}}
-          whileTap={state === "success" ? { scale: 0.98 } : {}}
-        >
-          Continue
-          <ChevronRight size={18} />
-        </motion.button>
+        <div className="flex items-center gap-2">
+          {state !== "success" && (
+            <button
+              type="button"
+              onClick={onNext}
+              className="px-3 py-2 rounded-lg text-xs font-semibold text-subtle hover:text-white hover:bg-white/5 transition-colors border border-white/10"
+              title="Proceed without an rclone config and configure local folders instead"
+            >
+              Skip (Local Storage Only)
+            </button>
+          )}
+          <motion.button
+            onClick={onNext}
+            disabled={state !== "success"}
+            className="btn-primary flex items-center gap-2 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:shadow-none disabled:active:scale-100"
+            whileHover={state === "success" ? { scale: 1.02 } : {}}
+            whileTap={state === "success" ? { scale: 0.98 } : {}}
+          >
+            Continue
+            <ChevronRight size={18} />
+          </motion.button>
+        </div>
       </div>
 
       <ImportAccessPassModal

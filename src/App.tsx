@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Routes, Route, Navigate, useLocation } from "react-router-dom";
 import { AnimatePresence } from "framer-motion";
 import { AudioMiniPlayer } from "./components/audioplayer/AudioMiniPlayer";
+import { ErrorBoundary } from "./components/common/ErrorBoundary";
 import { useAppStore } from "./store/appStore";
 import { scanAllLibraries } from "./lib/scanner";
 import { loadSecrets, startSecretSync } from "./lib/secrets";
@@ -26,7 +27,6 @@ import { PlaylistDetailPage } from "./pages/playlist/PlaylistDetailPage";
 import { PhotosPage } from "./pages/photos/PhotosPage";
 import { CloudExplorerPage } from "./pages/explorer/CloudExplorerPage";
 import { DirectPlayPage } from "./pages/DirectPlayPage";
-import { LiveTvPage } from "./pages/iptv/LiveTvPage";
 import { ToastContainer } from "./components/ToastContainer";
 
 /** How stale the library may get before a launch triggers a rescan. */
@@ -106,7 +106,7 @@ export default function App() {
   }
 
   return (
-    <>
+    <ErrorBoundary>
       <Routes>
         <Route path="/setup" element={<SetupPage />} />
         <Route path="/play/video" element={<VideoPlayerPage />} />
@@ -132,7 +132,6 @@ export default function App() {
           <Route path="/playlists" element={<PlaylistsPage />} />
           <Route path="/playlist/:playlistId" element={<PlaylistDetailPage />} />
           <Route path="/directplay" element={<DirectPlayPage />} />
-          <Route path="/livetv" element={<LiveTvPage />} />
           <Route path="/settings" element={<SettingsPage />} />
         </Route>
       </Routes>
@@ -148,6 +147,6 @@ export default function App() {
         )}
       </AnimatePresence>
       <ToastContainer />
-    </>
+    </ErrorBoundary>
   );
 }
