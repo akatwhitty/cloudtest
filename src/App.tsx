@@ -10,6 +10,7 @@ import { log } from "./lib/log";
 import { checkPassExpiry, syncIssuedPasses } from "./lib/accessPass";
 import { loadLibrary, startLibrarySync, pruneLegacyLocalStorage } from "./lib/libraryDb";
 import { initCloudTranscodePoller } from "./lib/kaggleTranscode";
+import { initCloudTransferPoller } from "./lib/kaggleTransfer";
 import { SetupPage } from "./pages/SetupPage";
 import { AppShell } from "./components/layout/AppShell";
 import { HomePage } from "./pages/HomePage";
@@ -59,6 +60,7 @@ export default function App() {
       await pruneLegacyLocalStorage();
       stops.push(startSecretSync(), startLibrarySync());
       initCloudTranscodePoller();
+      initCloudTransferPoller();
       setSecretsReady(true);
     })();
     return () => stops.forEach((fn) => fn());

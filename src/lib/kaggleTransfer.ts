@@ -1,0 +1,181 @@
+import { invoke } from "@tauri-apps/api/core";
+import { create } from "zustand";
+import { persist } from "zustand/middleware";
+import { useToastStore } from "../store/toastStore";
+
+export type TransferOperation = "copy" | "move" | "sync";
+
+export type KaggleTransferRequest = {
+  job_id: string;
+  operation: TransferOperation;
+  source: string;
+  destination: string;
+  batch_items?: string[];
+  transfers?: number;
+  checkers?: number;
+  drive_server_side_copy?: boolean;
+  dry_run?: boolean;
+  rclone_config_snippet?: string;
+};
+
+export type KaggleDispatchResult = {
+  job_id: string;
+  kernel_slug: string;
+  kernel_ref: string;
+  url: string;
+  status: string;
+};
+
+export type KaggleKernelStatus = {
+  status: "queued" | "running" | "complete" | "error" | string;
+  failure_message?: string;
+};
+
+export type CloudTransferJob = {
+  id: string;
+  title: string;
+  operation: TransferOperation;
+  source: string;
+  destination: string;
+  batchItems?: string[];
+  kernelSlug: string;
+  kernelUrl: string;
+  status: "queued" | "running" | "complete" | "error";
+  failureMessage?: string;
+  createdAt: number;
+  completedAt?: number;
+  transfers?: number;
+  checkers?: number;
+  dryRun?: boolean;
+};
+
+export async function dispatchKaggleTransfer(
+  req: KaggleTransferRequest
+): Promise<KaggleDispatchResult> {
+  return invoke<KaggleDispatchResult>("dispatch_kaggle_transfer", { req });
+}
+
+export async function getKaggleTransferStatus(
+  kernelSlug: string
+): Promise<KaggleKernelStatus> {
+  return invoke<KaggleKernelStatus>("get_kaggle_transcode_status", { kernelSlug });
+}
+
+export async function getKaggleTransferOutput(
+  kernelSlug: string
+): Promise<string> {
+  return invoke<string>("get_kaggle_transcode_output", { kernelSlug });
+}
+
+interface CloudTransferStore {
+  jobs: Record<string, CloudTransferJob>;
+  addJob: (job: CloudTransferJob) => void;
+  updateJob: (id: string, updates: Partial<CloudTransferJob>) => void;
+  removeJob: (id: string) => void;
+  clearCompletedJobs: () => void;
+  clearAllJobs: () => void;
+}
+
+export const useCloudTransferStore = create<CloudTransferStore>()(
+  persist(
+    (set) => ({
+      jobs: {},
+      addJob: (job) =>
+        set((s) => ({
+          jobs: { ...s.jobs, [job.id]: job },
+        })),
+      updateJob: (id, updates) =>
+        set((s) => {
+          const existing = s.jobs[id];
+          if (!existing) return s;
+          return {
+            jobs: {
+              ...s.jobs,
+              [id]: { ...existing, ...updates },
+            },
+          };
+        }),
+      removeJob: (id) =>
+        set((s) => {
+          const next = { ...s.jobs };
+          delete next[id];
+          return { jobs: next };
+        }),
+      clearCompletedJobs: () =>
+        set((s) => {
+          const next: Record<string, CloudTransferJob> = {};
+          Object.entries(s.jobs).forEach(([k, v]) => {
+            if (v.status !== "complete" && v.status !== "error") {
+              next[k] = v;
+            }
+          });
+          return { jobs: next };
+        }),
+      clearAllJobs: () => set({ jobs: {} }),
+    }),
+    {
+      name: "rcloneflix-cloud-transfer-jobs",
+    }
+  )
+);
+
+// Background poll timer for running cloud transfer jobs
+let transferPollerInterval: any = null;
+
+export function initCloudTransferPoller() {
+  if (transferPollerInterval) return;
+
+  transferPollerInterval = setInterval(async () => {
+    const store = useCloudTransferStore.getState();
+    const activeJobs = Object.values(store.jobs).filter(
+      (j) => j.status === "queued" || j.status === "running"
+    );
+
+    if (activeJobs.length === 0) return;
+
+    for (const job of activeJobs) {
+      try {
+        const res = await getKaggleTransferStatus(job.kernelSlug);
+        const newStatus = res.status.toLowerCase();
+
+        if (newStatus !== job.status) {
+          store.updateJob(job.id, {
+            status: newStatus as any,
+            failureMessage: res.failure_message || undefined,
+            ...(newStatus === "complete" || newStatus === "error"
+              ? { completedAt: Date.now() }
+              : {}),
+          });
+
+          if (newStatus === "complete") {
+            useToastStore
+              .getState()
+              .addToast(
+                `🎉 Cloud ${job.operation.toUpperCase()} complete: "${job.title}"!`,
+                "success",
+                8000
+              );
+          } else if (newStatus === "error") {
+            useToastStore
+              .getState()
+              .addToast(
+                `❌ Cloud ${job.operation.toUpperCase()} failed for "${job.title}": ${res.failure_message || "Kernel error"}`,
+                "error",
+                8000
+              );
+          }
+        }
+      } catch (err: any) {
+        console.warn(`Error polling transfer status for job ${job.kernelSlug}:`, err);
+        const errMsg = String(err?.message || err);
+        if (errMsg.includes("403") || errMsg.includes("404") || errMsg.includes("denied")) {
+          store.updateJob(job.id, {
+            status: "error",
+            failureMessage: "Job slug not found on Kaggle (stale or mismatch)",
+            completedAt: Date.now(),
+          });
+        }
+      }
+    }
+  }, 20000); // Poll every 20 seconds
+}

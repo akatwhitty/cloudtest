@@ -4,7 +4,7 @@ import {
   Folder, FolderDown, Download, HardDrive, Search, FileText,
   Film, Music, FileArchive, FileImage, File, ArrowLeft, ChevronRight,
   ExternalLink, CheckCircle2, Loader2, RefreshCw, FolderOpen,
-  CloudDownload, AlertCircle, Zap, BookOpen
+  CloudDownload, AlertCircle, Zap, BookOpen, ArrowRightLeft
 } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -13,6 +13,9 @@ import { useToastStore } from "../../store/toastStore";
 import { startFolderDownload } from "../../lib/tauri";
 import { CloudTranscodeModal } from "../../components/library/CloudTranscodeModal";
 import { AudiobookConverterModal } from "../../components/audiobooks/AudiobookConverterModal";
+import { CloudTransferModal } from "../../components/explorer/CloudTransferModal";
+import { CloudTransferDrawer } from "../../components/explorer/CloudTransferDrawer";
+import { useCloudTransferStore } from "../../lib/kaggleTransfer";
 
 type RcloneListItem = {
   name: string;
@@ -66,6 +69,16 @@ export function CloudExplorerPage() {
   const [showAudiobookConverter, setShowAudiobookConverter] = useState(false);
   const [selectedBookForConvert, setSelectedBookForConvert] = useState<MediaItem[]>([]);
   const [folderConverting, setFolderConverting] = useState<string | null>(null);
+  const [selectedItemNames, setSelectedItemNames] = useState<Set<string>>(new Set());
+  const [transferTarget, setTransferTarget] = useState<{ items: RcloneListItem[]; isSingle: boolean } | null>(null);
+  const [showTransferDrawer, setShowTransferDrawer] = useState<boolean>(false);
+
+  const cloudTransferJobs = useCloudTransferStore((s) => s.jobs);
+  const activeTransferCount = useMemo(() => {
+    return Object.values(cloudTransferJobs).filter(
+      (j) => j.status === "queued" || j.status === "running"
+    ).length;
+  }, [cloudTransferJobs]);
 
   // Current remote path (e.g. "odrivecrypt:" or "odrivecrypt:/Movies/Action")
   const currentPath = useMemo(() => {
@@ -131,6 +144,7 @@ export function CloudExplorerPage() {
           return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" });
         });
         setItems(sorted);
+        setSelectedItemNames(new Set());
         setLoading(false);
       })
       .catch((err) => {
@@ -324,6 +338,58 @@ export function CloudExplorerPage() {
     invoke("open_download_folder", { path: null }).catch(() => {});
   };
 
+  const handleDownloadBatch = async () => {
+    if (!rcloneConfigPath || selectedItemNames.size === 0) return;
+    const selectedList = items.filter((it) => selectedItemNames.has(it.name));
+    const downloadId = `dl-batch-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
+    const itemsPayload = selectedList.map((item) => {
+      const remoteFilePath = segments.length > 0
+        ? `${selectedRemote}:/${segments.join("/")}/${item.name}`
+        : `${selectedRemote}:${item.name}`;
+      return {
+        remote_path: remoteFilePath,
+        filename: item.name,
+        subfolder: null,
+      };
+    });
+
+    try {
+      useToastStore.getState().addToast(`Starting batch download of ${selectedList.length} items...`, "info");
+      await invoke("start_download", {
+        configPath: rcloneConfigPath,
+        downloadId,
+        items: itemsPayload,
+        destinationDir: null,
+      });
+      setSelectedItemNames(new Set());
+    } catch (err: any) {
+      useToastStore.getState().addToast(`Failed batch download: ${err.message || String(err)}`, "error");
+    }
+  };
+
+  const handleOpenTransferBatch = () => {
+    const selectedList = items.filter((it) => selectedItemNames.has(it.name));
+    if (selectedList.length === 0) return;
+    setTransferTarget({
+      items: selectedList,
+      isSingle: false,
+    });
+  };
+
+  const handleOpenTransferSingle = (item: RcloneListItem) => {
+    setTransferTarget({
+      items: [item],
+      isSingle: true,
+    });
+  };
+
+  const handleOpenTransferFolder = () => {
+    setTransferTarget({
+      items: [],
+      isSingle: false,
+    });
+  };
+
   return (
     <div className="flex-1 flex flex-col h-full overflow-hidden bg-void">
       {/* Header Toolbar */}
@@ -378,6 +444,20 @@ export function CloudExplorerPage() {
           >
             <FolderOpen size={14} className="text-teal" />
             <span>Downloads</span>
+          </button>
+
+          <button
+            onClick={() => setShowTransferDrawer(true)}
+            className="px-3 py-2 rounded-xl bg-panel border border-border text-subtle hover:text-bright hover:border-accent/40 font-body text-xs flex items-center gap-1.5 transition-all relative"
+            title="Open Cloud Transfers Panel"
+          >
+            <ArrowRightLeft size={14} className="text-accent" />
+            <span>Transfers</span>
+            {activeTransferCount > 0 && (
+              <span className="px-1.5 py-0.2 rounded-full bg-accent text-void font-mono text-[10px] font-bold animate-pulse">
+                {activeTransferCount}
+              </span>
+            )}
           </button>
         </div>
       </div>
@@ -448,14 +528,25 @@ export function CloudExplorerPage() {
           )}
 
           {segments.length > 0 && (
-            <button
-              onClick={() => handleDownloadFolder()}
-              className="px-3 py-1.5 rounded-xl bg-teal/10 hover:bg-teal/20 text-teal border border-teal/30 font-body text-xs font-semibold flex items-center gap-1.5 transition-all"
-              title="Download entire current folder"
-            >
-              <FolderDown size={13} />
-              <span>Download Folder</span>
-            </button>
+            <>
+              <button
+                onClick={() => handleDownloadFolder()}
+                className="px-3 py-1.5 rounded-xl bg-teal/10 hover:bg-teal/20 text-teal border border-teal/30 font-body text-xs font-semibold flex items-center gap-1.5 transition-all"
+                title="Download entire current folder"
+              >
+                <FolderDown size={13} />
+                <span>Download Folder</span>
+              </button>
+
+              <button
+                onClick={() => handleOpenTransferFolder()}
+                className="px-3 py-1.5 rounded-xl bg-accent/10 hover:bg-accent/20 text-accent border border-accent/30 font-body text-xs font-semibold flex items-center gap-1.5 transition-all"
+                title="Transfer entire current folder to another remote via Kaggle"
+              >
+                <ArrowRightLeft size={13} />
+                <span>Transfer Folder</span>
+              </button>
+            </>
           )}
         </div>
       </div>
@@ -486,8 +577,23 @@ export function CloudExplorerPage() {
         ) : (
           <div className="border border-border/80 rounded-2xl overflow-hidden bg-surface/30">
             {/* Table Header */}
-            <div className="grid grid-cols-12 px-5 py-3 border-b border-border/60 bg-panel/60 text-subtle font-mono text-[11px] uppercase tracking-wider">
-              <div className="col-span-7 sm:col-span-8">Name</div>
+            <div className="grid grid-cols-12 px-5 py-3 border-b border-border/60 bg-panel/60 text-subtle font-mono text-[11px] uppercase tracking-wider items-center">
+              <div className="col-span-7 sm:col-span-8 flex items-center gap-3">
+                <input
+                  type="checkbox"
+                  checked={filteredItems.length > 0 && filteredItems.every((it) => selectedItemNames.has(it.name))}
+                  onChange={(e) => {
+                    if (e.target.checked) {
+                      setSelectedItemNames(new Set(filteredItems.map((it) => it.name)));
+                    } else {
+                      setSelectedItemNames(new Set());
+                    }
+                  }}
+                  className="w-3.5 h-3.5 rounded accent-accent cursor-pointer"
+                  title="Select all items in folder"
+                />
+                <span>Name</span>
+              </div>
               <div className="col-span-3 sm:col-span-2 text-right">Size</div>
               <div className="col-span-2 text-right">Actions</div>
             </div>
@@ -496,40 +602,60 @@ export function CloudExplorerPage() {
             <div className="divide-y divide-border/30">
               {filteredItems.map((item) => {
                 const Icon = item.is_dir ? Folder : getFileIcon(item.name);
+                const isSelected = selectedItemNames.has(item.name);
                 return (
                   <div
                     key={item.name}
-                    className="grid grid-cols-12 px-5 py-3 items-center hover:bg-panel/40 transition-colors group cursor-default"
+                    className={`grid grid-cols-12 px-5 py-3 items-center transition-colors group cursor-default ${
+                      isSelected ? "bg-accent/10 border-l-2 border-accent" : "hover:bg-panel/40"
+                    }`}
                   >
-                    {/* Name & Icon */}
-                    <div
-                      onClick={() => {
-                        if (item.is_dir) {
-                          setSegments([...segments, item.name]);
-                          setSearchQuery("");
-                        }
-                      }}
-                      className={`col-span-7 sm:col-span-8 flex items-center gap-3 min-w-0 ${
-                        item.is_dir ? "cursor-pointer" : ""
-                      }`}
-                    >
-                      <Icon
-                        size={18}
-                        className={
-                          item.is_dir
-                            ? "text-accent flex-shrink-0 group-hover:scale-110 transition-transform"
-                            : "text-subtle flex-shrink-0"
-                        }
+                    {/* Name, Checkbox & Icon */}
+                    <div className="col-span-7 sm:col-span-8 flex items-center gap-3 min-w-0">
+                      <input
+                        type="checkbox"
+                        checked={isSelected}
+                        onChange={(e) => {
+                          e.stopPropagation();
+                          const next = new Set(selectedItemNames);
+                          if (e.target.checked) {
+                            next.add(item.name);
+                          } else {
+                            next.delete(item.name);
+                          }
+                          setSelectedItemNames(next);
+                        }}
+                        className="w-3.5 h-3.5 rounded accent-accent cursor-pointer flex-shrink-0"
                       />
-                      <span
-                        className={`font-body text-sm truncate ${
-                          item.is_dir
-                            ? "text-bright font-medium group-hover:text-accent transition-colors"
-                            : "text-bright/90"
+                      <div
+                        onClick={() => {
+                          if (item.is_dir) {
+                            setSegments([...segments, item.name]);
+                            setSearchQuery("");
+                          }
+                        }}
+                        className={`flex items-center gap-3 min-w-0 truncate ${
+                          item.is_dir ? "cursor-pointer" : ""
                         }`}
                       >
-                        {item.name}
-                      </span>
+                        <Icon
+                          size={18}
+                          className={
+                            item.is_dir
+                              ? "text-accent flex-shrink-0 group-hover:scale-110 transition-transform"
+                              : "text-subtle flex-shrink-0"
+                          }
+                        />
+                        <span
+                          className={`font-body text-sm truncate ${
+                            item.is_dir
+                              ? "text-bright font-medium group-hover:text-accent transition-colors"
+                              : "text-bright/90"
+                          }`}
+                        >
+                          {item.name}
+                        </span>
+                      </div>
                     </div>
 
                     {/* Size */}
@@ -541,6 +667,17 @@ export function CloudExplorerPage() {
                     <div className="col-span-2 flex items-center justify-end gap-1.5">
                       {item.is_dir ? (
                         <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleOpenTransferSingle(item);
+                            }}
+                            className="p-1.5 rounded-lg bg-panel hover:bg-accent/20 text-subtle hover:text-accent border border-border/50 hover:border-accent/30 transition-all flex items-center gap-1 text-[11px] font-mono px-2"
+                            title={`Cloud Transfer folder "${item.name}" to another remote via Kaggle`}
+                          >
+                            <ArrowRightLeft size={13} />
+                            <span className="hidden sm:inline">Transfer</span>
+                          </button>
                           <button
                             onClick={(e) => {
                               e.stopPropagation();
@@ -570,6 +707,14 @@ export function CloudExplorerPage() {
                         </div>
                       ) : (
                         <>
+                          <button
+                            onClick={() => handleOpenTransferSingle(item)}
+                            className="p-1.5 rounded-lg bg-panel hover:bg-accent/20 text-subtle hover:text-accent border border-border/50 hover:border-accent/30 transition-all opacity-0 group-hover:opacity-100 flex items-center gap-1 text-[11px] font-mono px-2"
+                            title={`Cloud Transfer "${item.name}" to another remote via Kaggle`}
+                          >
+                            <ArrowRightLeft size={13} />
+                            <span className="hidden sm:inline">Transfer</span>
+                          </button>
                           {AUDIO_EXTS.includes(
                             item.name.split(".").pop()?.toLowerCase() || ""
                           ) && (
@@ -644,6 +789,50 @@ export function CloudExplorerPage() {
         </div>
       )}
 
+      {/* Floating Batch Selection Bar */}
+      <AnimatePresence>
+        {selectedItemNames.size > 0 && (
+          <motion.div
+            initial={{ opacity: 0, y: 30 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 30 }}
+            className="fixed bottom-6 left-1/2 -translate-x-1/2 z-40 px-5 py-3 rounded-2xl bg-panel/95 border border-accent/40 shadow-2xl backdrop-blur-xl flex items-center gap-4 text-xs font-mono"
+          >
+            <div className="flex items-center gap-2">
+              <span className="w-2 h-2 rounded-full bg-accent animate-pulse" />
+              <span className="text-bright font-semibold">
+                {selectedItemNames.size} item{selectedItemNames.size === 1 ? "" : "s"} selected
+              </span>
+            </div>
+
+            <div className="h-4 w-px bg-border/60" />
+
+            <button
+              onClick={handleOpenTransferBatch}
+              className="px-3.5 py-1.5 rounded-xl bg-accent text-void font-bold flex items-center gap-1.5 hover:bg-accent-hover transition-all shadow-md"
+            >
+              <ArrowRightLeft size={13} />
+              <span>Cloud Transfer (Kaggle)</span>
+            </button>
+
+            <button
+              onClick={handleDownloadBatch}
+              className="px-3 py-1.5 rounded-xl bg-teal/15 hover:bg-teal/25 text-teal border border-teal/30 font-semibold flex items-center gap-1.5 transition-all"
+            >
+              <Download size={13} />
+              <span>Download Selected</span>
+            </button>
+
+            <button
+              onClick={() => setSelectedItemNames(new Set())}
+              className="px-2.5 py-1.5 rounded-xl hover:bg-surface text-subtle hover:text-bright transition-colors"
+            >
+              Clear
+            </button>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
       {/* Cloud Transcode Modal */}
       {transcodeTarget && (
         <CloudTranscodeModal
@@ -653,6 +842,28 @@ export function CloudExplorerPage() {
           initialTitle={transcodeTarget.title}
         />
       )}
+
+      {/* Cloud Transfer Modal */}
+      {transferTarget && (
+        <CloudTransferModal
+          isOpen={true}
+          onClose={() => setTransferTarget(null)}
+          sourceRemote={selectedRemote}
+          sourcePath={currentPath}
+          items={transferTarget.items}
+          isSingleItem={transferTarget.isSingle}
+          onDispatched={() => {
+            setSelectedItemNames(new Set());
+            setShowTransferDrawer(true);
+          }}
+        />
+      )}
+
+      {/* Cloud Transfer Drawer */}
+      <CloudTransferDrawer
+        isOpen={showTransferDrawer}
+        onClose={() => setShowTransferDrawer(false)}
+      />
 
       {/* Audiobook M4B Converter Modal */}
       {showAudiobookConverter && selectedBookForConvert.length > 0 && (

@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tauri::{AppHandle, Manager};
 use tauri_plugin_store::StoreExt;
+use base64::prelude::*;
 
 const STORE_PATH: &str = "rcloneflix-keys.json";
 
@@ -28,6 +29,20 @@ pub struct KaggleTranscodeRequest {
     pub crf: Option<u32>,
     pub preset: Option<u32>,
     pub max_height: Option<u32>,
+    pub rclone_config_snippet: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KaggleTransferRequest {
+    pub job_id: String,
+    pub operation: String, // "copy" | "move" | "sync"
+    pub source: String,
+    pub destination: String,
+    pub batch_items: Option<Vec<String>>,
+    pub transfers: Option<u32>,
+    pub checkers: Option<u32>,
+    pub drive_server_side_copy: Option<bool>,
+    pub dry_run: Option<bool>,
     pub rclone_config_snippet: Option<String>,
 }
 
@@ -488,6 +503,28 @@ else:
     py
 }
 
+pub fn resolve_rclone_config_content(app: &AppHandle, snippet: Option<&str>) -> Result<String, String> {
+    if let Some(s) = snippet {
+        if !s.trim().is_empty() {
+            return Ok(s.trim().to_string());
+        }
+    }
+    // Check custom or default rclone.conf path on disk first (e.g. ~/rclone (2).conf)
+    if let Some(cfg_path) = crate::commands::rclone_sync::resolve_config_arg("") {
+        if let Ok(content) = std::fs::read_to_string(&cfg_path) {
+            if !content.trim().is_empty() {
+                return Ok(content);
+            }
+        }
+    }
+    // Fall back to stored content in rcloneflix-keys.json
+    let store = app.store(STORE_PATH).map_err(|e| e.to_string())?;
+    Ok(store
+        .get("rclone_config_content")
+        .and_then(|v| v.as_str().map(|s| s.to_string()))
+        .unwrap_or_default())
+}
+
 #[tauri::command]
 pub async fn dispatch_kaggle_transcode(
     app: AppHandle,
@@ -498,18 +535,7 @@ pub async fn dispatch_kaggle_transcode(
         return Err("Kaggle credentials not configured. Please set them in Settings -> Cloud Transcoder.".to_string());
     }
 
-    // Extract Rclone config snippet
-    let rclone_conf = match req.rclone_config_snippet.as_deref() {
-        Some(s) if !s.trim().is_empty() => s.trim().to_string(),
-        _ => {
-            // Load app's stored rclone config
-            let store = app.store(STORE_PATH).map_err(|e| e.to_string())?;
-            store
-                .get("rclone_config_content")
-                .and_then(|v| v.as_str().map(|s| s.to_string()))
-                .unwrap_or_default()
-        }
-    };
+    let rclone_conf = resolve_rclone_config_content(&app, req.rclone_config_snippet.as_deref())?;
 
     let slug_suffix = sanitize_slug(&req.job_id);
     let title_source = req.output_filename.as_deref().unwrap_or(&slug_suffix);
@@ -593,6 +619,269 @@ pub async fn dispatch_kaggle_transcode(
         })
     } else {
         Err(format!("Kaggle push failed ({}): {}", status, resp_text))
+    }
+}
+
+fn generate_transfer_script(
+    req: &KaggleTransferRequest,
+    rclone_conf: &str,
+) -> String {
+    let b64_conf = BASE64_STANDARD.encode(rclone_conf.trim().as_bytes());
+
+    let operation = match req.operation.to_lowercase().trim() {
+        "move" => "move",
+        "sync" => "sync",
+        _ => "copy",
+    };
+
+    let transfers = req.transfers.unwrap_or(4);
+    let checkers = req.checkers.unwrap_or(8);
+    let drive_server_side = if req.drive_server_side_copy.unwrap_or(true) { "True" } else { "False" };
+    let dry_run = if req.dry_run.unwrap_or(false) { "True" } else { "False" };
+
+    // Format filter rules if batch items provided
+    let filter_setup = if let Some(items) = &req.batch_items {
+        if !items.is_empty() {
+            let mut filter_text = String::new();
+            for item in items {
+                let trimmed = item.trim().trim_start_matches('/');
+                if !trimmed.is_empty() {
+                    filter_text.push_str(&format!("+ /{trimmed}\n+ /{trimmed}/**\n"));
+                }
+            }
+            filter_text.push_str("- *\n");
+            let b64_filter = BASE64_STANDARD.encode(filter_text.as_bytes());
+            format!(
+                r#"filter_path = os.path.expanduser("~/transfer_filter.txt")
+FILTER_DATA = base64.b64decode("""{b64_filter}""").decode("utf-8")
+with open(filter_path, "w", encoding="utf-8") as f:
+    f.write(FILTER_DATA)
+cmd.extend(["--filter-from", filter_path])
+print(f"📋 Applying batch filter with {count} item rules from {{filter_path}}")"#,
+                b64_filter = b64_filter,
+                count = items.len()
+            )
+        } else {
+            "# No batch filter needed - full source path transfer".to_string()
+        }
+    } else {
+        "# No batch filter needed - full source path transfer".to_string()
+    };
+
+    format!(
+r#"# Auto-generated RcloneFlix Cloud-to-Cloud Transfer Worker
+import os
+import sys
+import shutil
+import subprocess
+import time
+import base64
+
+# Force line-buffering so stdout arrives in Kaggle execution logs in real time
+try:
+    sys.stdout.reconfigure(line_buffering=True)
+except Exception:
+    pass
+
+print("=" * 65)
+print("🚀 RCLONEFLIX KAGGLE CLOUD TRANSFER WORKER INITIALIZING")
+print("=" * 65)
+
+# 1. SETUP RCLONE CONFIG
+RCLONE_CONFIG_DIR = os.path.expanduser("~/.config/rclone")
+os.makedirs(RCLONE_CONFIG_DIR, exist_ok=True)
+rclone_conf_path = os.path.join(RCLONE_CONFIG_DIR, "rclone.conf")
+
+RCLONE_CONFIG_DATA = base64.b64decode("""{b64_conf}""").decode("utf-8")
+with open(rclone_conf_path, "w", encoding="utf-8") as f:
+    f.write(RCLONE_CONFIG_DATA.strip())
+
+if not shutil.which("rclone"):
+    print("⚙️ Installing Rclone...")
+    subprocess.run("curl -fsSL https://rclone.org/install.sh | bash", shell=True, check=True)
+    print("✅ Rclone ready!\n")
+else:
+    print("✅ Rclone already available.\n")
+
+try:
+    subprocess.run(["rclone", "version"], check=True)
+except Exception:
+    pass
+
+# 2. SETUP PARAMETERS
+OPERATION = "{operation}"
+SOURCE = r"""{source}"""
+DESTINATION = r"""{destination}"""
+TRANSFERS = {transfers}
+CHECKERS = {checkers}
+DRIVE_SERVER_SIDE = {drive_server_side}
+DRY_RUN = {dry_run}
+
+print("\n" + "=" * 65)
+print(f"📦 OPERATION:       {{OPERATION.upper()}}")
+print(f"☁️ SOURCE:          {{SOURCE}}")
+print(f"🎯 DESTINATION:     {{DESTINATION}}")
+print(f"⚡ TRANSFERS:       {{TRANSFERS}} parallel streams")
+print(f"🔍 CHECKERS:        {{CHECKERS}} parallel checkers")
+print(f"🚀 DRIVE SSR COPY:  {{DRIVE_SERVER_SIDE}}")
+print(f"🧪 DRY RUN:         {{DRY_RUN}}")
+print("=" * 65 + "\n")
+
+cmd = [
+    "rclone", OPERATION,
+    SOURCE,
+    DESTINATION,
+    "-P",
+    "--stats", "5s",
+    "--transfers", str(TRANSFERS),
+    "--checkers", str(CHECKERS),
+    "--buffer-size", "64M",
+    "--retries", "3",
+    "--low-level-retries", "10",
+]
+
+if DRIVE_SERVER_SIDE:
+    cmd.append("--drive-server-side-copy")
+
+if DRY_RUN:
+    cmd.append("--dry-run")
+
+{filter_setup}
+
+print("▶️ Executing Rclone command:")
+print(" ".join(f'\"{{c}}\"' if " " in c else c for c in cmd) + "\n")
+
+start_t = time.time()
+process = subprocess.Popen(
+    cmd,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+    bufsize=1
+)
+
+for line in process.stdout:
+    print(line, end="", flush=True)
+
+process.wait()
+elapsed = round(time.time() - start_t, 1)
+
+if process.returncode == 0:
+    print(f"\n🎉 Cloud Transfer completed successfully in {{elapsed}}s!")
+    sys.exit(0)
+else:
+    print(f"\n❌ Cloud Transfer exited with code {{process.returncode}} after {{elapsed}}s")
+    sys.exit(process.returncode)
+"#,
+        b64_conf = b64_conf,
+        operation = operation,
+        source = req.source.trim(),
+        destination = req.destination.trim(),
+        transfers = transfers,
+        checkers = checkers,
+        drive_server_side = drive_server_side,
+        dry_run = dry_run,
+        filter_setup = filter_setup,
+    )
+}
+
+#[tauri::command]
+pub async fn dispatch_kaggle_transfer(
+    app: AppHandle,
+    req: KaggleTransferRequest,
+) -> Result<KaggleDispatchResult, String> {
+    let creds = load_kaggle_credentials(app.clone()).await?;
+    if creds.username.is_empty() || creds.key.is_empty() {
+        return Err("Kaggle credentials not configured. Please set them in Settings -> Cloud Transcoder / Transfers.".to_string());
+    }
+
+    let rclone_conf = resolve_rclone_config_content(&app, req.rclone_config_snippet.as_deref())?;
+    if rclone_conf.trim().is_empty() {
+        return Err("No active rclone configuration found. Please verify your rclone.conf in Settings.".to_string());
+    }
+
+    let slug_suffix = sanitize_slug(&req.job_id);
+    let op_upper = req.operation.to_uppercase();
+    let new_title = format!("Cloud {} {}", op_upper, sanitize_title(&slug_suffix));
+    let derived_slug = sanitize_slug(&new_title);
+    let kernel_slug = derived_slug.clone();
+    let kernel_id = format!("{}/{}", creds.username, kernel_slug);
+
+    let python_code = generate_transfer_script(&req, &rclone_conf);
+
+    let payload = serde_json::json!({
+        "slug": kernel_id,
+        "newTitle": new_title,
+        "text": python_code,
+        "language": "python",
+        "kernelType": "script",
+        "isPrivate": true,
+        "enableGpu": false,
+        "enableInternet": true
+    });
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| format!("HTTP client error: {}", e))?;
+
+    let payload_str = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+
+    let res = client
+        .post("https://www.kaggle.com/api/v1/kernels/push")
+        .basic_auth(&creds.username, Some(&creds.key))
+        .header("User-Agent", "RcloneFlix-Desktop/0.8")
+        .header("Content-Type", "application/json")
+        .body(payload_str)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to push transfer kernel to Kaggle: {}", e))?;
+
+    let status = res.status();
+    let resp_text = res.text().await.unwrap_or_default();
+
+    if status.is_success() {
+        let mut final_slug = kernel_slug.clone();
+        let mut final_ref = kernel_id.clone();
+        let mut final_url = format!("https://www.kaggle.com/code/{}/{}", creds.username, kernel_slug);
+
+        if let Ok(body) = serde_json::from_str::<serde_json::Value>(&resp_text) {
+            if let Some(err) = body.get("error").and_then(|v| v.as_str()) {
+                if !err.is_empty() {
+                    return Err(format!("Kaggle rejected transfer kernel push: {}", err));
+                }
+            }
+            if let Some(r) = body.get("ref").and_then(|v| v.as_str()) {
+                if !r.trim().is_empty() {
+                    final_ref = r.trim().to_string();
+                    if let Some((_, s)) = r.split_once('/') {
+                        final_slug = s.trim().to_string();
+                    } else {
+                        final_slug = r.trim().to_string();
+                    }
+                }
+            }
+            if let Some(u) = body.get("url").and_then(|v| v.as_str()) {
+                if !u.trim().is_empty() {
+                    final_url = u.trim().to_string();
+                }
+            }
+        }
+
+        log::info!(
+            "[kaggle] Successfully dispatched transfer kernel: ref={}, slug={}, url={}",
+            final_ref, final_slug, final_url
+        );
+
+        Ok(KaggleDispatchResult {
+            job_id: req.job_id,
+            kernel_slug: final_slug,
+            kernel_ref: final_ref,
+            url: final_url,
+            status: "queued".to_string(),
+        })
+    } else {
+        Err(format!("Kaggle transfer push failed ({}): {}", status, resp_text))
     }
 }
 

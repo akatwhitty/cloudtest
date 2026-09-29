@@ -173,6 +173,7 @@ pub fn run() {
             commands::kaggle::import_kaggle_json,
             commands::kaggle::test_kaggle_connection,
             commands::kaggle::dispatch_kaggle_transcode,
+            commands::kaggle::dispatch_kaggle_transfer,
             commands::kaggle::get_kaggle_transcode_status,
             commands::kaggle::get_kaggle_transcode_output,
             commands::iptv::fetch_iptv_playlist,
