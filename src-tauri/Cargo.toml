@@ -1,6 +1,6 @@
 [package]
 name = "rcloneflix"
-version = "0.8.0"
+version = "0.8.1"
 description = "RcloneFlix - Stream media from rclone remotes"
 authors = ["RcloneFlix"]
 edition = "2021"
@@ -41,4 +41,5 @@ pbkdf2 = "0.12"
 sha2 = "0.10"
 hmac = "0.12"
 log = "0.4"
+rust_cast = "0.21.0"
 

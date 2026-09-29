@@ -160,7 +160,7 @@ impl VlcManager {
         }
         cmd.args([
             "--addr",
-            &format!("127.0.0.1:{}", port),
+            &format!("0.0.0.0:{}", port),
             "--read-only",
             "--no-checksum",
             "--copy-links",

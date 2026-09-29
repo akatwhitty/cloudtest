@@ -2,7 +2,7 @@ import { useState, useEffect, useMemo } from "react";
 import {
   Folder, Lock, RefreshCw, Key, Shield, AlertCircle, Play,
   Trash2, Plus, Edit2, X, Cloud, EyeOff, Save, Check, HardDrive, Share2, Compass,
-  Zap, ExternalLink, Loader2, Radio, Tv, Wifi, Copy,
+  Zap, ExternalLink, Loader2, Radio, Tv, Wifi, Copy, Cast, Globe,
 } from "lucide-react";
 import { getVersion } from "@tauri-apps/api/app";
 import {
@@ -10,9 +10,15 @@ import {
   stopDlnaServer,
   getDlnaStatus,
   getTailscaleStatus,
+  getTailscaleRoutes,
+  setTailscaleServe,
+  setTailscaleFunnel,
+  resetTailscaleRoutes,
   type DlnaStatus,
   type TailscaleStatusResult,
+  type TailscaleRoute,
 } from "../lib/dlna";
+import { useCastStore, type CastDevice } from "../lib/cast";
 import {
   useAppStore,
   isLocalPath,
@@ -144,17 +150,63 @@ export function SettingsPage() {
 
   // Tailscale state
   const [tailscaleStatus, setTailscaleStatus] = useState<TailscaleStatusResult | null>(null);
+  const [tailscaleRoutes, setTailscaleRoutes] = useState<TailscaleRoute[]>([]);
   const [loadingTailscale, setLoadingTailscale] = useState<boolean>(false);
+  const [operatingTailscale, setOperatingTailscale] = useState<boolean>(false);
 
   const fetchTailscaleStatus = async () => {
     setLoadingTailscale(true);
     try {
-      const res = await getTailscaleStatus();
-      setTailscaleStatus(res);
+      const [statusRes, routesRes] = await Promise.all([
+        getTailscaleStatus().catch(() => null),
+        getTailscaleRoutes().catch(() => null),
+      ]);
+      setTailscaleStatus(statusRes);
+      setTailscaleRoutes(routesRes?.routes || []);
     } catch {
       setTailscaleStatus(null);
+      setTailscaleRoutes([]);
     } finally {
       setLoadingTailscale(false);
+    }
+  };
+
+  const handleEnableServe = async () => {
+    setOperatingTailscale(true);
+    try {
+      await setTailscaleServe(8443, 8551);
+      useToastStore.getState().addToast("Tailscale Serve enabled (Private Tailnet)", "success");
+      await fetchTailscaleStatus();
+    } catch (e: any) {
+      useToastStore.getState().addToast(`Failed enabling Tailscale Serve: ${e}`, "error");
+    } finally {
+      setOperatingTailscale(false);
+    }
+  };
+
+  const handleEnableFunnel = async () => {
+    setOperatingTailscale(true);
+    try {
+      await setTailscaleFunnel(8443, 8551);
+      useToastStore.getState().addToast("Tailscale Funnel enabled (Public Internet)", "success");
+      await fetchTailscaleStatus();
+    } catch (e: any) {
+      useToastStore.getState().addToast(`Failed enabling Tailscale Funnel: ${e}`, "error");
+    } finally {
+      setOperatingTailscale(false);
+    }
+  };
+
+  const handleResetTailscale = async () => {
+    setOperatingTailscale(true);
+    try {
+      await resetTailscaleRoutes();
+      useToastStore.getState().addToast("Tailscale routes reset", "info");
+      await fetchTailscaleStatus();
+    } catch (e: any) {
+      useToastStore.getState().addToast(`Failed resetting routes: ${e}`, "error");
+    } finally {
+      setOperatingTailscale(false);
     }
   };
 
@@ -620,7 +672,7 @@ export function SettingsPage() {
               section === "dlna" ? "bg-panel text-accent font-semibold" : "text-subtle hover:text-text"
             }`}
           >
-            <Radio size={16} /> DLNA &amp; Xbox
+            <Cast size={16} /> Cast, DLNA &amp; Remote
           </button>
         </nav>
 
@@ -2094,20 +2146,23 @@ export function SettingsPage() {
           </div>
         )}
 
-        {/* DLNA Media Server & Xbox Streaming */}
+        {/* Cast, DLNA & Remote Streaming */}
         {section === "dlna" && (
           <div className="max-w-2xl space-y-6">
             <div>
               <div className="flex items-center gap-2.5">
                 <div className="w-8 h-8 rounded-lg bg-accent/15 border border-accent/30 flex items-center justify-center text-accent">
-                  <Radio size={18} />
+                  <Cast size={18} />
                 </div>
-                <h2 className="font-display text-3xl text-bright tracking-wide">DLNA &amp; XBOX STREAMING</h2>
+                <h2 className="font-display text-3xl text-bright tracking-wide">CAST, DLNA &amp; REMOTE</h2>
               </div>
               <p className="text-subtle font-body text-sm mt-1">
-                Broadcast your cloud remotes directly across your home network. Xbox Media Player, Kodi, PlayStation, and Smart TVs auto-discover RcloneFlix with zero setup or transcoding lag.
+                Stream media seamlessly across your devices. Cast directly to Chromecast, Google TV &amp; smart speakers, broadcast DLNA to Xbox &amp; Smart TVs, or expose WebDAV via Tailscale Serve &amp; Funnel.
               </p>
             </div>
+
+            {/* Google Cast Section */}
+            <GoogleCastSettingsSection />
 
             {/* Server Controls Card */}
             <div className="bg-panel border border-border rounded-xl p-5 space-y-5">
@@ -2239,7 +2294,7 @@ export function SettingsPage() {
                 <div className="flex items-center gap-2">
                   <Wifi size={16} className="text-accent" />
                   <h3 className="font-heading font-semibold text-white text-sm">
-                    Tailscale Remote Access (WebDAV Funnel)
+                    Tailscale Remote Access (Serve &amp; Funnel)
                   </h3>
                 </div>
                 <button
@@ -2253,11 +2308,11 @@ export function SettingsPage() {
               </div>
 
               <p className="text-xs text-subtle font-body">
-                Make your local Telegram-Drive WebDAV accessible from any device or web app in the world using Tailscale Funnel with automatic HTTPS certificates.
+                Expose your local Telegram-Drive WebDAV (port 8551) securely across your private Tailscale tailnet (Serve) or to the global internet (Funnel) with automatic valid HTTPS TLS certificates.
               </p>
 
               {tailscaleStatus?.installed ? (
-                <div className="p-3.5 rounded-lg bg-surface/60 border border-border/80 space-y-2.5 text-xs">
+                <div className="p-3.5 rounded-lg bg-surface/60 border border-border/80 space-y-3 text-xs">
                   <div className="flex items-center justify-between">
                     <span className="text-subtle">Tailscale Status:</span>
                     <span className={`font-mono text-xs font-semibold px-2 py-0.5 rounded ${
@@ -2268,51 +2323,99 @@ export function SettingsPage() {
                   </div>
 
                   {tailscaleStatus.dns_name && (
-                    <div className="flex items-center justify-between pt-1">
-                      <span className="text-subtle">Machine DNS:</span>
+                    <div className="flex items-center justify-between">
+                      <span className="text-subtle">Tailscale Node DNS:</span>
                       <span className="font-mono text-white text-xs">{tailscaleStatus.dns_name}</span>
                     </div>
                   )}
 
+                  {/* Active Routes Info */}
+                  {tailscaleRoutes.length > 0 && (
+                    <div className="pt-2 border-t border-border/60 space-y-1.5">
+                      <span className="text-subtle font-medium">Active Proxy Routes:</span>
+                      {tailscaleRoutes.map((r, idx) => (
+                        <div key={idx} className="flex items-center justify-between p-2 rounded bg-black/30 border border-border/50 text-[11px] font-mono">
+                          <span className="text-emerald-400">{r.url}</span>
+                          <span className="text-subtle">&rarr; {r.target} {r.is_funnel ? "(Public Funnel)" : "(Private Serve)"}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
                   {tailscaleStatus.running && tailscaleStatus.dns_name ? (
-                    <div className="pt-2 border-t border-border/60 space-y-2">
-                      <p className="text-subtle">Your Public WebDAV Funnel URL:</p>
-                      <div className="flex items-center gap-2">
-                        <input
-                          type="text"
-                          readOnly
-                          value={`https://${tailscaleStatus.dns_name}:8443/dav/fd881c0f554f776020c2b1edeae05899af73142dc3d768ab029638b9f01ca33d/`}
-                          className="input-field text-xs font-mono flex-1 text-emerald-400"
-                        />
+                    <div className="pt-2 border-t border-border/60 space-y-3">
+                      <div>
+                        <p className="text-subtle mb-1.5">Capability Access Link (Tokenized Passwordless WebDAV):</p>
+                        <div className="flex items-center gap-2">
+                          <input
+                            type="text"
+                            readOnly
+                            value={`https://${tailscaleStatus.dns_name}:8443/dav/fd881c0f554f776020c2b1edeae05899af73142dc3d768ab029638b9f01ca33d/`}
+                            className="input-field text-xs font-mono flex-1 text-emerald-400"
+                          />
+                          <button
+                            onClick={() => {
+                              navigator.clipboard.writeText(`https://${tailscaleStatus.dns_name}:8443/dav/fd881c0f554f776020c2b1edeae05899af73142dc3d768ab029638b9f01ca33d/`);
+                              useToastStore.getState().addToast("WebDAV Capability URL copied!", "success");
+                            }}
+                            className="btn-secondary text-xs py-2 px-3 flex items-center gap-1 shrink-0"
+                          >
+                            <Copy size={12} /> Copy
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* 1-Click Action Controls */}
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
                         <button
-                          onClick={() => {
-                            navigator.clipboard.writeText(`https://${tailscaleStatus.dns_name}:8443/dav/fd881c0f554f776020c2b1edeae05899af73142dc3d768ab029638b9f01ca33d/`);
-                            useToastStore.getState().addToast("Public WebDAV Funnel URL copied!", "success");
-                          }}
-                          className="btn-secondary text-xs py-2 px-3 flex items-center gap-1 shrink-0"
+                          onClick={handleEnableServe}
+                          disabled={operatingTailscale}
+                          className="btn-secondary text-xs py-2 px-3 flex items-center justify-center gap-1.5 text-accent font-semibold"
+                          title="Expose WebDAV securely to your private Tailscale network devices only"
                         >
-                          <Copy size={12} /> Copy
+                          {operatingTailscale ? <Loader2 size={12} className="animate-spin" /> : <Lock size={12} />}
+                          <span>Enable Serve (Tailnet)</span>
                         </button>
+
+                        <button
+                          onClick={handleEnableFunnel}
+                          disabled={operatingTailscale}
+                          className="btn-secondary text-xs py-2 px-3 flex items-center justify-center gap-1.5 text-emerald-400 font-semibold"
+                          title="Expose WebDAV publicly to any web application on the internet"
+                        >
+                          {operatingTailscale ? <Loader2 size={12} className="animate-spin" /> : <Globe size={12} />}
+                          <span>Enable Funnel (Public)</span>
+                        </button>
+
+                        <button
+                          onClick={handleResetTailscale}
+                          disabled={operatingTailscale}
+                          className="btn-secondary text-xs py-2 px-3 flex items-center justify-center gap-1.5 text-subtle hover:text-white"
+                          title="Clear and stop all active Tailscale Serve and Funnel proxies"
+                        >
+                          <X size={12} />
+                          <span>Reset Routes</span>
+                        </button>
+                      </div>
+
+                      <div className="p-3 rounded-lg bg-black/40 border border-border/50 text-[11px] text-subtle space-y-1">
+                        <p className="font-semibold text-white/90">How Passwordless Capability URLs Work:</p>
+                        <p className="leading-relaxed">
+                          Telegram-Drive embeds a cryptographic 64-character capability token into its WebDAV path. When published over Tailscale Serve or Funnel, anyone with this full URL has authorized access to read and stream files—no HTTP Basic Auth password prompt is required. Keep your capability URL private if public Funnel is active.
+                        </p>
                       </div>
                     </div>
                   ) : (
                     <div className="pt-2 border-t border-border/60">
                       <p className="text-amber-300/90 text-xs">
-                        Tailscale is installed but logged out. Run <code className="font-mono bg-black/40 px-1 py-0.5 rounded text-white">tailscale up</code> or log in to generate your public URL.
+                        Tailscale is installed but not running or logged out. Run <code className="font-mono bg-black/40 px-1 py-0.5 rounded text-white">tailscale up</code> to generate your remote URLs.
                       </p>
                     </div>
                   )}
-
-                  <div className="pt-2 border-t border-border/40 text-[11px] text-subtle space-y-1">
-                    <p className="font-medium text-white/80">Funnel Terminal Command:</p>
-                    <code className="block bg-black/50 p-2 rounded text-accent font-mono select-all">
-                      tailscale serve --bg --https 8443 http://127.0.0.1:8551 &amp;&amp; tailscale funnel 8443 on
-                    </code>
-                  </div>
                 </div>
               ) : (
                 <div className="p-3.5 rounded-lg bg-surface/40 border border-border/60 text-xs text-subtle">
-                  Tailscale CLI is not detected on this system. Install Tailscale to enable public zero-configuration HTTPS tunnels for WebDAV.
+                  Tailscale CLI is not detected on this system. Install Tailscale to enable zero-configuration HTTPS tunnels for WebDAV.
                 </div>
               )}
             </div>
@@ -2594,6 +2697,172 @@ function CloudJobsActivityList() {
           Clear All
         </button>
       </div>
+    </div>
+  );
+}
+
+function GoogleCastSettingsSection() {
+  const {
+    devices,
+    selectedDevice,
+    status,
+    isScanning,
+    scanDevices,
+    addManualDevice,
+    connect,
+    disconnect,
+    stop,
+  } = useCastStore();
+
+  const [manualIp, setManualIp] = useState("");
+  const [manualName, setManualName] = useState("");
+  const [connectingIp, setConnectingIp] = useState<string | null>(null);
+
+  useEffect(() => {
+    scanDevices();
+  }, []);
+
+  const handleConnect = async (device: CastDevice) => {
+    setConnectingIp(device.ip);
+    try {
+      await connect(device);
+    } catch (e) {
+      console.error(e);
+    } finally {
+      setConnectingIp(null);
+    }
+  };
+
+  const handleManualAdd = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!manualIp.trim()) return;
+    setConnectingIp(manualIp.trim());
+    try {
+      await addManualDevice(manualIp.trim(), manualName.trim() || undefined);
+      setManualIp("");
+      setManualName("");
+    } catch (e) {
+      console.error(e);
+    } finally {
+      setConnectingIp(null);
+    }
+  };
+
+  return (
+    <div className="bg-panel border border-border rounded-xl p-5 space-y-4">
+      <div className="flex items-center justify-between">
+        <div className="flex items-center gap-2">
+          <Cast size={16} className="text-accent" />
+          <h3 className="font-heading font-semibold text-white text-sm">
+            Google Cast &amp; Chromecast Devices
+          </h3>
+        </div>
+        <button
+          onClick={scanDevices}
+          disabled={isScanning}
+          className="btn-secondary text-[11px] py-1 px-2.5 flex items-center gap-1"
+        >
+          <RefreshCw size={11} className={isScanning ? "animate-spin" : ""} />
+          <span>{isScanning ? "Scanning…" : "Scan LAN"}</span>
+        </button>
+      </div>
+
+      <p className="text-xs text-subtle font-body">
+        Wirelessly cast movies, TV shows, music, and audiobooks to Chromecast, Google TV, Android TV, and Google Nest speakers on your local network.
+      </p>
+
+      {/* Connected device banner */}
+      {status.connected && selectedDevice && (
+        <div className="p-3.5 rounded-lg bg-accent/10 border border-accent/30 flex items-center justify-between text-xs">
+          <div className="flex items-center gap-2.5">
+            <div className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse" />
+            <div>
+              <p className="font-semibold text-white">Connected: {selectedDevice.name}</p>
+              <p className="text-[10px] text-subtle font-mono">{selectedDevice.ip}:{selectedDevice.port} &bull; State: {status.player_state}</p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={stop}
+              className="btn-secondary text-xs py-1 px-2.5"
+            >
+              Stop
+            </button>
+            <button
+              onClick={disconnect}
+              className="text-xs text-red-400 hover:text-red-300 font-medium px-2 py-1"
+            >
+              Disconnect
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Devices list */}
+      <div className="space-y-2">
+        {devices.length === 0 ? (
+          <div className="p-4 rounded-lg bg-surface/30 border border-border text-center text-xs text-subtle">
+            {isScanning ? "Scanning network for Chromecast devices…" : "No Google Cast devices found on local network."}
+          </div>
+        ) : (
+          devices.map((d) => {
+            const isConnected = selectedDevice?.ip === d.ip && status.connected;
+            const isConnecting = connectingIp === d.ip;
+            return (
+              <div
+                key={d.id}
+                className="p-3 rounded-lg bg-surface/50 border border-border/80 flex items-center justify-between text-xs"
+              >
+                <div>
+                  <p className="font-semibold text-white">{d.name}</p>
+                  <p className="text-[10px] text-subtle font-mono">{d.model} &bull; {d.ip}:{d.port}</p>
+                </div>
+                {isConnected ? (
+                  <span className="text-[11px] text-accent font-semibold px-2 py-0.5 rounded bg-accent/20">
+                    Connected
+                  </span>
+                ) : (
+                  <button
+                    onClick={() => handleConnect(d)}
+                    disabled={isConnecting}
+                    className="btn-secondary text-xs py-1 px-2.5 flex items-center gap-1"
+                  >
+                    {isConnecting && <Loader2 size={11} className="animate-spin" />}
+                    <span>{isConnecting ? "Connecting…" : "Connect"}</span>
+                  </button>
+                )}
+              </div>
+            );
+          })
+        )}
+      </div>
+
+      {/* Manual IP connect */}
+      <form onSubmit={handleManualAdd} className="pt-2 border-t border-border/60 flex items-center gap-2">
+        <input
+          type="text"
+          value={manualName}
+          onChange={(e) => setManualName(e.target.value)}
+          placeholder="Name (optional)"
+          className="input-field text-xs w-36"
+        />
+        <input
+          type="text"
+          value={manualIp}
+          onChange={(e) => setManualIp(e.target.value)}
+          placeholder="Device IP (e.g. 192.168.1.50)"
+          className="input-field text-xs font-mono flex-1"
+          required
+        />
+        <button
+          type="submit"
+          disabled={!manualIp.trim() || connectingIp === manualIp.trim()}
+          className="btn-secondary text-xs py-2 px-3 shrink-0 flex items-center gap-1"
+        >
+          <Plus size={12} />
+          <span>Add &amp; Connect</span>
+        </button>
+      </form>
     </div>
   );
 }

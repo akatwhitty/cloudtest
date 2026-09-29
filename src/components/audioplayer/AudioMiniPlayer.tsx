@@ -5,7 +5,7 @@ import {
   Play, Pause, SkipBack, SkipForward, Volume2, VolumeX,
   ChevronDown, Disc, Loader2, Download, Moon,
   BookOpen, Bookmark, BookmarkPlus, RotateCcw, RotateCw,
-  Gauge, X, Trash2, Check, Edit3, Headphones,
+  Gauge, X, Trash2, Check, Edit3, Headphones, Cast,
 } from "lucide-react";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import Hls from "hls.js";
@@ -16,6 +16,8 @@ import { findMatchingEbook, isAudiobookItem } from "../../lib/whispersync";
 import { FavoriteButton } from "../common/FavoriteButton";
 import { AddToPlaylistButton } from "../playlist/AddToPlaylistButton";
 import { FixMatchModal } from "../library/FixMatchModal";
+import { useCastStore } from "../../lib/cast";
+import { CastModal } from "../player/CastModal";
 
 export type AudioChapter = {
   id: number;
@@ -114,6 +116,10 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playTok
   const [showSleepMenu, setShowSleepMenu] = useState(false);
   const sleepTimerModeRef = useRef(sleepTimerMode);
   sleepTimerModeRef.current = sleepTimerMode;
+
+  // Google Cast / Chromecast state
+  const { status: castStatus, selectedDevice: castDevice } = useCastStore();
+  const [showCastModal, setShowCastModal] = useState(false);
 
   useEffect(() => {
     if (typeof sleepTimerMode === "number") {
@@ -1132,6 +1138,17 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playTok
               >
                 <Edit3 size={14} />
               </button>
+              <button
+                onClick={() => setShowCastModal(true)}
+                title={castStatus.connected ? `Casting to ${castDevice?.name || "device"}` : "Cast to Chromecast / Smart Speaker"}
+                className={`p-1.5 rounded-lg border transition-colors ${
+                  castStatus.connected
+                    ? "border-accent bg-accent/20 text-accent font-semibold"
+                    : "border-white/10 hover:bg-white/10 text-white/60 hover:text-white"
+                }`}
+              >
+                <Cast size={14} />
+              </button>
 
               {/* Sleep timer */}
               <div className="relative">
@@ -1587,6 +1604,22 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playTok
           onClose={() => setShowFixMatch(false)}
         />
       )}
+
+      {/* Cast Device Modal */}
+      <CastModal
+        isOpen={showCastModal}
+        onClose={() => setShowCastModal(false)}
+        mediaToCast={
+          currentTrack && currentUrl
+            ? {
+                streamUrl: currentUrl,
+                title: currentTrack.title,
+                posterUrl: posterSrc || undefined,
+                currentTime,
+              }
+            : undefined
+        }
+      />
     </motion.div>
   );
 }

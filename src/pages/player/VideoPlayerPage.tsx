@@ -4,7 +4,7 @@ import { motion, AnimatePresence } from "framer-motion";
 import {
   Play, Pause, Volume2, VolumeX, Maximize, Minimize,
   SkipBack, SkipForward, ChevronLeft, Loader2, Headphones, Languages, X, Download, Check,
-  ShieldCheck, RotateCw,
+  ShieldCheck, RotateCw, Cast,
 } from "lucide-react";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -16,6 +16,8 @@ import { resolveWebStreamUrl } from "../../lib/streamResolver";
 import { traktScrobble } from "../../lib/trakt";
 import { simklScrobble } from "../../lib/simkl";
 import { useToastStore } from "../../store/toastStore";
+import { useCastStore, initCastPoller } from "../../lib/cast";
+import { CastModal } from "../../components/player/CastModal";
 import Hls from "hls.js";
 
 function scrobblePlayback(action: "start" | "pause" | "stop", item: MediaItem, pct: number) {
@@ -277,6 +279,63 @@ export function VideoPlayerPage() {
       d.status === "downloading" &&
       (d.currentFile === item?.filename || d.title === (item?.showTitle ?? item?.title))
   );
+
+  // ── Google Cast / Chromecast ───────────────────────────────────────────────
+  const {
+    status: castStatus,
+    selectedDevice: castDevice,
+  } = useCastStore();
+  const [showCastModal, setShowCastModal] = useState(false);
+  const [preparedCastStream, setPreparedCastStream] = useState<string | null>(null);
+
+  useEffect(() => {
+    initCastPoller();
+  }, []);
+
+  const openCastModal = async () => {
+    if (!item) return;
+    if (!streamUrl && !item.isSourceBookmark) {
+      try {
+        const library = libraries.find((l) => l.id === item.libraryId);
+        const matchingRoot =
+          library?.remotePaths.find((p) =>
+            item.remotePath.startsWith(p.replace(/\/$/, "") + "/")
+          ) ?? library?.remotePaths[0] ?? "";
+        const libRoot = matchingRoot.replace(/\/$/, "");
+        const relPath = item.remotePath.startsWith(libRoot + "/")
+          ? item.remotePath.slice(libRoot.length + 1)
+          : item.remotePath.split("/").pop() ?? item.filename;
+
+        const res = await invoke<{ file_url: string }>("start_stream_session", {
+          configPath: rcloneConfigPath || "",
+          remoteRoot: matchingRoot,
+          filePath: relPath,
+          sessionId: `cast-${item.id}`,
+        });
+        if (res?.file_url) {
+          setPreparedCastStream(res.file_url);
+        }
+      } catch (e) {
+        console.warn("Failed preparing stream for cast:", e);
+      }
+    }
+    setShowCastModal(true);
+  };
+
+  const mediaToCast = useMemo(() => {
+    if (!item) return undefined;
+    const url =
+      streamUrl ||
+      preparedCastStream ||
+      (item.isSourceBookmark ? (item.sourceUrl || item.remotePath) : null);
+    if (!url) return undefined;
+    return {
+      streamUrl: url,
+      title: item.title,
+      posterUrl: item.posterUrl || item.showPosterUrl,
+      currentTime: ps.currentTime,
+    };
+  }, [item, streamUrl, preparedCastStream, ps.currentTime]);
 
   // ── Start playback & resolve stream URL ────────────────────────────────────
 
@@ -1462,6 +1521,18 @@ export function VideoPlayerPage() {
                     )}
 
                     <button
+                      onClick={openCastModal}
+                      title={castStatus.connected ? `Casting to ${castDevice?.name || "device"}` : "Cast to Chromecast / Google TV"}
+                      className={`p-1.5 rounded-lg border transition-colors ml-1 ${
+                        castStatus.connected
+                          ? "border-accent bg-accent/20 text-accent font-semibold"
+                          : "border-white/10 hover:bg-white/10 text-white/70 hover:text-white"
+                      }`}
+                    >
+                      <Cast size={16} />
+                    </button>
+
+                    <button
                       onClick={toggleFullscreen}
                       className="text-white/70 hover:text-white transition-colors ml-2"
                     >
@@ -1556,6 +1627,30 @@ export function VideoPlayerPage() {
           </motion.div>
         )}
       </AnimatePresence>
+
+      {/* Floating Cast Status Pill */}
+      {castStatus.connected && (
+        <div className="absolute top-6 left-1/2 -translate-x-1/2 z-40 bg-black/85 backdrop-blur-md border border-accent/40 rounded-full py-1 px-3.5 flex items-center gap-2 shadow-2xl pointer-events-auto">
+          <div className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+          <span className="text-xs font-medium text-white flex items-center gap-1.5 font-body">
+            <Cast size={13} className="text-accent" />
+            <span>Casting to {castDevice?.name || "Chromecast"}</span>
+          </span>
+          <button
+            onClick={() => setShowCastModal(true)}
+            className="text-[11px] text-accent hover:underline font-semibold ml-1 cursor-pointer"
+          >
+            Manage
+          </button>
+        </div>
+      )}
+
+      {/* Cast Device Connection & Control Modal */}
+      <CastModal
+        isOpen={showCastModal}
+        onClose={() => setShowCastModal(false)}
+        mediaToCast={mediaToCast}
+      />
     </div>
   );
 }

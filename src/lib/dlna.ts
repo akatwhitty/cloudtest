@@ -45,3 +45,32 @@ export async function getDlnaStatus(): Promise<DlnaStatus> {
 export async function getTailscaleStatus(): Promise<TailscaleStatusResult> {
   return invoke<TailscaleStatusResult>("get_tailscale_status");
 }
+
+export interface TailscaleRoute {
+  port: number;
+  target: string;
+  is_funnel: boolean;
+  url: string;
+}
+
+export interface TailscaleRoutesResult {
+  routes: TailscaleRoute[];
+  dns_name?: string | null;
+}
+
+export async function getTailscaleRoutes(): Promise<TailscaleRoutesResult> {
+  return invoke<TailscaleRoutesResult>("get_tailscale_routes");
+}
+
+export async function setTailscaleServe(listenPort: number = 8443, targetPort: number = 8551): Promise<string> {
+  return invoke<string>("set_tailscale_serve", { listenPort, targetPort });
+}
+
+export async function setTailscaleFunnel(listenPort: number = 8443, targetPort: number = 8551): Promise<string> {
+  return invoke<string>("set_tailscale_funnel", { listenPort, targetPort });
+}
+
+export async function resetTailscaleRoutes(): Promise<void> {
+  return invoke<void>("reset_tailscale_routes");
+}
+

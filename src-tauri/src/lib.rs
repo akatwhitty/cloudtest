@@ -63,6 +63,8 @@ pub fn run() {
             app.manage(vlc);
             let dlna = commands::dlna::DlnaManager::new();
             app.manage(dlna);
+            let cast = commands::cast::CastManager::new();
+            app.manage(cast);
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -183,6 +185,16 @@ pub fn run() {
             commands::dlna::stop_dlna_server,
             commands::dlna::get_dlna_status,
             commands::dlna::get_tailscale_status,
+            commands::dlna::get_tailscale_routes,
+            commands::dlna::set_tailscale_serve,
+            commands::dlna::set_tailscale_funnel,
+            commands::dlna::reset_tailscale_routes,
+            commands::cast::discover_cast_devices,
+            commands::cast::connect_cast_device,
+            commands::cast::disconnect_cast_device,
+            commands::cast::cast_load_media,
+            commands::cast::cast_control,
+            commands::cast::get_cast_status,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
