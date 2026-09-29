@@ -1,7 +1,7 @@
 import { useState, useMemo } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { motion } from "framer-motion";
-import { ArrowLeft, Play, Star, Clock, Calendar, Tag, Wrench, Download, CheckCircle2, HardDrive, Film, Tv } from "lucide-react";
+import { ArrowLeft, Play, Star, Clock, Calendar, Tag, Wrench, Download, CheckCircle2, HardDrive, Film, Tv, Compass } from "lucide-react";
 import {
   useAppStore,
   isLocalItem,
@@ -10,6 +10,7 @@ import {
   findAlbumAndTracksForTrack,
   type MediaItem,
 } from "../../store/appStore";
+import { useToastStore } from "../../store/toastStore";
 import { FixMatchModal } from "../../components/library/FixMatchModal";
 import { AUDIO_EXTENSIONS } from "../../lib/mediaTypes";
 import { downloadSingleItem } from "../../lib/downloadManager";
@@ -64,6 +65,13 @@ export function MediaDetailPage() {
   const pct = progress?.duration ? (progress.position / progress.duration) * 100 : 0;
 
   const handlePlay = () => {
+    if (!item.remotePath && item.libraryId === "discovery") {
+      useToastStore
+        .getState()
+        .addToast("This title is a discovery recommendation not found in your mapped cloud libraries.", "info");
+      return;
+    }
+
     const ext = item.filename.split(".").pop()?.toLowerCase() ?? "";
 
     if (ext === "epub") {
@@ -183,6 +191,12 @@ export function MediaDetailPage() {
 
         {/* Meta row */}
         <div className="flex flex-wrap items-center gap-4 mb-6 text-subtle font-body text-sm">
+          {item.libraryId === "discovery" && !item.remotePath && (
+            <span className="px-2 py-0.5 rounded text-[11px] font-semibold bg-accent/20 text-accent border border-accent/30 flex items-center gap-1">
+              <Compass size={11} />
+              Discovery Title
+            </span>
+          )}
           {isLocalItem(item) && (
             <span className="px-2 py-0.5 rounded text-[11px] font-semibold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 flex items-center gap-1">
               <HardDrive size={11} />
@@ -229,47 +243,62 @@ export function MediaDetailPage() {
 
         {/* Action buttons */}
         <div className="flex flex-wrap items-center gap-3 mb-8">
-          <motion.button
-            onClick={handlePlay}
-            whileHover={{ scale: 1.02 }}
-            whileTap={{ scale: 0.98 }}
-            className="btn-primary flex items-center gap-2 px-8 py-3"
-          >
-            <Play size={18} fill="currentColor" />
-            {progress && !progress.completed && pct > 5
-              ? (item.libraryType === "books" ? "Resume Reading" : "Resume")
-              : (item.libraryType === "books" ? "Read Now" : "Play")}
-          </motion.button>
+          {item.remotePath ? (
+            <motion.button
+              onClick={handlePlay}
+              whileHover={{ scale: 1.02 }}
+              whileTap={{ scale: 0.98 }}
+              className="btn-primary flex items-center gap-2 px-8 py-3"
+            >
+              <Play size={18} fill="currentColor" />
+              {progress && !progress.completed && pct > 5
+                ? (item.libraryType === "books" ? "Resume Reading" : "Resume")
+                : (item.libraryType === "books" ? "Read Now" : "Play")}
+            </motion.button>
+          ) : (
+            <button
+              onClick={() => navigate("/explorer")}
+              className="btn-primary flex items-center gap-2 px-6 py-3"
+              title="Search your cloud remotes in Cloud Explorer"
+            >
+              <Compass size={18} />
+              Find in Cloud Explorer
+            </button>
+          )}
 
           <FavoriteButton itemId={item.id} size="lg" showLabel />
           <AddToPlaylistButton items={item} size="lg" showLabel />
 
-          {isLocalItem(item) ? (
-            <div
-              className="btn-secondary opacity-75 cursor-default flex items-center gap-2 px-4 py-3 text-emerald-400"
-              title="This title is stored locally on your device"
-            >
-              <CheckCircle2 size={16} />
-              Stored Locally
-            </div>
-          ) : (
-            <button
-              onClick={() => downloadSingleItem(item)}
-              className="btn-secondary flex items-center gap-2 px-4 py-3"
-              title={`Download "${item.title}"`}
-            >
-              <Download size={16} />
-              Download
-            </button>
-          )}
+          {item.remotePath && (
+            <>
+              {isLocalItem(item) ? (
+                <div
+                  className="btn-secondary opacity-75 cursor-default flex items-center gap-2 px-4 py-3 text-emerald-400"
+                  title="This title is stored locally on your device"
+                >
+                  <CheckCircle2 size={16} />
+                  Stored Locally
+                </div>
+              ) : (
+                <button
+                  onClick={() => downloadSingleItem(item)}
+                  className="btn-secondary flex items-center gap-2 px-4 py-3"
+                  title={`Download "${item.title}"`}
+                >
+                  <Download size={16} />
+                  Download
+                </button>
+              )}
 
-          <button
-            onClick={() => setShowFixMatch(true)}
-            className="btn-secondary flex items-center gap-2 px-4 py-3"
-          >
-            <Wrench size={16} />
-            Fix Match
-          </button>
+              <button
+                onClick={() => setShowFixMatch(true)}
+                className="btn-secondary flex items-center gap-2 px-4 py-3"
+              >
+                <Wrench size={16} />
+                Fix Match
+              </button>
+            </>
+          )}
         </div>
 
         {/* Overview */}
@@ -283,27 +312,36 @@ export function MediaDetailPage() {
         )}
 
         {/* File info */}
-        <div className="bg-panel border border-border rounded-xl p-4">
-          <h3 className="text-text font-body font-semibold text-xs uppercase tracking-wider mb-3">File Info</h3>
-          <div className="space-y-2">
-            <div className="flex gap-3">
-              <span className="text-subtle font-body text-xs w-24 flex-shrink-0">Filename</span>
-              <span className="text-text font-mono text-xs truncate">{item.filename}</span>
-            </div>
-            <div className="flex gap-3">
-              <span className="text-subtle font-body text-xs w-24 flex-shrink-0">Path</span>
-              <span className="text-text font-mono text-xs truncate">{item.remotePath}</span>
-            </div>
-            {item.metadataSource && (
+        {item.remotePath ? (
+          <div className="bg-panel border border-border rounded-xl p-4">
+            <h3 className="text-text font-body font-semibold text-xs uppercase tracking-wider mb-3">File Info</h3>
+            <div className="space-y-2">
               <div className="flex gap-3">
-                <span className="text-subtle font-body text-xs w-24 flex-shrink-0">Metadata</span>
-                <span className="text-text font-body text-xs capitalize">
-                  {item.metadataSource} · {item.metadataConfidence ?? "unknown"} confidence
-                </span>
+                <span className="text-subtle font-body text-xs w-24 flex-shrink-0">Filename</span>
+                <span className="text-text font-mono text-xs truncate">{item.filename}</span>
               </div>
-            )}
+              <div className="flex gap-3">
+                <span className="text-subtle font-body text-xs w-24 flex-shrink-0">Path</span>
+                <span className="text-text font-mono text-xs truncate">{item.remotePath}</span>
+              </div>
+              {item.metadataSource && (
+                <div className="flex gap-3">
+                  <span className="text-subtle font-body text-xs w-24 flex-shrink-0">Metadata</span>
+                  <span className="text-text font-body text-xs capitalize">
+                    {item.metadataSource} · {item.metadataConfidence ?? "unknown"} confidence
+                  </span>
+                </div>
+              )}
+            </div>
           </div>
-        </div>
+        ) : (
+          <div className="bg-panel border border-border rounded-xl p-4">
+            <h3 className="text-text font-body font-semibold text-xs uppercase tracking-wider mb-2">Discovery Catalog Recommendation</h3>
+            <p className="text-subtle font-body text-xs leading-relaxed">
+              This title is featured in trending global discovery. If you have this file on another cloud remote or folder, map it in Settings &rarr; Libraries or search your remotes in Cloud Explorer.
+            </p>
+          </div>
+        )}
       </div>
 
       {showFixMatch && <FixMatchModal item={item} onClose={() => setShowFixMatch(false)} />}

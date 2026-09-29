@@ -31,13 +31,16 @@ export function HomePage() {
   const inProgress = selectInProgress(mediaItems, watchProgress);
   const favoriteItems = selectFavoriteItems(mediaItems, favorites);
 
-  // Check 48-hour discovery window if clientId configured (Simkl 100% free or Trakt)
+  // Check discovery window if clientId configured (Simkl 100% free or Trakt)
   useEffect(() => {
     if (traktSettings?.clientId) {
+      const needsFetch =
+        !traktSettings.trendingMovies ||
+        traktSettings.trendingMovies.length === 0;
       (async () => {
-        const ok = await refreshSimklDiscovery(false);
+        const ok = await refreshSimklDiscovery(needsFetch);
         if (!ok) {
-          await refreshTraktDiscovery(false);
+          await refreshTraktDiscovery(needsFetch);
         }
       })();
     }

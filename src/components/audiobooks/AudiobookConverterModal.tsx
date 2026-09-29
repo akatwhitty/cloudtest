@@ -72,16 +72,28 @@ export function AudiobookConverterModal({ items, onClose, onSuccess }: Props) {
       return item.remotePath;
     }
 
-    const library = libraries.find((l) => l.id === item.libraryId);
-    const matchingRoot =
-      library?.remotePaths.find((p) =>
-        item.remotePath.startsWith(p.replace(/\/$/, "") + "/")
-      ) ?? library?.remotePaths[0] ?? "";
+    let matchingRoot = "";
+    let relPath = "";
 
-    const libRoot = matchingRoot.replace(/\/$/, "");
-    const relPath = item.remotePath.startsWith(libRoot + "/")
-      ? item.remotePath.slice(libRoot.length + 1)
-      : item.remotePath.split("/").pop() ?? item.filename;
+    const colonIdx = item.remotePath.indexOf(":");
+    if (colonIdx > 0) {
+      const remoteName = item.remotePath.slice(0, colonIdx);
+      const afterColon = item.remotePath.slice(colonIdx + 1).replace(/^\/+/, "");
+      const library = libraries.find((l) => l.id === item.libraryId);
+      matchingRoot =
+        library?.remotePaths.find((p) =>
+          item.remotePath.startsWith(p.replace(/\/$/, "") + "/")
+        ) ?? `${remoteName}:`;
+
+      const libRoot = matchingRoot.replace(/\/$/, "");
+      relPath = item.remotePath.startsWith(libRoot + "/")
+        ? item.remotePath.slice(libRoot.length + 1)
+        : afterColon;
+    } else {
+      const library = libraries.find((l) => l.id === item.libraryId);
+      matchingRoot = library?.remotePaths[0] ?? "";
+      relPath = item.remotePath.split("/").pop() ?? item.filename;
+    }
 
     const res = await invoke<{ file_url: string }>("start_stream_session", {
       configPath: rcloneConfigPath,
@@ -232,6 +244,29 @@ export function AudiobookConverterModal({ items, onClose, onSuccess }: Props) {
       const cleanTitle = title.replace(/[/\\?%*:|"<>]/g, "_").trim();
       const outputPath = `/home/ashim3000/Downloads/${cleanTitle}.m4b`;
 
+      let resolvedCover: string | null = null;
+      if (coverImage && coverImage.trim()) {
+        if (coverImage.startsWith("http://") || coverImage.startsWith("https://") || coverImage.startsWith("/")) {
+          resolvedCover = coverImage;
+        } else {
+          try {
+            const dummyItem: MediaItem = {
+              id: "cover-img",
+              title: "Cover",
+              libraryId: "explorer",
+              libraryType: "audiobooks",
+              remotePath: coverImage,
+              filename: coverImage.split("/").pop() || "cover.jpg",
+              addedAt: Date.now(),
+              lastScannedAt: Date.now(),
+            };
+            resolvedCover = await resolveFilePath(dummyItem);
+          } catch (e) {
+            console.warn("Could not resolve cover URL:", e);
+          }
+        }
+      }
+
       setProgressMsg("Encoding AAC audio & writing M4B chapters with FFmpeg...");
       const res = await invoke<string>("convert_audiobook_m4b_local", {
         req: {
@@ -244,7 +279,7 @@ export function AudiobookConverterModal({ items, onClose, onSuccess }: Props) {
           output_path: outputPath,
           title: title,
           author: author ? author : null,
-          cover_image: coverImage ? coverImage : null,
+          cover_image: resolvedCover ? resolvedCover : (coverImage ? coverImage : null),
         },
       });
 

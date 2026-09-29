@@ -98,9 +98,14 @@ export async function refreshSimklDiscovery(force = false): Promise<boolean> {
     return false;
   }
 
+  const hasShelves =
+    (traktSettings?.trendingMovies && traktSettings.trendingMovies.length > 0) ||
+    (traktSettings?.trendingShows && traktSettings.trendingShows.length > 0);
+
   const now = Date.now();
   if (
     !force &&
+    hasShelves &&
     traktSettings?.lastDiscoveryFetchAt &&
     now - traktSettings.lastDiscoveryFetchAt < FORTY_EIGHT_HOURS_MS
   ) {
@@ -111,54 +116,95 @@ export async function refreshSimklDiscovery(force = false): Promise<boolean> {
 
   try {
     const [moviesRes, showsRes] = await Promise.all([
-      fetch(`${SIMKL_API_BASE}/movies/trending?extended=overview`, { headers }),
-      fetch(`${SIMKL_API_BASE}/tv/trending?extended=overview`, { headers }),
+      fetch(`${SIMKL_API_BASE}/movies/trending?client_id=${encodeURIComponent(clientId)}`, { headers }),
+      fetch(`${SIMKL_API_BASE}/tv/trending?client_id=${encodeURIComponent(clientId)}`, { headers }),
     ]);
 
-    if (!moviesRes.ok || !showsRes.ok) {
-      console.warn("Failed fetching Simkl discovery lists:", {
-        moviesStatus: moviesRes.status,
-        showsStatus: showsRes.status,
-      });
-      return false;
+    let moviesJson: any[] = [];
+    let showsJson: any[] = [];
+
+    if (moviesRes.ok) {
+      try {
+        moviesJson = await moviesRes.json();
+      } catch (err) {
+        console.warn("Error parsing Simkl movies json:", err);
+      }
+    } else {
+      console.warn("Simkl movies endpoint returned status:", moviesRes.status);
     }
 
-    const moviesJson = await moviesRes.json();
-    const showsJson = await showsRes.json();
+    if (showsRes.ok) {
+      try {
+        showsJson = await showsRes.json();
+      } catch (err) {
+        console.warn("Error parsing Simkl shows json:", err);
+      }
+    } else {
+      console.warn("Simkl shows endpoint returned status:", showsRes.status);
+    }
 
-    const trendingMovies: MediaItem[] = (Array.isArray(moviesJson) ? moviesJson : []).map(
-      (m: any, idx: number) => ({
-        id: `simkl-mv-${m.ids?.simkl || m.ids?.tmdb || idx}`,
-        title: m.title,
-        libraryId: "discovery",
-        remotePath: "",
-        filename: m.title,
-        year: m.year,
-        overview: m.overview,
-        posterUrl: m.poster ? `https://simkl.in/posters/${m.poster}_m.jpg` : undefined,
-        genres: m.genres || [],
-        libraryType: "movies",
-        addedAt: now - idx * 1000,
-        lastScannedAt: now,
-      })
-    );
+    const currentMovies = traktSettings?.trendingMovies || [];
+    const currentShows = traktSettings?.trendingShows || [];
 
-    const trendingShows: MediaItem[] = (Array.isArray(showsJson) ? showsJson : []).map(
-      (s: any, idx: number) => ({
-        id: `simkl-tv-${s.ids?.simkl || s.ids?.tmdb || idx}`,
-        title: s.title,
-        libraryId: "discovery",
-        remotePath: "",
-        filename: s.title,
-        year: s.year,
-        overview: s.overview,
-        posterUrl: s.poster ? `https://simkl.in/posters/${s.poster}_m.jpg` : undefined,
-        genres: s.genres || [],
-        libraryType: "tv",
-        addedAt: now - idx * 1000,
-        lastScannedAt: now,
-      })
-    );
+    const trendingMovies: MediaItem[] =
+      Array.isArray(moviesJson) && moviesJson.length > 0
+        ? moviesJson.map((m: any, idx: number) => {
+            const simklId = m.ids?.simkl_id || m.ids?.simkl || m.ids?.tmdb || idx;
+            const year =
+              m.year ||
+              (m.release_date
+                ? parseInt(m.release_date.split("/").pop() || "0", 10) || undefined
+                : undefined);
+            return {
+              id: `simkl-mv-${simklId}`,
+              title: m.title || "Untitled",
+              libraryId: "discovery",
+              remotePath: "",
+              filename: m.title || "Untitled",
+              year,
+              overview: m.overview || "",
+              posterUrl: m.poster ? `https://simkl.in/posters/${m.poster}_m.jpg` : undefined,
+              backdropUrl: m.fanart ? `https://simkl.in/fanart/${m.fanart}_medium.jpg` : undefined,
+              rating: m.ratings?.imdb?.rating || m.ratings?.simkl?.rating,
+              genres: m.genres || [],
+              libraryType: "movies",
+              addedAt: now - idx * 1000,
+              lastScannedAt: now,
+            };
+          })
+        : currentMovies;
+
+    const trendingShows: MediaItem[] =
+      Array.isArray(showsJson) && showsJson.length > 0
+        ? showsJson.map((s: any, idx: number) => {
+            const simklId = s.ids?.simkl_id || s.ids?.simkl || s.ids?.tmdb || idx;
+            const year =
+              s.year ||
+              (s.release_date
+                ? parseInt(s.release_date.split("/").pop() || "0", 10) || undefined
+                : undefined);
+            return {
+              id: `simkl-tv-${simklId}`,
+              title: s.title || "Untitled",
+              libraryId: "discovery",
+              remotePath: "",
+              filename: s.title || "Untitled",
+              year,
+              overview: s.overview || "",
+              posterUrl: s.poster ? `https://simkl.in/posters/${s.poster}_m.jpg` : undefined,
+              backdropUrl: s.fanart ? `https://simkl.in/fanart/${s.fanart}_medium.jpg` : undefined,
+              rating: s.ratings?.imdb?.rating || s.ratings?.simkl?.rating,
+              genres: s.genres || [],
+              libraryType: "tv",
+              addedAt: now - idx * 1000,
+              lastScannedAt: now,
+            };
+          })
+        : currentShows;
+
+    if (trendingMovies.length === 0 && trendingShows.length === 0) {
+      return false;
+    }
 
     setTraktDiscoveryData({
       trendingMovies,

@@ -65,6 +65,10 @@ pub fn resolve_config_arg(config_path: &str) -> Option<String> {
         return Some(trimmed.to_string());
     }
     if let Ok(home) = std::env::var("HOME") {
+        let p_custom = std::path::PathBuf::from(&home).join("rclone (2).conf");
+        if p_custom.exists() {
+            return Some(p_custom.to_string_lossy().to_string());
+        }
         let p = std::path::PathBuf::from(home).join(".config/rclone/rclone.conf");
         if p.exists() {
             return Some(p.to_string_lossy().to_string());

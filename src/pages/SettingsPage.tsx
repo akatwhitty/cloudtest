@@ -26,7 +26,8 @@ import { getLogPath, readLogTail } from "../lib/log";
 import { backupToRemote, restoreFromRemote, BACKUP_FILE } from "../lib/rcloneSync";
 import { artworkCacheStats, clearArtworkCache } from "../lib/artwork";
 import { RemoteBrowser } from "../components/common/RemoteBrowser";
-import { pickLocalFolder, vaultPhotoCacheStats, clearVaultPhotoCache, rcloneCreateCryptRemote, rcloneCreateWebdavRemote } from "../lib/tauri";
+import { pickLocalFolder, vaultPhotoCacheStats, clearVaultPhotoCache, rcloneCreateCryptRemote, rcloneCreateWebdavRemote, pickRcloneConfig, parseRcloneConfig } from "../lib/tauri";
+import { readTextFile } from "@tauri-apps/plugin-fs";
 import { scanLibrary } from "../lib/scanner";
 import { CreateAccessPassModal } from "../components/accessPass/CreateAccessPassModal";
 import { ImportAccessPassModal } from "../components/accessPass/ImportAccessPassModal";
@@ -86,6 +87,9 @@ export function SettingsPage() {
     kaggleKey,
     setKaggleUsername,
     setKaggleKey,
+    setRcloneConfigPath,
+    setRemotes,
+    setRcloneConfigContent,
   } = useAppStore();
 
   const [section, setSection] = useState<SettingsSection>("libraries");
@@ -277,19 +281,27 @@ export function SettingsPage() {
     }
   }, [section]);
 
-  const handleSaveTraktCredentials = () => {
+  const handleSaveTraktCredentials = async () => {
     const cid = traktClientIdInput.trim();
     setTraktSettings({
+      enabled: true,
       clientId: cid,
       accessToken: traktTokenInput.trim(),
+      discoveryShelvesEnabled: true,
     });
     setSavedTrakt(true);
-    useToastStore.getState().addToast("Credentials saved", "success");
+    useToastStore.getState().addToast("Credentials saved! Updating discovery shelves...", "success");
     setTimeout(() => setSavedTrakt(false), 2000);
-    if (traktSettings?.enabled && traktSettings?.discoveryShelvesEnabled && cid) {
-      setTimeout(() => {
-        handleRefreshTraktDiscoveryNow();
-      }, 50);
+    if (cid) {
+      setRefreshingTrakt(true);
+      let ok = await refreshSimklDiscovery(true);
+      if (!ok) {
+        ok = await refreshTraktDiscovery(true);
+      }
+      setRefreshingTrakt(false);
+      if (ok) {
+        useToastStore.getState().addToast("Discovery shelves updated!", "success");
+      }
     }
   };
 
@@ -304,6 +316,35 @@ export function SettingsPage() {
       useToastStore.getState().addToast("Discovery shelves updated!", "success");
     } else {
       useToastStore.getState().addToast("Failed to refresh discovery shelves. Check your API Client ID.", "error");
+    }
+  };
+
+  const handleBrowseRcloneConfig = async () => {
+    try {
+      const selected = await pickRcloneConfig();
+      if (selected) {
+        setRcloneConfigPath(selected);
+        const parsed = await parseRcloneConfig(selected);
+        setRemotes(parsed.map((r) => ({ name: r.name, type: r.remote_type })));
+        try {
+          const content = await readTextFile(selected);
+          setRcloneConfigContent(content);
+        } catch {}
+        useToastStore.getState().addToast(`Loaded ${parsed.length} remotes from ${selected}`, "success");
+      }
+    } catch (e: any) {
+      useToastStore.getState().addToast(`Failed loading config: ${e?.message || e}`, "error");
+    }
+  };
+
+  const handleReloadRemotes = async () => {
+    try {
+      const targetPath = rcloneConfigPath || "";
+      const parsed = await parseRcloneConfig(targetPath);
+      setRemotes(parsed.map((r) => ({ name: r.name, type: r.remote_type })));
+      useToastStore.getState().addToast(`Refreshed ${parsed.length} remotes`, "success");
+    } catch (e: any) {
+      useToastStore.getState().addToast(`Failed reloading remotes: ${e?.message || e}`, "error");
     }
   };
 
@@ -895,20 +936,47 @@ export function SettingsPage() {
 
             {/* Storage Remotes in rclone.conf */}
             <div className="mt-8 pt-6 border-t border-border">
-              <div className="flex items-center justify-between mb-3">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-3">
                 <div>
                   <h3 className="text-white font-heading font-semibold text-sm">Storage Remotes (rclone.conf)</h3>
                   <p className="text-subtle font-body text-xs mt-0.5">Remotes configured in your rclone config available for library mappings.</p>
                 </div>
-                <button
-                  onClick={() => {
-                    setTelegramError(null);
-                    setShowTelegramModal(true);
-                  }}
-                  className="btn-secondary text-xs py-1.5 px-2.5 flex items-center gap-1.5 text-accent"
-                >
-                  <Plus size={12} /> Add WebDAV / Telegram
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={handleReloadRemotes}
+                    className="btn-secondary text-xs py-1.5 px-2.5 flex items-center gap-1.5"
+                    title="Reload remotes from active config file"
+                  >
+                    <RefreshCw size={12} /> Reload
+                  </button>
+                  <button
+                    onClick={handleBrowseRcloneConfig}
+                    className="btn-secondary text-xs py-1.5 px-2.5 flex items-center gap-1.5"
+                    title="Select a different rclone.conf file"
+                  >
+                    <Folder size={12} /> Change Config
+                  </button>
+                  <button
+                    onClick={() => {
+                      setTelegramError(null);
+                      setShowTelegramModal(true);
+                    }}
+                    className="btn-secondary text-xs py-1.5 px-2.5 flex items-center gap-1.5 text-accent"
+                  >
+                    <Plus size={12} /> Add WebDAV / Telegram
+                  </button>
+                </div>
+              </div>
+
+              {/* Active Config Path Banner */}
+              <div className="flex items-center justify-between gap-3 px-3 py-2 bg-panel/60 border border-border/80 rounded-lg text-xs mb-3 font-mono">
+                <span className="text-subtle shrink-0">Config File:</span>
+                <span className="text-bright truncate flex-1 font-semibold" title={rcloneConfigPath || "Default auto-discovery"}>
+                  {rcloneConfigPath || "Default (~/rclone (2).conf or ~/.config/rclone/rclone.conf)"}
+                </span>
+                <span className="text-[11px] text-accent bg-accent/10 px-2 py-0.5 rounded font-sans shrink-0">
+                  {remotes.length} remote{remotes.length === 1 ? "" : "s"}
+                </span>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
                 {remotes.map((r) => (

@@ -1,17 +1,18 @@
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, useCallback } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import {
   Folder, FolderDown, Download, HardDrive, Search, FileText,
   Film, Music, FileArchive, FileImage, File, ArrowLeft, ChevronRight,
   ExternalLink, CheckCircle2, Loader2, RefreshCw, FolderOpen,
-  CloudDownload, AlertCircle, Zap
+  CloudDownload, AlertCircle, Zap, BookOpen
 } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { useAppStore } from "../../store/appStore";
+import { useAppStore, type MediaItem } from "../../store/appStore";
 import { useToastStore } from "../../store/toastStore";
 import { startFolderDownload } from "../../lib/tauri";
 import { CloudTranscodeModal } from "../../components/library/CloudTranscodeModal";
+import { AudiobookConverterModal } from "../../components/audiobooks/AudiobookConverterModal";
 
 type RcloneListItem = {
   name: string;
@@ -48,6 +49,8 @@ function getFileIcon(filename: string) {
   return File;
 }
 
+const AUDIO_EXTS = ["mp3", "m4a", "aac", "flac", "ogg", "wav", "wma", "opus", "aiff"];
+
 export function CloudExplorerPage() {
   const { remotes, rcloneConfigPath } = useAppStore();
   const [selectedRemote, setSelectedRemote] = useState<string>(
@@ -60,6 +63,9 @@ export function CloudExplorerPage() {
   const [searchQuery, setSearchQuery] = useState("");
   const [activeDownloads, setActiveDownloads] = useState<Record<string, DownloadProgress>>({});
   const [transcodeTarget, setTranscodeTarget] = useState<{ sourceInput: string; title: string } | null>(null);
+  const [showAudiobookConverter, setShowAudiobookConverter] = useState(false);
+  const [selectedBookForConvert, setSelectedBookForConvert] = useState<MediaItem[]>([]);
+  const [folderConverting, setFolderConverting] = useState<string | null>(null);
 
   // Current remote path (e.g. "odrivecrypt:" or "odrivecrypt:/Movies/Action")
   const currentPath = useMemo(() => {
@@ -68,6 +74,19 @@ export function CloudExplorerPage() {
       ? `${selectedRemote}:/${segments.join("/")}`
       : `${selectedRemote}:`;
   }, [selectedRemote, segments]);
+
+  // Audio files in the currently viewed folder
+  const currentFolderAudioFiles = useMemo(() => {
+    return items
+      .filter(
+        (it) =>
+          !it.is_dir &&
+          AUDIO_EXTS.includes(it.name.split(".").pop()?.toLowerCase() || "")
+      )
+      .sort((a, b) =>
+        a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" })
+      );
+  }, [items]);
 
   // Listen to download progress events from Tauri backend
   useEffect(() => {
@@ -95,13 +114,13 @@ export function CloudExplorerPage() {
 
   // Fetch directory listing whenever currentPath or remote changes
   const fetchDirectory = useCallback(() => {
-    if (!selectedRemote || !rcloneConfigPath) return;
+    if (!selectedRemote) return;
 
     setLoading(true);
     setError(null);
 
     invoke<RcloneListItem[]>("list_remote_path", {
-      configPath: rcloneConfigPath,
+      configPath: rcloneConfigPath || "",
       remotePath: currentPath,
     })
       .then((result) => {
@@ -120,13 +139,131 @@ export function CloudExplorerPage() {
       });
   }, [selectedRemote, rcloneConfigPath, currentPath]);
 
-  function useCallback<T extends (...args: any[]) => any>(fn: T, deps: any[]): T {
-    return useMemo(() => fn, deps);
-  }
-
   useEffect(() => {
     fetchDirectory();
   }, [fetchDirectory]);
+
+  // Helper to map RcloneListItems into audiobook MediaItem structures
+  const buildMediaItemsFromRcloneFiles = (
+    folderName: string,
+    folderRemotePath: string,
+    files: RcloneListItem[]
+  ): MediaItem[] => {
+    const audioFiles = files
+      .filter(
+        (f) =>
+          !f.is_dir &&
+          AUDIO_EXTS.includes(f.name.split(".").pop()?.toLowerCase() || "")
+      )
+      .sort((a, b) =>
+        a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" })
+      );
+
+    const coverFile = files.find(
+      (f) => !f.is_dir && /^cover\.(jpe?g|png|webp)$/i.test(f.name)
+    );
+    let coverUrl: string | undefined = undefined;
+    if (coverFile) {
+      coverUrl = `${folderRemotePath.replace(/\/$/, "")}/${coverFile.name}`;
+    }
+
+    let author = "";
+    let title = folderName;
+    if (folderName.includes(" - ")) {
+      const parts = folderName.split(" - ");
+      author = parts[0].trim();
+      title = parts.slice(1).join(" - ").replace(/\s*audiobook$/i, "").trim();
+    } else {
+      title = folderName.replace(/\s*audiobook$/i, "").trim();
+    }
+
+    const now = Date.now();
+    return audioFiles.map((file, idx) => {
+      const remoteFilePath = `${folderRemotePath.replace(/\/$/, "")}/${file.name}`;
+      const withoutExt = file.name.replace(/\.[^/.]+$/, "");
+      let trackTitle = withoutExt;
+      const dashParts = withoutExt.split(" - ");
+      if (dashParts.length > 1) {
+        const lastPart = dashParts[dashParts.length - 1].trim();
+        if (/^\d+$/.test(lastPart)) {
+          trackTitle = `Chapter ${parseInt(lastPart, 10)}`;
+        } else {
+          trackTitle = lastPart;
+        }
+      }
+
+      return {
+        id: `cloud-audio-${idx}-${encodeURIComponent(remoteFilePath)}`,
+        title: trackTitle,
+        album: title,
+        author: author || undefined,
+        artist: author || undefined,
+        posterUrl: coverUrl,
+        libraryId: "explorer",
+        remotePath: remoteFilePath,
+        filename: file.name,
+        libraryType: "audiobooks",
+        groupType: "book",
+        addedAt: now,
+        lastScannedAt: now,
+      };
+    });
+  };
+
+  const handleConvertCurrentFolder = () => {
+    if (currentFolderAudioFiles.length === 0) {
+      useToastStore.getState().addToast("No audio files (.mp3, .m4a, etc.) found in this folder.", "error");
+      return;
+    }
+    const folderName = segments.length > 0 ? segments[segments.length - 1] : selectedRemote;
+    const mediaItems = buildMediaItemsFromRcloneFiles(folderName, currentPath, items);
+    setSelectedBookForConvert(mediaItems);
+    setShowAudiobookConverter(true);
+  };
+
+  const handleConvertSubfolder = async (folderName: string) => {
+    const subfolderRemotePath = segments.length > 0
+      ? `${selectedRemote}:/${segments.join("/")}/${folderName}`
+      : `${selectedRemote}:${folderName}`;
+
+    setFolderConverting(folderName);
+    try {
+      const files = await invoke<RcloneListItem[]>("list_remote_path", {
+        configPath: rcloneConfigPath || "",
+        remotePath: subfolderRemotePath,
+      });
+
+      const audioFiles = files.filter(
+        (f) => !f.is_dir && AUDIO_EXTS.includes(f.name.split(".").pop()?.toLowerCase() || "")
+      );
+
+      if (audioFiles.length === 0) {
+        useToastStore.getState().addToast(
+          `No audio files found in "${folderName}".`,
+          "error"
+        );
+        return;
+      }
+
+      const mediaItems = buildMediaItemsFromRcloneFiles(folderName, subfolderRemotePath, files);
+      setSelectedBookForConvert(mediaItems);
+      setShowAudiobookConverter(true);
+    } catch (err: any) {
+      useToastStore.getState().addToast(
+        `Failed to scan folder: ${err?.message || String(err)}`,
+        "error"
+      );
+    } finally {
+      setFolderConverting(null);
+    }
+  };
+
+  const handleConvertSingleFile = (file: RcloneListItem) => {
+    const folderName = segments.length > 0 ? segments[segments.length - 1] : selectedRemote;
+    const mediaItems = buildMediaItemsFromRcloneFiles(folderName, currentPath, [file]);
+    setSelectedBookForConvert(mediaItems);
+    setShowAudiobookConverter(true);
+  };
 
   // Filter items by search query
   const filteredItems = useMemo(() => {
@@ -299,6 +436,17 @@ export function CloudExplorerPage() {
             />
           </div>
 
+          {currentFolderAudioFiles.length > 0 && (
+            <button
+              onClick={handleConvertCurrentFolder}
+              className="px-3 py-1.5 rounded-xl bg-purple-500/15 hover:bg-purple-500/25 text-purple-400 border border-purple-500/30 font-body text-xs font-semibold flex items-center gap-1.5 transition-all shadow-sm"
+              title={`Convert ${currentFolderAudioFiles.length} audio file(s) into a chapterized M4B audiobook`}
+            >
+              <BookOpen size={13} />
+              <span>Convert to M4B ({currentFolderAudioFiles.length})</span>
+            </button>
+          )}
+
           {segments.length > 0 && (
             <button
               onClick={() => handleDownloadFolder()}
@@ -392,15 +540,48 @@ export function CloudExplorerPage() {
                     {/* Actions */}
                     <div className="col-span-2 flex items-center justify-end gap-1.5">
                       {item.is_dir ? (
-                        <button
-                          onClick={() => handleDownloadFolder(item.name)}
-                          className="p-1.5 rounded-lg bg-panel hover:bg-teal/20 text-subtle hover:text-teal border border-border/50 hover:border-teal/30 transition-all opacity-0 group-hover:opacity-100"
-                          title={`Download folder: ${item.name}`}
-                        >
-                          <FolderDown size={14} />
-                        </button>
+                        <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleConvertSubfolder(item.name);
+                            }}
+                            disabled={folderConverting === item.name}
+                            className="p-1.5 rounded-lg bg-panel hover:bg-purple-500/20 text-subtle hover:text-purple-400 border border-border/50 hover:border-purple-500/30 transition-all flex items-center gap-1 text-[11px] font-mono px-2"
+                            title={`Convert folder "${item.name}" into an M4B Audiobook`}
+                          >
+                            {folderConverting === item.name ? (
+                              <Loader2 size={13} className="animate-spin text-purple-400" />
+                            ) : (
+                              <BookOpen size={13} />
+                            )}
+                            <span className="hidden sm:inline">Convert to M4B</span>
+                          </button>
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleDownloadFolder(item.name);
+                            }}
+                            className="p-1.5 rounded-lg bg-panel hover:bg-teal/20 text-subtle hover:text-teal border border-border/50 hover:border-teal/30 transition-all"
+                            title={`Download folder: ${item.name}`}
+                          >
+                            <FolderDown size={14} />
+                          </button>
+                        </div>
                       ) : (
                         <>
+                          {AUDIO_EXTS.includes(
+                            item.name.split(".").pop()?.toLowerCase() || ""
+                          ) && (
+                            <button
+                              onClick={() => handleConvertSingleFile(item)}
+                              className="p-1.5 rounded-lg bg-panel hover:bg-purple-500/20 text-subtle hover:text-purple-400 border border-border/50 hover:border-purple-500/30 transition-all opacity-0 group-hover:opacity-100 flex items-center gap-1 text-[11px] font-mono px-2"
+                              title={`Convert "${item.name}" to M4B Audiobook`}
+                            >
+                              <BookOpen size={13} />
+                              <span className="hidden sm:inline">M4B</span>
+                            </button>
+                          )}
                           {["mp4", "mkv", "avi", "mov", "webm", "m4v", "ts", "m2ts"].includes(
                             item.name.split(".").pop()?.toLowerCase() || ""
                           ) && (
@@ -470,6 +651,22 @@ export function CloudExplorerPage() {
           onClose={() => setTranscodeTarget(null)}
           sourceInput={transcodeTarget.sourceInput}
           initialTitle={transcodeTarget.title}
+        />
+      )}
+
+      {/* Audiobook M4B Converter Modal */}
+      {showAudiobookConverter && selectedBookForConvert.length > 0 && (
+        <AudiobookConverterModal
+          items={selectedBookForConvert}
+          onClose={() => {
+            setShowAudiobookConverter(false);
+            setSelectedBookForConvert([]);
+          }}
+          onSuccess={(out) => {
+            setShowAudiobookConverter(false);
+            setSelectedBookForConvert([]);
+            useToastStore.getState().addToast(`M4B Audiobook created: ${out}`, "success");
+          }}
         />
       )}
     </div>

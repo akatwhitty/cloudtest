@@ -60,10 +60,14 @@ export function LibraryPage({ libraryType }: Props) {
 
   useEffect(() => {
     if (traktSettings?.clientId && (libraryType === "movies" || libraryType === "tv")) {
+      const needsFetch =
+        (libraryType === "movies" && (!traktSettings.trendingMovies || traktSettings.trendingMovies.length === 0)) ||
+        (libraryType === "tv" && (!traktSettings.trendingShows || traktSettings.trendingShows.length === 0));
+
       (async () => {
-        const ok = await refreshSimklDiscovery(false);
+        const ok = await refreshSimklDiscovery(needsFetch);
         if (!ok) {
-          await refreshTraktDiscovery(false);
+          await refreshTraktDiscovery(needsFetch);
         }
       })();
     }

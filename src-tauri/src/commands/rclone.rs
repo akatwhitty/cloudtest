@@ -50,9 +50,11 @@ fn rclone_binary(app: &AppHandle) -> PathBuf {
 pub fn parse_rclone_config(
     config_path: String,
 ) -> Result<Vec<RcloneRemote>, String> {
-    let path = Path::new(&config_path);
+    let resolved_path = crate::commands::rclone_sync::resolve_config_arg(&config_path)
+        .unwrap_or_else(|| config_path.clone());
+    let path = Path::new(&resolved_path);
     if !path.exists() {
-        return Err(format!("Config file not found: {}", config_path));
+        return Err(format!("Config file not found: {}", resolved_path));
     }
 
     let content = std::fs::read_to_string(path)
@@ -104,8 +106,8 @@ pub async fn list_remote_path(
 
     let mut cmd = tokio_command(&rclone);
     cmd.arg("lsjson");
-    if !config_path.is_empty() && std::path::Path::new(&config_path).exists() {
-        cmd.args(["--config", &config_path]);
+    if let Some(cfg) = crate::commands::rclone_sync::resolve_config_arg(&config_path) {
+        cmd.args(["--config", &cfg]);
     }
     cmd.args(["--no-modtime", &remote_path]);
     let output = cmd

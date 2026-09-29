@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tauri::{AppHandle, State};
@@ -168,8 +167,8 @@ pub async fn start_dlna_server(
         "5m",
     ]);
 
-    if !config_path.trim().is_empty() && Path::new(&config_path).exists() {
-        cmd.args(["--config", config_path.trim()]);
+    if let Some(cfg) = crate::commands::rclone_sync::resolve_config_arg(&config_path) {
+        cmd.args(["--config", &cfg]);
     }
 
     match cmd.spawn() {
