@@ -1,4 +1,5 @@
 import { useState, useEffect } from "react";
+import { useNavigate } from "react-router-dom";
 import { createPortal } from "react-dom";
 import { motion, AnimatePresence } from "framer-motion";
 import {
@@ -18,9 +19,14 @@ import {
   Trash2,
   Zap,
   BookOpen,
+  Copy,
+  Globe,
+  Tv,
 } from "lucide-react";
 import { CloudTranscodeModal } from "./CloudTranscodeModal";
 import { AudiobookConverterModal } from "../audiobooks/AudiobookConverterModal";
+import { EasynewsSearchModal } from "../discovery/EasynewsSearchModal";
+import { extractMediaTechnicalSpecs } from "../../lib/mediaInfo";
 import {
   useAppStore,
   isItemFavorited,
@@ -70,6 +76,7 @@ export function MediaDetailsModal({
   onPlay,
   progress,
 }: Props) {
+  const navigate = useNavigate();
   const [trailerId, setTrailerId] = useState<string | null>(null);
   const [loadingTrailer, setLoadingTrailer] = useState(false);
   const [showTrailerPlayer, setShowTrailerPlayer] = useState(false);
@@ -79,9 +86,12 @@ export function MediaDetailsModal({
   const [isDownloaded, setIsDownloaded] = useState(false);
   const [showCloudTranscode, setShowCloudTranscode] = useState(false);
   const [showAudiobookConvert, setShowAudiobookConvert] = useState(false);
+  const [showEasynewsSearch, setShowEasynewsSearch] = useState(false);
 
   const [posterError, setPosterError] = useState(false);
   const [backdropError, setBackdropError] = useState(false);
+  const [copiedPath, setCopiedPath] = useState(false);
+  const tech = extractMediaTechnicalSpecs(item);
   const posterSrc = useArtwork(item.showPosterUrl || item.posterUrl);
   const backdropSrc = useArtwork(item.backdropUrl || item.showBackdropUrl || item.posterUrl);
 
@@ -331,40 +341,53 @@ export function MediaDetailsModal({
 
                 {/* Primary Action Buttons */}
                 <div className="flex flex-wrap items-center gap-3 mt-3">
-                  <button
-                    onClick={() => {
-                      onClose();
-                      onPlay(item, hasResume);
-                    }}
-                    className="flex items-center gap-2 px-5 py-2.5 rounded-xl bg-accent hover:bg-accent/90 text-void font-semibold text-sm transition-all shadow-md hover:shadow-accent/25 hover:scale-[1.02]"
-                  >
-                    <Play size={16} fill="currentColor" />
-                    {hasResume
-                      ? (item.libraryType === "books"
-                          ? "Resume Reading"
-                          : item.libraryType === "music"
-                          ? "Resume Album"
-                          : `Resume (${formatTime(progress.position)})`)
-                      : (item.libraryType === "books"
-                          ? "Read Now"
-                          : item.libraryType === "music"
-                          ? "Play Album"
-                          : "Play Now")}
-                  </button>
+                  {item.remotePath ? (
+                    <>
+                      <button
+                        onClick={() => {
+                          onClose();
+                          onPlay(item, hasResume);
+                        }}
+                        className="flex items-center gap-2 px-5 py-2.5 rounded-xl bg-accent hover:bg-accent/90 text-void font-semibold text-sm transition-all shadow-md hover:shadow-accent/25 hover:scale-[1.02]"
+                      >
+                        <Play size={16} fill="currentColor" />
+                        {hasResume
+                          ? (item.libraryType === "books"
+                              ? "Resume Reading"
+                              : item.libraryType === "music"
+                              ? "Resume Album"
+                              : `Resume (${formatTime(progress.position)})`)
+                          : (item.libraryType === "books"
+                              ? "Read Now"
+                              : item.libraryType === "music"
+                              ? "Play Album"
+                              : "Play Now")}
+                      </button>
 
-                  {hasResume && (
+                      {hasResume && (
+                        <button
+                          onClick={() => {
+                            onClose();
+                            onPlay(item, false);
+                          }}
+                          className="flex items-center gap-1.5 px-3 py-2.5 rounded-xl bg-panel hover:bg-muted text-subtle hover:text-text text-sm transition-colors border border-border"
+                        >
+                          {item.libraryType === "books"
+                            ? "Read from Beginning"
+                            : item.libraryType === "music"
+                            ? "Play from Start"
+                            : "Start from Beginning"}
+                        </button>
+                      )}
+                    </>
+                  ) : (
                     <button
-                      onClick={() => {
-                        onClose();
-                        onPlay(item, false);
-                      }}
-                      className="flex items-center gap-1.5 px-3 py-2.5 rounded-xl bg-panel hover:bg-muted text-subtle hover:text-text text-sm transition-colors border border-border"
+                      onClick={() => setShowEasynewsSearch(true)}
+                      className="flex items-center gap-2 px-5 py-2.5 rounded-xl bg-accent hover:bg-accent/90 text-void font-semibold text-sm transition-all shadow-md hover:shadow-accent/25 hover:scale-[1.02]"
+                      title="Search Usenet and stream this title immediately"
                     >
-                      {item.libraryType === "books"
-                        ? "Read from Beginning"
-                        : item.libraryType === "music"
-                        ? "Play from Start"
-                        : "Start from Beginning"}
+                      <Globe size={16} />
+                      Search on Easynews
                     </button>
                   )}
 
@@ -462,6 +485,30 @@ export function MediaDetailsModal({
                     <Wrench size={15} />
                   </button>
 
+                  {/* Search on Easynews */}
+                  <button
+                    onClick={() => setShowEasynewsSearch(true)}
+                    className="flex items-center justify-center w-10 h-10 rounded-xl bg-panel border border-border text-accent hover:text-bright hover:bg-accent/20 hover:border-accent/40 transition-colors"
+                    title="Search Easynews Usenet for this title"
+                  >
+                    <Globe size={15} />
+                  </button>
+
+                  {/* View Full Series in TV Show Browser */}
+                  {(item.libraryType === "tv" || item.showTitle || item.showId) && (
+                    <button
+                      onClick={() => {
+                        onClose();
+                        const targetId = item.showId || item.showTitle || item.title;
+                        navigate(`/tv/show/${encodeURIComponent(targetId)}`);
+                      }}
+                      className="flex items-center justify-center w-10 h-10 rounded-xl bg-panel border border-border text-accent hover:text-bright hover:bg-accent/20 hover:border-accent/40 transition-colors"
+                      title="View all seasons & episodes in TV show browser"
+                    >
+                      <Tv size={15} />
+                    </button>
+                  )}
+
                   {/* Delete Bookmark / Remove from Library */}
                   <button
                     onClick={() => {
@@ -504,39 +551,85 @@ export function MediaDetailsModal({
             </div>
 
             {/* File & Technical Details */}
-            <div className="p-4 rounded-xl bg-panel/60 border border-border/50 flex flex-col gap-2 text-xs text-subtle">
-              <div className="flex items-center gap-1.5 font-semibold text-text">
-                <Info size={13} className="text-accent" />
-                Technical Details
+            <div className="p-4 rounded-xl bg-panel/60 border border-border/50 flex flex-col gap-3 text-xs text-subtle">
+              <div className="flex items-center justify-between font-semibold text-text">
+                <div className="flex items-center gap-1.5">
+                  <Info size={13} className="text-accent" />
+                  <span>Media & Technical File Specs</span>
+                </div>
+                {tech.container && (
+                  <span className="px-2 py-0.5 rounded bg-panel border border-border text-[10px] font-mono uppercase text-accent font-semibold">
+                    {tech.container}
+                  </span>
+                )}
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mt-1">
-                <div>
-                  <span className="text-subtle/70">Filename: </span>
-                  <span className="text-text font-mono truncate inline-block max-w-full align-bottom">
-                    {item.filename}
-                  </span>
-                </div>
-                <div>
-                  <span className="text-subtle/70">Remote Path: </span>
-                  <span className="text-text font-mono truncate inline-block max-w-full align-bottom">
-                    {item.remotePath}
-                  </span>
-                </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                {tech.resolution && (
+                  <div className="p-2 rounded-lg bg-surface/50 border border-border/40">
+                    <span className="text-subtle/70 block text-[10px] uppercase font-mono">Resolution</span>
+                    <span className="text-accent font-mono font-semibold">{tech.resolution}</span>
+                  </div>
+                )}
+                {tech.videoCodec && (
+                  <div className="p-2 rounded-lg bg-surface/50 border border-border/40">
+                    <span className="text-subtle/70 block text-[10px] uppercase font-mono">Video Codec</span>
+                    <span className="text-text font-mono font-medium">{tech.videoCodec}</span>
+                  </div>
+                )}
+                {tech.audioCodec && (
+                  <div className="p-2 rounded-lg bg-surface/50 border border-border/40">
+                    <span className="text-subtle/70 block text-[10px] uppercase font-mono">Audio Codec</span>
+                    <span className="text-text font-mono font-medium">{tech.audioCodec}</span>
+                  </div>
+                )}
+                {tech.sizeFormatted && (
+                  <div className="p-2 rounded-lg bg-surface/50 border border-border/40">
+                    <span className="text-subtle/70 block text-[10px] uppercase font-mono">File Size</span>
+                    <span className="text-text font-mono font-medium">{tech.sizeFormatted}</span>
+                  </div>
+                )}
+                {tech.durationFormatted && (
+                  <div className="p-2 rounded-lg bg-surface/50 border border-border/40">
+                    <span className="text-subtle/70 block text-[10px] uppercase font-mono">Duration</span>
+                    <span className="text-text font-mono font-medium">{tech.durationFormatted}</span>
+                  </div>
+                )}
                 {item.metadataSource && (
-                  <div>
-                    <span className="text-subtle/70">Metadata Source: </span>
-                    <span className="text-text uppercase font-semibold">
+                  <div className="p-2 rounded-lg bg-surface/50 border border-border/40">
+                    <span className="text-subtle/70 block text-[10px] uppercase font-mono">Metadata Match</span>
+                    <span className="text-text uppercase font-mono text-[11px] font-semibold">
                       {item.metadataSource} ({item.metadataConfidence || "auto"})
                     </span>
                   </div>
                 )}
-                {item.metadataId && (
-                  <div>
-                    <span className="text-subtle/70">ID: </span>
-                    <span className="text-text font-mono">{item.metadataId}</span>
-                  </div>
-                )}
               </div>
+
+              {/* Full File Path with 1-click Copy */}
+              {tech.fullPath && (
+                <div className="pt-2 border-t border-border/40 flex items-center justify-between gap-2">
+                  <div className="min-w-0 flex-1">
+                    <span className="text-subtle/70 text-[10px] uppercase font-mono block">Full Remote Path</span>
+                    <p className="text-text font-mono text-xs truncate" title={tech.fullPath}>
+                      {tech.fullPath}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard.writeText(tech.fullPath);
+                      setCopiedPath(true);
+                      addToast("Copied full file path to clipboard", "success");
+                      setTimeout(() => setCopiedPath(false), 2000);
+                    }}
+                    className="btn-secondary text-xs py-1.5 px-2.5 flex items-center gap-1.5 shrink-0"
+                    title="Copy full remote path"
+                  >
+                    {copiedPath ? <Check size={12} className="text-emerald-400" /> : <Copy size={12} />}
+                    <span>{copiedPath ? "Copied" : "Copy Path"}</span>
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         </motion.div>
@@ -569,6 +662,11 @@ export function MediaDetailsModal({
             }}
           />
         )}
+        <EasynewsSearchModal
+          isOpen={showEasynewsSearch}
+          onClose={() => setShowEasynewsSearch(false)}
+          initialQuery={item.title || item.showTitle || ""}
+        />
       </div>
     </AnimatePresence>,
     document.body

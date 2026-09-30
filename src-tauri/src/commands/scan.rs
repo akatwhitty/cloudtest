@@ -67,6 +67,10 @@ pub async fn scan_library_files(
         "message": format!("Listing files in {}...", remote_path)
     }));
 
+    let rclone_settings = crate::commands::store::get_rclone_settings_sync(&app);
+    let tps_limit_str = rclone_settings.clean_tps_limit().to_string();
+    let tps_burst_str = rclone_settings.clean_tps_limit_burst().to_string();
+
     // A recursive lsjson over a large remote can take minutes — keep it off
     // the async runtime so other commands stay responsive.
     let mut cmd = tokio_command(&rclone);
@@ -78,6 +82,10 @@ pub async fn scan_library_files(
         "--recursive",
         "--no-modtime",
         "--files-only",
+        "--tpslimit",
+        &tps_limit_str,
+        "--tpslimit-burst",
+        &tps_burst_str,
         &remote_path,
     ]);
     let output = cmd

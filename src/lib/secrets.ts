@@ -99,6 +99,13 @@ export async function loadSecrets(): Promise<void> {
     if (kaggle?.key) store.setKaggleKey(kaggle.key);
   } catch {}
 
+  try {
+    const rcloneSettings = await invoke<import("../store/appStore").RcloneSettings>("load_rclone_settings");
+    if (rcloneSettings) {
+      store.setRcloneSettings(rcloneSettings);
+    }
+  } catch {}
+
   loaded = true;
 }
 
@@ -108,6 +115,10 @@ export async function persistApiKeys(keys: ApiKeys): Promise<void> {
 
 export async function persistKaggleCredentials(credentials: { username: string; key: string }): Promise<void> {
   await invoke("save_kaggle_credentials", { credentials });
+}
+
+export async function persistRcloneSettings(settings: import("../store/appStore").RcloneSettings): Promise<void> {
+  await invoke("save_rclone_settings", { settings });
 }
 
 export async function persistGoogleAccount(account: GoogleAccount | null): Promise<void> {
@@ -142,6 +153,7 @@ export function startSecretSync(): () => void {
     config: useAppStore.getState().rcloneConfigContent,
     kaggleUser: useAppStore.getState().kaggleUsername,
     kaggleKey: useAppStore.getState().kaggleKey,
+    rcloneSettings: JSON.stringify(useAppStore.getState().rcloneSettings),
   };
 
   return useAppStore.subscribe((s) => {
@@ -166,5 +178,14 @@ export function startSecretSync(): () => void {
       prev = { ...prev, kaggleUser: s.kaggleUsername, kaggleKey: s.kaggleKey };
       void persistKaggleCredentials({ username: s.kaggleUsername, key: s.kaggleKey }).catch(() => {});
     }
+
+    const currentRcloneJson = JSON.stringify(s.rcloneSettings);
+    if (currentRcloneJson !== prev.rcloneSettings) {
+      prev = { ...prev, rcloneSettings: currentRcloneJson };
+      if (s.rcloneSettings) {
+        void persistRcloneSettings(s.rcloneSettings).catch(() => {});
+      }
+    }
   });
 }
+

@@ -1,10 +1,12 @@
 import { useState, useEffect, useMemo, useCallback } from "react";
+import { useNavigate } from "react-router-dom";
 import { motion, AnimatePresence } from "framer-motion";
 import {
   Folder, FolderDown, Download, HardDrive, Search, FileText,
   Film, Music, FileArchive, FileImage, File, ArrowLeft, ChevronRight,
   ExternalLink, CheckCircle2, Loader2, RefreshCw, FolderOpen,
-  CloudDownload, AlertCircle, Zap, BookOpen, ArrowRightLeft
+  CloudDownload, AlertCircle, Zap, BookOpen, ArrowRightLeft,
+  Pencil, Trash2, Plus, Info, Copy, Check, Eye, Play, X, Wrench
 } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -15,6 +17,7 @@ import { CloudTranscodeModal } from "../../components/library/CloudTranscodeModa
 import { AudiobookConverterModal } from "../../components/audiobooks/AudiobookConverterModal";
 import { CloudTransferModal } from "../../components/explorer/CloudTransferModal";
 import { CloudTransferDrawer } from "../../components/explorer/CloudTransferDrawer";
+import { FolderMatchModal } from "../../components/explorer/FolderMatchModal";
 import { useCloudTransferStore } from "../../lib/kaggleTransfer";
 
 type RcloneListItem = {
@@ -72,6 +75,26 @@ export function CloudExplorerPage() {
   const [selectedItemNames, setSelectedItemNames] = useState<Set<string>>(new Set());
   const [transferTarget, setTransferTarget] = useState<{ items: RcloneListItem[]; isSingle: boolean } | null>(null);
   const [showTransferDrawer, setShowTransferDrawer] = useState<boolean>(false);
+  const navigate = useNavigate();
+
+  // File Operations & Preview States
+  const [showNewFolderModal, setShowNewFolderModal] = useState(false);
+  const [newFolderName, setNewFolderName] = useState("");
+  const [isCreatingFolder, setIsCreatingFolder] = useState(false);
+
+  const [renameTarget, setRenameTarget] = useState<{ item: RcloneListItem; newName: string } | null>(null);
+  const [isRenaming, setIsRenaming] = useState(false);
+
+  const [deleteTarget, setDeleteTarget] = useState<RcloneListItem[] | null>(null);
+  const [isDeleting, setIsDeleting] = useState(false);
+
+  const [fileInfoTarget, setFileInfoTarget] = useState<{ item: RcloneListItem; fullPath: string; streamUrl?: string } | null>(null);
+  const [copiedStreamUrl, setCopiedStreamUrl] = useState(false);
+  const [copiedPath, setCopiedPath] = useState(false);
+
+  const [imagePreview, setImagePreview] = useState<{ url: string; title: string; size: number } | null>(null);
+  const [textPreview, setTextPreview] = useState<{ content: string; title: string; loading: boolean } | null>(null);
+  const [folderMatchTarget, setFolderMatchTarget] = useState<{ folderPath: string; folderName: string } | null>(null);
 
   const cloudTransferJobs = useCloudTransferStore((s) => s.jobs);
   const activeTransferCount = useMemo(() => {
@@ -390,6 +413,229 @@ export function CloudExplorerPage() {
     });
   };
 
+  const handlePreviewFile = async (item: RcloneListItem) => {
+    if (item.is_dir) {
+      setSegments([...segments, item.name]);
+      setSearchQuery("");
+      return;
+    }
+
+    if (!rcloneConfigPath) {
+      useToastStore.getState().addToast("Rclone configuration path not found", "error");
+      return;
+    }
+
+    const ext = item.name.split(".").pop()?.toLowerCase() || "";
+    const remoteFilePath = segments.length > 0
+      ? `${selectedRemote}:/${segments.join("/")}/${item.name}`
+      : `${selectedRemote}:${item.name}`;
+    const relativeFilePath = segments.length > 0
+      ? `${segments.join("/")}/${item.name}`
+      : item.name;
+    const remoteRoot = `${selectedRemote}:`;
+
+    try {
+      useToastStore.getState().addToast(`Opening ${item.name}...`, "info");
+      const res: any = await invoke("start_stream_session", {
+        configPath: rcloneConfigPath,
+        remoteRoot,
+        filePath: relativeFilePath,
+        sessionId: `preview-${Date.now()}`,
+      });
+
+      const fileUrl = res?.file_url;
+      if (!fileUrl) {
+        throw new Error("Failed to initialize stream server for preview");
+      }
+
+      if (["mp4", "mkv", "avi", "mov", "webm", "m4v", "ts", "m2ts"].includes(ext)) {
+        navigate("/play/video", {
+          state: {
+            item: {
+              id: `cloud-${remoteFilePath}`,
+              libraryId: "explorer",
+              libraryType: "movies",
+              remotePath: remoteFilePath,
+              filename: item.name,
+              title: item.name.replace(/\.[^/.]+$/, ""),
+              streamUrl: fileUrl,
+              addedAt: Date.now(),
+              lastScannedAt: Date.now(),
+            },
+          },
+        });
+      } else if (AUDIO_EXTS.includes(ext)) {
+        const track: MediaItem = {
+          id: `cloud-${remoteFilePath}`,
+          libraryId: "explorer",
+          libraryType: "music",
+          remotePath: remoteFilePath,
+          filename: item.name,
+          title: item.name.replace(/\.[^/.]+$/, ""),
+          streamUrl: fileUrl,
+          addedAt: Date.now(),
+          lastScannedAt: Date.now(),
+        };
+        window.dispatchEvent(
+          new CustomEvent("rcloneflix:play-audio", {
+            detail: { playlist: [track], playlistIndex: 0 },
+          })
+        );
+        useToastStore.getState().addToast(`Playing: ${track.title}`, "success");
+      } else if (ext === "epub") {
+        navigate("/play/epub", {
+          state: {
+            item: {
+              id: `cloud-${remoteFilePath}`,
+              libraryId: "explorer",
+              libraryType: "books",
+              remotePath: remoteFilePath,
+              filename: item.name,
+              title: item.name.replace(/\.[^/.]+$/, ""),
+              streamUrl: fileUrl,
+              addedAt: Date.now(),
+              lastScannedAt: Date.now(),
+            },
+          },
+        });
+      } else if (ext === "pdf") {
+        navigate("/play/pdf", {
+          state: {
+            item: {
+              id: `cloud-${remoteFilePath}`,
+              libraryId: "explorer",
+              libraryType: "books",
+              remotePath: remoteFilePath,
+              filename: item.name,
+              title: item.name.replace(/\.[^/.]+$/, ""),
+              streamUrl: fileUrl,
+              addedAt: Date.now(),
+              lastScannedAt: Date.now(),
+            },
+          },
+        });
+      } else if (["jpg", "jpeg", "png", "webp", "gif", "avif", "bmp", "svg"].includes(ext)) {
+        setImagePreview({ url: fileUrl, title: item.name, size: item.size });
+      } else if (["txt", "nfo", "srt", "vtt", "json", "log", "md", "xml", "yaml", "yml"].includes(ext)) {
+        setTextPreview({ content: "Loading text contents...", title: item.name, loading: true });
+        try {
+          const textResp = await fetch(fileUrl);
+          const text = await textResp.text();
+          setTextPreview({ content: text.slice(0, 100000), title: item.name, loading: false });
+        } catch (err: any) {
+          setTextPreview({ content: `Failed to load text: ${err?.message || String(err)}`, title: item.name, loading: false });
+        }
+      } else {
+        setFileInfoTarget({ item, fullPath: remoteFilePath, streamUrl: fileUrl });
+      }
+    } catch (err: any) {
+      useToastStore.getState().addToast(`Preview error: ${err?.message || String(err)}`, "error");
+    }
+  };
+
+  const handleCreateFolder = async () => {
+    if (!rcloneConfigPath || !newFolderName.trim()) return;
+    setIsCreatingFolder(true);
+    try {
+      const targetDir = segments.length > 0
+        ? `${selectedRemote}:/${segments.join("/")}/${newFolderName.trim()}`
+        : `${selectedRemote}:${newFolderName.trim()}`;
+      await invoke("rclone_mkdir", {
+        configPath: rcloneConfigPath,
+        remotePath: targetDir,
+      });
+      useToastStore.getState().addToast(`Created folder "${newFolderName.trim()}"`, "success");
+      setShowNewFolderModal(false);
+      setNewFolderName("");
+      fetchDirectory();
+    } catch (err: any) {
+      useToastStore.getState().addToast(`Failed to create folder: ${err?.message || String(err)}`, "error");
+    } finally {
+      setIsCreatingFolder(false);
+    }
+  };
+
+  const handleRename = async () => {
+    if (!rcloneConfigPath || !renameTarget || !renameTarget.newName.trim()) return;
+    setIsRenaming(true);
+    try {
+      const fromPath = segments.length > 0
+        ? `${selectedRemote}:/${segments.join("/")}/${renameTarget.item.name}`
+        : `${selectedRemote}:${renameTarget.item.name}`;
+      const toPath = segments.length > 0
+        ? `${selectedRemote}:/${segments.join("/")}/${renameTarget.newName.trim()}`
+        : `${selectedRemote}:${renameTarget.newName.trim()}`;
+      await invoke("rclone_rename_file", {
+        configPath: rcloneConfigPath,
+        fromPath,
+        toPath,
+      });
+      useToastStore.getState().addToast(`Renamed to "${renameTarget.newName.trim()}"`, "success");
+      setRenameTarget(null);
+      fetchDirectory();
+    } catch (err: any) {
+      useToastStore.getState().addToast(`Rename failed: ${err?.message || String(err)}`, "error");
+    } finally {
+      setIsRenaming(false);
+    }
+  };
+
+  const handleDeleteConfirmed = async () => {
+    if (!rcloneConfigPath || !deleteTarget || deleteTarget.length === 0) return;
+    setIsDeleting(true);
+    let successCount = 0;
+    try {
+      for (const it of deleteTarget) {
+        const remotePath = segments.length > 0
+          ? `${selectedRemote}:/${segments.join("/")}/${it.name}`
+          : `${selectedRemote}:${it.name}`;
+        await invoke("rclone_delete_item", {
+          configPath: rcloneConfigPath,
+          remotePath,
+          isDir: it.is_dir,
+        });
+        successCount++;
+      }
+      useToastStore.getState().addToast(
+        deleteTarget.length === 1
+          ? `Deleted "${deleteTarget[0].name}"`
+          : `Deleted ${successCount} items`,
+        "info"
+      );
+      setDeleteTarget(null);
+      setSelectedItemNames(new Set());
+      fetchDirectory();
+    } catch (err: any) {
+      useToastStore.getState().addToast(`Delete failed: ${err?.message || String(err)}`, "error");
+    } finally {
+      setIsDeleting(false);
+    }
+  };
+
+  const handleShowFileInfo = async (item: RcloneListItem) => {
+    const remoteFilePath = segments.length > 0
+      ? `${selectedRemote}:/${segments.join("/")}/${item.name}`
+      : `${selectedRemote}:${item.name}`;
+    const relativeFilePath = segments.length > 0
+      ? `${segments.join("/")}/${item.name}`
+      : item.name;
+    const remoteRoot = `${selectedRemote}:`;
+
+    let streamUrl: string | undefined;
+    if (!item.is_dir && rcloneConfigPath) {
+      try {
+        const res: any = await invoke("start_stream_session", {
+          configPath: rcloneConfigPath,
+          remoteRoot,
+          filePath: relativeFilePath,
+          sessionId: `info-${Date.now()}`,
+        });
+        streamUrl = res?.file_url;
+      } catch {}
+    }
+    setFileInfoTarget({ item, fullPath: remoteFilePath, streamUrl });
+  };
+
   return (
     <div className="flex-1 flex flex-col h-full overflow-hidden bg-void">
       {/* Header Toolbar */}
@@ -435,6 +681,15 @@ export function CloudExplorerPage() {
             title="Refresh current folder"
           >
             <RefreshCw size={16} className={loading ? "animate-spin" : ""} />
+          </button>
+
+          <button
+            onClick={() => { setNewFolderName(""); setShowNewFolderModal(true); }}
+            className="px-3 py-2 rounded-xl bg-panel border border-border text-subtle hover:text-bright hover:border-accent/40 font-body text-xs flex items-center gap-1.5 transition-all"
+            title="Create a new folder in this remote"
+          >
+            <Plus size={14} className="text-accent" />
+            <span>New Folder</span>
           </button>
 
           <button
@@ -539,6 +794,20 @@ export function CloudExplorerPage() {
               </button>
 
               <button
+                onClick={() => {
+                  setFolderMatchTarget({
+                    folderPath: currentPath,
+                    folderName: segments[segments.length - 1],
+                  });
+                }}
+                className="px-3 py-1.5 rounded-xl bg-accent/10 hover:bg-accent/20 text-accent border border-accent/30 font-body text-xs font-semibold flex items-center gap-1.5 transition-all"
+                title="Match metadata for current folder and propagate to library"
+              >
+                <Wrench size={13} />
+                <span>Match Folder</span>
+              </button>
+
+              <button
                 onClick={() => handleOpenTransferFolder()}
                 className="px-3 py-1.5 rounded-xl bg-accent/10 hover:bg-accent/20 text-accent border border-accent/30 font-body text-xs font-semibold flex items-center gap-1.5 transition-all"
                 title="Transfer entire current folder to another remote via Kaggle"
@@ -632,25 +901,26 @@ export function CloudExplorerPage() {
                           if (item.is_dir) {
                             setSegments([...segments, item.name]);
                             setSearchQuery("");
+                          } else {
+                            handlePreviewFile(item);
                           }
                         }}
-                        className={`flex items-center gap-3 min-w-0 truncate ${
-                          item.is_dir ? "cursor-pointer" : ""
-                        }`}
+                        className="flex items-center gap-3 min-w-0 truncate cursor-pointer"
+                        title={item.is_dir ? `Open folder ${item.name}` : `Preview ${item.name}`}
                       >
                         <Icon
                           size={18}
                           className={
                             item.is_dir
                               ? "text-accent flex-shrink-0 group-hover:scale-110 transition-transform"
-                              : "text-subtle flex-shrink-0"
+                              : "text-subtle flex-shrink-0 group-hover:text-accent transition-colors"
                           }
                         />
                         <span
                           className={`font-body text-sm truncate ${
                             item.is_dir
                               ? "text-bright font-medium group-hover:text-accent transition-colors"
-                              : "text-bright/90"
+                              : "text-bright/90 group-hover:text-bright"
                           }`}
                         >
                           {item.name}
@@ -697,6 +967,20 @@ export function CloudExplorerPage() {
                           <button
                             onClick={(e) => {
                               e.stopPropagation();
+                              const folderPath = segments.length > 0
+                                ? `${selectedRemote}:/${segments.join("/")}/${item.name}`
+                                : `${selectedRemote}:${item.name}`;
+                              setFolderMatchTarget({ folderPath, folderName: item.name });
+                            }}
+                            className="p-1.5 rounded-lg bg-panel hover:bg-accent/20 text-subtle hover:text-accent border border-border/50 hover:border-accent/30 transition-all flex items-center gap-1 text-[11px] font-mono px-2"
+                            title={`Match metadata for folder "${item.name}"`}
+                          >
+                            <Wrench size={13} />
+                            <span className="hidden sm:inline">Match</span>
+                          </button>
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
                               handleDownloadFolder(item.name);
                             }}
                             className="p-1.5 rounded-lg bg-panel hover:bg-teal/20 text-subtle hover:text-teal border border-border/50 hover:border-teal/30 transition-all"
@@ -704,12 +988,43 @@ export function CloudExplorerPage() {
                           >
                             <FolderDown size={14} />
                           </button>
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setRenameTarget({ item, newName: item.name });
+                            }}
+                            className="p-1.5 rounded-lg bg-panel hover:bg-surface text-subtle hover:text-bright border border-border/50 transition-all"
+                            title={`Rename folder "${item.name}"`}
+                          >
+                            <Pencil size={13} />
+                          </button>
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setDeleteTarget([item]);
+                            }}
+                            className="p-1.5 rounded-lg bg-panel hover:bg-danger/20 text-subtle hover:text-danger border border-border/50 hover:border-danger/30 transition-all"
+                            title={`Delete folder "${item.name}"`}
+                          >
+                            <Trash2 size={13} />
+                          </button>
                         </div>
                       ) : (
-                        <>
+                        <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handlePreviewFile(item);
+                            }}
+                            className="p-1.5 rounded-lg bg-accent/15 hover:bg-accent text-accent hover:text-void border border-accent/30 hover:border-accent transition-all flex items-center gap-1 text-[11px] font-mono px-2"
+                            title={`Preview / Play "${item.name}"`}
+                          >
+                            <Play size={12} fill="currentColor" />
+                            <span className="hidden sm:inline">Play</span>
+                          </button>
                           <button
                             onClick={() => handleOpenTransferSingle(item)}
-                            className="p-1.5 rounded-lg bg-panel hover:bg-accent/20 text-subtle hover:text-accent border border-border/50 hover:border-accent/30 transition-all opacity-0 group-hover:opacity-100 flex items-center gap-1 text-[11px] font-mono px-2"
+                            className="p-1.5 rounded-lg bg-panel hover:bg-accent/20 text-subtle hover:text-accent border border-border/50 hover:border-accent/30 transition-all flex items-center gap-1 text-[11px] font-mono px-2"
                             title={`Cloud Transfer "${item.name}" to another remote via Kaggle`}
                           >
                             <ArrowRightLeft size={13} />
@@ -720,7 +1035,7 @@ export function CloudExplorerPage() {
                           ) && (
                             <button
                               onClick={() => handleConvertSingleFile(item)}
-                              className="p-1.5 rounded-lg bg-panel hover:bg-purple-500/20 text-subtle hover:text-purple-400 border border-border/50 hover:border-purple-500/30 transition-all opacity-0 group-hover:opacity-100 flex items-center gap-1 text-[11px] font-mono px-2"
+                              className="p-1.5 rounded-lg bg-panel hover:bg-purple-500/20 text-subtle hover:text-purple-400 border border-border/50 hover:border-purple-500/30 transition-all flex items-center gap-1 text-[11px] font-mono px-2"
                               title={`Convert "${item.name}" to M4B Audiobook`}
                             >
                               <BookOpen size={13} />
@@ -740,7 +1055,7 @@ export function CloudExplorerPage() {
                                   title: item.name,
                                 });
                               }}
-                              className="p-1.5 rounded-lg bg-panel hover:bg-accent/20 text-accent border border-border/50 hover:border-accent/40 transition-all opacity-0 group-hover:opacity-100 flex items-center gap-1 text-[11px] font-mono px-2"
+                              className="p-1.5 rounded-lg bg-panel hover:bg-accent/20 text-accent border border-border/50 hover:border-accent/40 transition-all flex items-center gap-1 text-[11px] font-mono px-2"
                               title={`Cloud Transcode to AV1 (Kaggle): ${item.name}`}
                             >
                               <Zap size={13} />
@@ -749,12 +1064,33 @@ export function CloudExplorerPage() {
                           )}
                           <button
                             onClick={() => handleDownloadFile(item)}
-                            className="p-1.5 rounded-lg bg-panel hover:bg-accent text-subtle hover:text-void border border-border/50 hover:border-accent transition-all opacity-0 group-hover:opacity-100"
+                            className="p-1.5 rounded-lg bg-panel hover:bg-accent text-subtle hover:text-void border border-border/50 hover:border-accent transition-all"
                             title={`Download file: ${item.name}`}
                           >
-                            <Download size={14} />
+                            <Download size={13} />
                           </button>
-                        </>
+                          <button
+                            onClick={() => handleShowFileInfo(item)}
+                            className="p-1.5 rounded-lg bg-panel hover:bg-surface text-subtle hover:text-bright border border-border/50 transition-all"
+                            title="File Details & Stream Link"
+                          >
+                            <Info size={13} />
+                          </button>
+                          <button
+                            onClick={() => setRenameTarget({ item, newName: item.name })}
+                            className="p-1.5 rounded-lg bg-panel hover:bg-surface text-subtle hover:text-bright border border-border/50 transition-all"
+                            title={`Rename file "${item.name}"`}
+                          >
+                            <Pencil size={13} />
+                          </button>
+                          <button
+                            onClick={() => setDeleteTarget([item])}
+                            className="p-1.5 rounded-lg bg-panel hover:bg-danger/20 text-subtle hover:text-danger border border-border/50 hover:border-danger/30 transition-all"
+                            title={`Delete file "${item.name}"`}
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        </div>
                       )}
                     </div>
                   </div>
@@ -824,6 +1160,17 @@ export function CloudExplorerPage() {
             </button>
 
             <button
+              onClick={() => {
+                const selectedList = items.filter((it) => selectedItemNames.has(it.name));
+                setDeleteTarget(selectedList);
+              }}
+              className="px-3 py-1.5 rounded-xl bg-danger/15 hover:bg-danger/25 text-danger border border-danger/30 font-semibold flex items-center gap-1.5 transition-all"
+            >
+              <Trash2 size={13} />
+              <span>Delete Selected</span>
+            </button>
+
+            <button
               onClick={() => setSelectedItemNames(new Set())}
               className="px-2.5 py-1.5 rounded-xl hover:bg-surface text-subtle hover:text-bright transition-colors"
             >
@@ -877,6 +1224,282 @@ export function CloudExplorerPage() {
             setShowAudiobookConverter(false);
             setSelectedBookForConvert([]);
             useToastStore.getState().addToast(`M4B Audiobook created: ${out}`, "success");
+          }}
+        />
+      )}
+
+      {/* Create New Folder Modal */}
+      {showNewFolderModal && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-panel border border-border rounded-2xl p-6 w-full max-w-md shadow-2xl space-y-4">
+            <h3 className="font-display text-lg text-bright">Create New Folder</h3>
+            <p className="text-xs text-subtle font-mono truncate">In: {currentPath}</p>
+            <input
+              type="text"
+              autoFocus
+              value={newFolderName}
+              onChange={(e) => setNewFolderName(e.target.value)}
+              onKeyDown={(e) => { if (e.key === "Enter") handleCreateFolder(); }}
+              placeholder="Folder name..."
+              className="input-field w-full text-sm font-body py-2"
+            />
+            <div className="flex justify-end gap-2.5 pt-2">
+              <button
+                onClick={() => setShowNewFolderModal(false)}
+                className="btn-secondary text-xs py-2 px-4"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleCreateFolder}
+                disabled={isCreatingFolder || !newFolderName.trim()}
+                className="btn-primary text-xs py-2 px-4 flex items-center gap-1.5"
+              >
+                {isCreatingFolder && <Loader2 size={13} className="animate-spin" />}
+                <span>Create</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Rename File / Folder Modal */}
+      {renameTarget && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-panel border border-border rounded-2xl p-6 w-full max-w-md shadow-2xl space-y-4">
+            <h3 className="font-display text-lg text-bright">Rename {renameTarget.item.is_dir ? "Folder" : "File"}</h3>
+            <p className="text-xs text-subtle font-mono truncate">Current: {renameTarget.item.name}</p>
+            <input
+              type="text"
+              autoFocus
+              value={renameTarget.newName}
+              onChange={(e) => setRenameTarget({ ...renameTarget, newName: e.target.value })}
+              onKeyDown={(e) => { if (e.key === "Enter") handleRename(); }}
+              placeholder="New name..."
+              className="input-field w-full text-sm font-body py-2"
+            />
+            <div className="flex justify-end gap-2.5 pt-2">
+              <button
+                onClick={() => setRenameTarget(null)}
+                className="btn-secondary text-xs py-2 px-4"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleRename}
+                disabled={isRenaming || !renameTarget.newName.trim()}
+                className="btn-primary text-xs py-2 px-4 flex items-center gap-1.5"
+              >
+                {isRenaming && <Loader2 size={13} className="animate-spin" />}
+                <span>Rename</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Confirmation Modal */}
+      {deleteTarget && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-panel border border-danger/40 rounded-2xl p-6 w-full max-w-md shadow-2xl space-y-4">
+            <div className="flex items-center gap-2.5 text-danger">
+              <AlertCircle size={22} />
+              <h3 className="font-display text-lg text-bright">Confirm Deletion</h3>
+            </div>
+            <p className="text-xs text-text font-body leading-relaxed">
+              Are you sure you want to permanently delete{" "}
+              <span className="font-bold font-mono text-danger">
+                {deleteTarget.length === 1 ? deleteTarget[0].name : `${deleteTarget.length} items`}
+              </span>{" "}
+              from <span className="font-mono text-accent">{selectedRemote}:</span>? This operation cannot be undone.
+            </p>
+            <div className="flex justify-end gap-2.5 pt-2">
+              <button
+                onClick={() => setDeleteTarget(null)}
+                className="btn-secondary text-xs py-2 px-4"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleDeleteConfirmed}
+                disabled={isDeleting}
+                className="px-4 py-2 rounded-xl bg-danger hover:bg-danger/80 text-white font-body text-xs font-semibold flex items-center gap-1.5 transition-all"
+              >
+                {isDeleting && <Loader2 size={13} className="animate-spin" />}
+                <span>Delete Permanently</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* File Info Modal */}
+      {fileInfoTarget && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-panel border border-border rounded-2xl p-6 w-full max-w-lg shadow-2xl space-y-4">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Info size={18} className="text-accent" />
+                <h3 className="font-display text-lg text-bright">File Details</h3>
+              </div>
+              <button
+                onClick={() => { setFileInfoTarget(null); setCopiedStreamUrl(false); setCopiedPath(false); }}
+                className="text-subtle hover:text-white p-1 rounded-lg"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="space-y-3 font-mono text-xs">
+              <div className="p-3 rounded-xl bg-surface/50 border border-border/50 space-y-2">
+                <div>
+                  <span className="text-subtle text-[11px] uppercase block">Filename</span>
+                  <span className="text-bright font-medium break-all">{fileInfoTarget.item.name}</span>
+                </div>
+                <div>
+                  <span className="text-subtle text-[11px] uppercase block">Remote Path</span>
+                  <div className="flex items-center justify-between gap-2 mt-0.5">
+                    <span className="text-accent break-all">{fileInfoTarget.fullPath}</span>
+                    <button
+                      onClick={() => {
+                        navigator.clipboard.writeText(fileInfoTarget.fullPath);
+                        setCopiedPath(true);
+                        setTimeout(() => setCopiedPath(false), 2000);
+                      }}
+                      className="p-1 rounded bg-panel hover:bg-surface text-subtle hover:text-bright transition-colors shrink-0"
+                      title="Copy Remote Path"
+                    >
+                      {copiedPath ? <Check size={13} className="text-teal" /> : <Copy size={13} />}
+                    </button>
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 gap-2 pt-1 border-t border-border/40">
+                  <div>
+                    <span className="text-subtle text-[11px] uppercase block">Size</span>
+                    <span className="text-bright">
+                      {formatSize(fileInfoTarget.item.size)} ({fileInfoTarget.item.size.toLocaleString()} bytes)
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-subtle text-[11px] uppercase block">Type</span>
+                    <span className="text-bright">
+                      {fileInfoTarget.item.is_dir ? "Directory" : fileInfoTarget.item.name.split(".").pop()?.toUpperCase() || "File"}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {fileInfoTarget.streamUrl && (
+                <div className="p-3 rounded-xl bg-surface/50 border border-border/50 space-y-1.5">
+                  <span className="text-subtle text-[11px] uppercase block">Direct HTTP Stream Link</span>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-teal text-[11px] truncate">{fileInfoTarget.streamUrl}</span>
+                    <button
+                      onClick={() => {
+                        navigator.clipboard.writeText(fileInfoTarget.streamUrl!);
+                        setCopiedStreamUrl(true);
+                        setTimeout(() => setCopiedStreamUrl(false), 2000);
+                      }}
+                      className="p-1.5 rounded-lg bg-teal/15 hover:bg-teal/25 text-teal transition-colors shrink-0 flex items-center gap-1 font-body text-xs"
+                      title="Copy Direct URL"
+                    >
+                      {copiedStreamUrl ? <Check size={13} /> : <Copy size={13} />}
+                      <span>{copiedStreamUrl ? "Copied" : "Copy"}</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                onClick={() => { setFileInfoTarget(null); setCopiedStreamUrl(false); setCopiedPath(false); }}
+                className="btn-secondary text-xs py-2 px-4"
+              >
+                Close
+              </button>
+              {!fileInfoTarget.item.is_dir && (
+                <button
+                  onClick={() => {
+                    const it = fileInfoTarget.item;
+                    setFileInfoTarget(null);
+                    handlePreviewFile(it);
+                  }}
+                  className="btn-primary text-xs py-2 px-4 flex items-center gap-1.5"
+                >
+                  <Play size={13} fill="currentColor" />
+                  <span>Open Preview</span>
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Image Preview Lightbox */}
+      {imagePreview && (
+        <div
+          className="fixed inset-0 z-50 bg-black/90 backdrop-blur-md flex flex-col items-center justify-center p-4 cursor-pointer"
+          onClick={() => setImagePreview(null)}
+        >
+          <div className="relative max-w-4xl max-h-[85vh] flex flex-col items-center" onClick={(e) => e.stopPropagation()}>
+            <div className="w-full flex items-center justify-between pb-3 text-white">
+              <div className="font-body text-sm font-medium truncate max-w-md">{imagePreview.title}</div>
+              <button onClick={() => setImagePreview(null)} className="p-1 rounded-lg bg-white/10 hover:bg-white/20 text-white">
+                <X size={18} />
+              </button>
+            </div>
+            <img
+              src={imagePreview.url}
+              alt={imagePreview.title}
+              className="max-w-full max-h-[75vh] rounded-xl object-contain shadow-2xl border border-white/10"
+            />
+          </div>
+        </div>
+      )}
+
+      {/* Text Preview Modal */}
+      {textPreview && (
+        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-panel border border-border rounded-2xl p-6 w-full max-w-2xl max-h-[80vh] flex flex-col shadow-2xl space-y-3">
+            <div className="flex items-center justify-between border-b border-border/50 pb-3">
+              <div className="flex items-center gap-2">
+                <FileText size={18} className="text-accent" />
+                <h3 className="font-body text-sm font-semibold text-bright truncate max-w-md">{textPreview.title}</h3>
+              </div>
+              <button onClick={() => setTextPreview(null)} className="text-subtle hover:text-white p-1 rounded-lg">
+                <X size={16} />
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto bg-surface/60 p-4 rounded-xl border border-border/40 font-mono text-xs text-bright/90 whitespace-pre-wrap leading-relaxed">
+              {textPreview.loading ? (
+                <div className="flex items-center justify-center h-32 gap-2 text-subtle">
+                  <Loader2 size={18} className="animate-spin text-accent" />
+                  <span>Loading text...</span>
+                </div>
+              ) : (
+                textPreview.content
+              )}
+            </div>
+            <div className="flex justify-end pt-1">
+              <button onClick={() => setTextPreview(null)} className="btn-secondary text-xs py-1.5 px-4">
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Folder Metadata Match Modal */}
+      {folderMatchTarget && (
+        <FolderMatchModal
+          isOpen={!!folderMatchTarget}
+          onClose={() => setFolderMatchTarget(null)}
+          folderPath={folderMatchTarget.folderPath}
+          folderName={folderMatchTarget.folderName}
+          defaultCategory="tv"
+          onMatchApplied={() => {
+            fetchDirectory();
           }}
         />
       )}

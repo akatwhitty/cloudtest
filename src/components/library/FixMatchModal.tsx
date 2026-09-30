@@ -230,6 +230,40 @@ export function FixMatchModal({ item, onClose }: Props) {
       }
     }
 
+    // Propagate changes to sibling episodes if TV
+    if (item.libraryType === "tv" && (updatedItem.showTitle || item.showTitle)) {
+      const targetShowTitle = updatedItem.showTitle || item.showTitle;
+      const originalShowTitle = item.showTitle || item.title;
+      const allItems = useAppStore.getState().mediaItems;
+      const updates: MediaItem[] = [];
+      for (const other of Object.values(allItems)) {
+        if (
+          other.libraryId === item.libraryId &&
+          other.libraryType === "tv" &&
+          other.id !== item.id &&
+          ((originalShowTitle && other.showTitle === originalShowTitle) ||
+            (item.showId && other.showId === item.showId) ||
+            (item.showTitle && other.showTitle === item.showTitle))
+        ) {
+          updates.push({
+            ...other,
+            showTitle: targetShowTitle,
+            showPosterUrl: updatedItem.posterUrl || other.showPosterUrl || other.posterUrl,
+            posterUrl: updatedItem.posterUrl || other.posterUrl,
+            backdropUrl: updatedItem.backdropUrl || other.backdropUrl,
+            showBackdropUrl: updatedItem.backdropUrl || other.showBackdropUrl || other.backdropUrl,
+            year: updatedItem.year || other.year,
+            genres: updatedItem.genres || other.genres,
+            showOverview: updatedItem.overview || other.showOverview || other.overview,
+          });
+        }
+      }
+      if (updates.length > 0) {
+        useAppStore.getState().bulkUpsertMediaItems(updates);
+        persistItems(updates).catch((err) => console.error("Failed persisting tv siblings:", err));
+      }
+    }
+
     useToastStore.getState().addToast(`Updated metadata for "${updatedItem.title}"`, "success");
     onClose();
   };
@@ -703,6 +737,9 @@ export function FixMatchModal({ item, onClose }: Props) {
     const updatedItem: MediaItem = {
       ...item,
       title: isMultiChapter ? item.title : result.title,
+      showTitle: item.libraryType === "tv" ? result.title : item.showTitle,
+      showPosterUrl: item.libraryType === "tv" ? (result.posterUrl ?? item.showPosterUrl) : item.showPosterUrl,
+      showOverview: item.libraryType === "tv" ? (result.overview ?? item.showOverview) : item.showOverview,
       artist: result.artist ?? item.artist,
       author: result.artist ?? item.author,
       album: resolvedAlbum,
@@ -717,6 +754,40 @@ export function FixMatchModal({ item, onClose }: Props) {
     };
     updateItemMetadata(item.id, updatedItem);
     persistItems([updatedItem]).catch((err) => console.error("Failed persisting match fix:", err));
+
+    // If this item belongs to a TV series, propagate show title & poster to sibling episodes
+    if (item.libraryType === "tv") {
+      const targetShowTitle = result.title;
+      const originalShowTitle = item.showTitle || item.title;
+      const allItems = useAppStore.getState().mediaItems;
+      const updates: MediaItem[] = [];
+      for (const other of Object.values(allItems)) {
+        if (
+          other.libraryId === item.libraryId &&
+          other.libraryType === "tv" &&
+          other.id !== item.id &&
+          ((originalShowTitle && other.showTitle === originalShowTitle) ||
+            (item.showId && other.showId === item.showId) ||
+            (item.showTitle && other.showTitle === item.showTitle))
+        ) {
+          updates.push({
+            ...other,
+            showTitle: targetShowTitle,
+            showPosterUrl: result.posterUrl || other.showPosterUrl || other.posterUrl,
+            posterUrl: result.posterUrl || other.posterUrl,
+            showBackdropUrl: other.showBackdropUrl || other.backdropUrl,
+            showOverview: result.overview || other.showOverview || other.overview,
+            year: result.year || other.year,
+            genres: result.genres || other.genres,
+            metadataSource: result.source,
+          });
+        }
+      }
+      if (updates.length > 0) {
+        useAppStore.getState().bulkUpsertMediaItems(updates);
+        persistItems(updates).catch((err) => console.error("Failed persisting tv siblings:", err));
+      }
+    }
 
     // If this item belongs to an album, propagate artwork & artist to sibling tracks
     if (item.libraryType === "music" && item.album && result.posterUrl) {

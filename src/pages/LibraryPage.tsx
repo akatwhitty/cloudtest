@@ -22,6 +22,7 @@ import { AUDIO_EXTENSIONS } from "../lib/mediaTypes";
 import { AudiobookConverterModal } from "../components/audiobooks/AudiobookConverterModal";
 import { refreshSimklDiscovery } from "../lib/simkl";
 import { refreshTraktDiscovery } from "../lib/trakt";
+import { annotateWithLibraryMatch, resolveDiscoveryCardNavigation } from "../lib/discoveryMatching";
 
 type SortKey = "addedAt" | "title" | "year" | "rating";
 
@@ -72,6 +73,15 @@ export function LibraryPage({ libraryType }: Props) {
       })();
     }
   }, [traktSettings?.clientId, libraryType]);
+
+  const annotatedTrendingMovies = useMemo(
+    () => annotateWithLibraryMatch(traktSettings?.trendingMovies, mediaItems),
+    [traktSettings?.trendingMovies, mediaItems]
+  );
+  const annotatedTrendingShows = useMemo(
+    () => annotateWithLibraryMatch(traktSettings?.trendingShows, mediaItems),
+    [traktSettings?.trendingShows, mediaItems]
+  );
 
   const matchingLibraries = useMemo(
     () => libraries.filter((l) => l.type === libraryType),
@@ -386,22 +396,22 @@ export function LibraryPage({ libraryType }: Props) {
             )}
 
             {/* Discovery Shelves */}
-            {libraryType === "movies" && traktSettings?.trendingMovies && traktSettings.trendingMovies.length > 0 && (
+            {libraryType === "movies" && annotatedTrendingMovies && annotatedTrendingMovies.length > 0 && (
               <div className="px-8 mt-12 mb-8">
                 <MediaShelf
                   title="Trending Movies · Discovery"
-                  items={traktSettings.trendingMovies}
-                  onItemClick={(item) => navigate("/detail", { state: { item } })}
+                  items={annotatedTrendingMovies}
+                  onItemClick={(item) => resolveDiscoveryCardNavigation(item, mediaItems, navigate)}
                 />
               </div>
             )}
 
-            {libraryType === "tv" && traktSettings?.trendingShows && traktSettings.trendingShows.length > 0 && (
+            {libraryType === "tv" && annotatedTrendingShows && annotatedTrendingShows.length > 0 && (
               <div className="px-8 mt-12 mb-8">
                 <MediaShelf
                   title="Trending TV Shows · Discovery"
-                  items={traktSettings.trendingShows}
-                  onItemClick={(item) => navigate("/detail", { state: { item } })}
+                  items={annotatedTrendingShows}
+                  onItemClick={(item) => resolveDiscoveryCardNavigation(item, mediaItems, navigate)}
                 />
               </div>
             )}

@@ -270,6 +270,10 @@ pub async fn start_dlna_server(
         }
     };
 
+    let rclone_settings = crate::commands::store::get_rclone_settings_sync(&app);
+    let tps_limit_str = rclone_settings.clean_tps_limit().to_string();
+    let tps_burst_str = rclone_settings.clean_tps_limit_burst().to_string();
+
     cmd.args([
         "serve",
         "dlna",
@@ -278,10 +282,18 @@ pub async fn start_dlna_server(
         &format!("0.0.0.0:{}", listen_port),
         "--name",
         &name,
-        "--vfs-cache-mode",
-        "writes",
         "--dir-cache-time",
-        "5m",
+        rclone_settings.clean_dir_cache_time(),
+        "--vfs-read-chunk-size",
+        rclone_settings.clean_vfs_read_chunk_size(),
+        "--vfs-read-chunk-size-limit",
+        rclone_settings.clean_vfs_read_chunk_size_limit(),
+        "--vfs-cache-mode",
+        rclone_settings.clean_vfs_cache_mode(),
+        "--tpslimit",
+        &tps_limit_str,
+        "--tpslimit-burst",
+        &tps_burst_str,
     ]);
 
     if let Some(cfg) = crate::commands::rclone_sync::resolve_config_arg(&config_path) {

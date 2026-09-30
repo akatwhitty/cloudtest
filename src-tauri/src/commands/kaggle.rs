@@ -741,7 +741,7 @@ cmd = [
 ]
 
 if DRIVE_SERVER_SIDE:
-    cmd.append("--drive-server-side-copy")
+    cmd.append("--server-side-across-configs")
 
 if DRY_RUN:
     cmd.append("--dry-run")

@@ -103,13 +103,23 @@ pub async fn list_remote_path(
     remote_path: String,
 ) -> Result<Vec<RcloneListItem>, String> {
     let rclone = rclone_binary(&app);
+    let rclone_settings = crate::commands::store::get_rclone_settings_sync(&app);
+    let tps_limit_str = rclone_settings.clean_tps_limit().to_string();
+    let tps_burst_str = rclone_settings.clean_tps_limit_burst().to_string();
 
     let mut cmd = tokio_command(&rclone);
     cmd.arg("lsjson");
     if let Some(cfg) = crate::commands::rclone_sync::resolve_config_arg(&config_path) {
         cmd.args(["--config", &cfg]);
     }
-    cmd.args(["--no-modtime", &remote_path]);
+    cmd.args([
+        "--no-modtime",
+        "--tpslimit",
+        &tps_limit_str,
+        "--tpslimit-burst",
+        &tps_burst_str,
+        &remote_path,
+    ]);
     let output = cmd
         .output()
         .await
@@ -405,5 +415,138 @@ pub fn rclone_remove_scoped_remotes(
     let updated = new_lines.join("\n");
     std::fs::write(&target_path, updated).map_err(|e| format!("Failed to write config: {}", e))?;
     parse_rclone_config(target_path.to_string_lossy().to_string())
+}
+
+/// Rename or move a file/directory on an rclone remote using rclone moveto
+#[tauri::command]
+pub async fn rclone_rename_file(
+    app: AppHandle,
+    config_path: String,
+    from_path: String,
+    to_path: String,
+) -> Result<(), String> {
+    if from_path.starts_with("shared_") || to_path.starts_with("shared_") {
+        return Err("Permission denied: rename/move operations are forbidden on shared access pass remotes".into());
+    }
+
+    let rclone = rclone_binary(&app);
+    let rclone_settings = crate::commands::store::get_rclone_settings_sync(&app);
+    let tps_limit_str = rclone_settings.clean_tps_limit().to_string();
+    let tps_burst_str = rclone_settings.clean_tps_limit_burst().to_string();
+
+    let mut cmd = tokio_command(&rclone);
+    cmd.arg("moveto");
+    if let Some(cfg) = crate::commands::rclone_sync::resolve_config_arg(&config_path) {
+        cmd.args(["--config", &cfg]);
+    }
+    cmd.args([
+        "--tpslimit",
+        &tps_limit_str,
+        "--tpslimit-burst",
+        &tps_burst_str,
+        &from_path,
+        &to_path,
+    ]);
+
+    let output = cmd
+        .output()
+        .await
+        .map_err(|e| format!("Failed to run rclone moveto: {}", e))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("rclone moveto error: {}", stderr.trim()));
+    }
+    Ok(())
+}
+
+/// Copy a file or directory on an rclone remote using rclone copyto
+#[tauri::command]
+pub async fn rclone_copy_file(
+    app: AppHandle,
+    config_path: String,
+    from_path: String,
+    to_path: String,
+) -> Result<(), String> {
+    if to_path.starts_with("shared_") {
+        return Err("Permission denied: write operations are forbidden on shared access pass remotes".into());
+    }
+
+    let rclone = rclone_binary(&app);
+    let rclone_settings = crate::commands::store::get_rclone_settings_sync(&app);
+    let tps_limit_str = rclone_settings.clean_tps_limit().to_string();
+    let tps_burst_str = rclone_settings.clean_tps_limit_burst().to_string();
+
+    let mut cmd = tokio_command(&rclone);
+    cmd.arg("copyto");
+    if let Some(cfg) = crate::commands::rclone_sync::resolve_config_arg(&config_path) {
+        cmd.args(["--config", &cfg]);
+    }
+    cmd.args([
+        "--tpslimit",
+        &tps_limit_str,
+        "--tpslimit-burst",
+        &tps_burst_str,
+        &from_path,
+        &to_path,
+    ]);
+
+    let output = cmd
+        .output()
+        .await
+        .map_err(|e| format!("Failed to run rclone copyto: {}", e))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("rclone copyto error: {}", stderr.trim()));
+    }
+    Ok(())
+}
+
+/// Delete a file or directory on an rclone remote (deletefile for files, purge for folders)
+#[tauri::command]
+pub async fn rclone_delete_item(
+    app: AppHandle,
+    config_path: String,
+    remote_path: String,
+    is_dir: bool,
+) -> Result<(), String> {
+    if remote_path.starts_with("shared_") {
+        return Err("Permission denied: delete operations are forbidden on shared access pass remotes".into());
+    }
+
+    let rclone = rclone_binary(&app);
+    let rclone_settings = crate::commands::store::get_rclone_settings_sync(&app);
+    let tps_limit_str = rclone_settings.clean_tps_limit().to_string();
+    let tps_burst_str = rclone_settings.clean_tps_limit_burst().to_string();
+
+    let mut cmd = tokio_command(&rclone);
+    if is_dir {
+        cmd.arg("purge");
+    } else {
+        cmd.arg("deletefile");
+    }
+
+    if let Some(cfg) = crate::commands::rclone_sync::resolve_config_arg(&config_path) {
+        cmd.args(["--config", &cfg]);
+    }
+    cmd.args([
+        "--tpslimit",
+        &tps_limit_str,
+        "--tpslimit-burst",
+        &tps_burst_str,
+        &remote_path,
+    ]);
+
+    let output = cmd
+        .output()
+        .await
+        .map_err(|e| format!("Failed to run rclone delete: {}", e))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("rclone delete error: {}", stderr.trim()));
+    }
+    Ok(())
 }
 

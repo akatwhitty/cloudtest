@@ -110,10 +110,36 @@ export async function createDecryptedObjectUrl(
   pin: string,
   mimeType = "image/webp"
 ): Promise<string> {
+  const bytes = encryptedData instanceof Uint8Array ? encryptedData : new Uint8Array(encryptedData);
+
+  // Check if bytes are ALREADY a valid plaintext image format:
+  // JPEG: 0xFF, 0xD8, 0xFF
+  // PNG: 0x89, 0x50, 0x4E, 0x47
+  // GIF: 0x47, 0x49, 0x46 ('GIF')
+  // WebP: 0x52, 0x49, 0x46, 0x46 ('RIFF')
+  // BMP: 0x42, 0x4D ('BM')
+  let detectedMime = mimeType;
+  const isPlaintextImage =
+    bytes.length >= 4 &&
+    ((bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff && (detectedMime = "image/jpeg", true)) ||
+     (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47 && (detectedMime = "image/png", true)) ||
+     (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && (detectedMime = "image/gif", true)) ||
+     (bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 && (detectedMime = "image/webp", true)) ||
+     (bytes[0] === 0x42 && bytes[1] === 0x4d && (detectedMime = "image/bmp", true)));
+
+  if (isPlaintextImage) {
+    const safeBuffer = bytes.buffer.slice(
+      bytes.byteOffset,
+      bytes.byteOffset + bytes.byteLength
+    );
+    const blob = new Blob([safeBuffer as ArrayBuffer], { type: detectedMime });
+    return URL.createObjectURL(blob);
+  }
+
   let decrypted: Uint8Array;
   try {
     decrypted = await decryptBytes(encryptedData, pin);
-  } catch (primaryErr) {
+  } catch {
     const fallbacks = [
       "rcloneflix-public-vault-2026",
       "rcloneflix-adult-vault-standard",
@@ -132,7 +158,8 @@ export async function createDecryptedObjectUrl(
     if (resolved) {
       decrypted = resolved;
     } else {
-      throw primaryErr;
+      // Fallback to raw bytes to prevent bricking galleries
+      decrypted = bytes;
     }
   }
 

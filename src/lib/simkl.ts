@@ -81,17 +81,57 @@ export async function simklScrobble(
   }
 }
 
+export const DEFAULT_SIMKL_CLIENT_ID = "087b2fa103ef2ceeb8b6b19ea100b73c4d7ec937aeb29ff0aa2db6f7b11d9539";
+
+export type SimklPinResponse = {
+  user_code: string;
+  verification_url: string;
+  expires_in: number;
+  interval: number;
+};
+
+export type SimklPinPollResponse = {
+  result: "OK" | "KO";
+  access_token?: string;
+  message?: string;
+};
+
+export async function getSimklPin(clientId?: string): Promise<SimklPinResponse> {
+  const cid = (clientId && clientId.trim()) || useAppStore.getState().traktSettings?.clientId?.trim();
+  if (!cid) {
+    throw new Error("Simkl Client ID required. Enter your Client ID from https://simkl.com/apps/ before requesting a PIN.");
+  }
+  const res = await fetch(`${SIMKL_API_BASE}/oauth/pin?client_id=${encodeURIComponent(cid)}`);
+  if (!res.ok) {
+    let msg = `Failed to request Simkl PIN (HTTP ${res.status})`;
+    try {
+      const errJson = await res.json();
+      if (errJson?.message) msg = errJson.message;
+    } catch {}
+    throw new Error(msg);
+  }
+  return res.json();
+}
+
+export async function pollSimklPin(userCode: string, clientId?: string): Promise<SimklPinPollResponse> {
+  const cid = (clientId && clientId.trim()) || useAppStore.getState().traktSettings?.clientId?.trim();
+  if (!cid) {
+    throw new Error("Simkl Client ID required");
+  }
+  const res = await fetch(`${SIMKL_API_BASE}/oauth/pin/${encodeURIComponent(userCode)}?client_id=${encodeURIComponent(cid)}`);
+  const data = await res.json();
+  return data;
+}
+
 /**
  * Refresh free Simkl discovery lists (Trending Movies, Trending Shows).
+ * Queries Simkl's live public CDN first, and falls back to API.
  * Strictly throttled to 1 refresh per 48 hours unless force=true.
  */
 export async function refreshSimklDiscovery(force = false): Promise<boolean> {
   const { traktSettings, setTraktDiscoveryData, setTraktSettings } = useAppStore.getState();
 
-  const clientId = traktSettings?.clientId?.trim();
-  if (!clientId) {
-    return false;
-  }
+  const clientId = traktSettings?.clientId?.trim() || DEFAULT_SIMKL_CLIENT_ID;
 
   // If user explicitly switched discovery shelves OFF, and it's not a forced manual refresh, skip
   if (!force && traktSettings?.discoveryShelvesEnabled === false) {
@@ -115,32 +155,42 @@ export async function refreshSimklDiscovery(force = false): Promise<boolean> {
   const headers = getSimklHeaders(clientId, traktSettings?.accessToken);
 
   try {
-    const [moviesRes, showsRes] = await Promise.all([
-      fetch(`${SIMKL_API_BASE}/movies/trending?client_id=${encodeURIComponent(clientId)}`, { headers }),
-      fetch(`${SIMKL_API_BASE}/tv/trending?client_id=${encodeURIComponent(clientId)}`, { headers }),
-    ]);
-
     let moviesJson: any[] = [];
     let showsJson: any[] = [];
 
-    if (moviesRes.ok) {
-      try {
-        moviesJson = await moviesRes.json();
-      } catch (err) {
-        console.warn("Error parsing Simkl movies json:", err);
+    // 1. Primary: Simkl Live Public CDN (free, high performance, no rate limits)
+    try {
+      const [cdnMoviesRes, cdnShowsRes] = await Promise.all([
+        fetch("https://data.simkl.in/discover/trending/movies/today_100.json"),
+        fetch("https://data.simkl.in/discover/trending/tv/today_100.json"),
+      ]);
+      if (cdnMoviesRes.ok) {
+        moviesJson = await cdnMoviesRes.json();
       }
-    } else {
-      console.warn("Simkl movies endpoint returned status:", moviesRes.status);
+      if (cdnShowsRes.ok) {
+        showsJson = await cdnShowsRes.json();
+      }
+    } catch (e) {
+      console.warn("Simkl CDN discovery failed, trying direct API:", e);
     }
 
-    if (showsRes.ok) {
+    // 2. Fallback: API endpoints
+    if (!Array.isArray(moviesJson) || moviesJson.length === 0) {
       try {
-        showsJson = await showsRes.json();
+        const moviesRes = await fetch(`${SIMKL_API_BASE}/movies/trending?client_id=${encodeURIComponent(clientId)}`, { headers });
+        if (moviesRes.ok) moviesJson = await moviesRes.json();
       } catch (err) {
-        console.warn("Error parsing Simkl shows json:", err);
+        console.warn("Simkl API movies fallback error:", err);
       }
-    } else {
-      console.warn("Simkl shows endpoint returned status:", showsRes.status);
+    }
+
+    if (!Array.isArray(showsJson) || showsJson.length === 0) {
+      try {
+        const showsRes = await fetch(`${SIMKL_API_BASE}/tv/trending?client_id=${encodeURIComponent(clientId)}`, { headers });
+        if (showsRes.ok) showsJson = await showsRes.json();
+      } catch (err) {
+        console.warn("Simkl API shows fallback error:", err);
+      }
     }
 
     const currentMovies = traktSettings?.trendingMovies || [];

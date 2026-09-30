@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useMemo } from "react";
 import { motion } from "framer-motion";
 import { useNavigate } from "react-router-dom";
 import {
@@ -15,6 +15,7 @@ import { ScanBar } from "../components/common/ScanBar";
 import { scanAllLibraries } from "../lib/scanner";
 import { refreshTraktDiscovery } from "../lib/trakt";
 import { refreshSimklDiscovery } from "../lib/simkl";
+import { annotateWithLibraryMatch, resolveDiscoveryCardNavigation } from "../lib/discoveryMatching";
 
 export function HomePage() {
   const navigate = useNavigate();
@@ -30,6 +31,23 @@ export function HomePage() {
 
   const inProgress = selectInProgress(mediaItems, watchProgress);
   const favoriteItems = selectFavoriteItems(mediaItems, favorites);
+
+  const annotatedTrendingMovies = useMemo(
+    () => annotateWithLibraryMatch(traktSettings?.trendingMovies, mediaItems),
+    [traktSettings?.trendingMovies, mediaItems]
+  );
+  const annotatedTrendingShows = useMemo(
+    () => annotateWithLibraryMatch(traktSettings?.trendingShows, mediaItems),
+    [traktSettings?.trendingShows, mediaItems]
+  );
+  const annotatedAnticipatedMovies = useMemo(
+    () => annotateWithLibraryMatch(traktSettings?.anticipatedMovies, mediaItems),
+    [traktSettings?.anticipatedMovies, mediaItems]
+  );
+  const annotatedAnticipatedShows = useMemo(
+    () => annotateWithLibraryMatch(traktSettings?.anticipatedShows, mediaItems),
+    [traktSettings?.anticipatedShows, mediaItems]
+  );
 
   // Check discovery window if clientId configured (Simkl 100% free or Trakt)
   useEffect(() => {
@@ -58,6 +76,11 @@ export function HomePage() {
   const hasAnyContent = Object.keys(mediaItems).length > 0;
 
   const handleCardClick = (item: MediaItem) => {
+    if (item.id?.startsWith("trakt-") || item.id?.startsWith("simkl-") || item.libraryId === "discovery") {
+      resolveDiscoveryCardNavigation(item, mediaItems, navigate);
+      return;
+    }
+
     if (item.groupType === "show") {
       const allShows = selectTvShows(mediaItems, item.libraryId);
       const matchedShow = allShows.find(
@@ -201,7 +224,7 @@ export function HomePage() {
         {/* Discovery Shelves (Simkl / Trakt) */}
         {traktSettings?.clientId && (traktSettings?.discoveryShelvesEnabled !== false) && (
           <>
-            {traktSettings.trendingMovies && traktSettings.trendingMovies.length > 0 && (
+            {annotatedTrendingMovies && annotatedTrendingMovies.length > 0 && (
               <motion.div
                 initial={{ opacity: 0, y: 12 }}
                 animate={{ opacity: 1, y: 0 }}
@@ -209,13 +232,13 @@ export function HomePage() {
               >
                 <MediaShelf
                   title="Trending Movies · Discovery"
-                  items={traktSettings.trendingMovies}
+                  items={annotatedTrendingMovies}
                   onItemClick={handleCardClick}
                 />
               </motion.div>
             )}
 
-            {traktSettings.trendingShows && traktSettings.trendingShows.length > 0 && (
+            {annotatedTrendingShows && annotatedTrendingShows.length > 0 && (
               <motion.div
                 initial={{ opacity: 0, y: 12 }}
                 animate={{ opacity: 1, y: 0 }}
@@ -223,13 +246,13 @@ export function HomePage() {
               >
                 <MediaShelf
                   title="Trending TV Shows · Discovery"
-                  items={traktSettings.trendingShows}
+                  items={annotatedTrendingShows}
                   onItemClick={handleCardClick}
                 />
               </motion.div>
             )}
 
-            {traktSettings.anticipatedMovies && traktSettings.anticipatedMovies.length > 0 && (
+            {annotatedAnticipatedMovies && annotatedAnticipatedMovies.length > 0 && (
               <motion.div
                 initial={{ opacity: 0, y: 12 }}
                 animate={{ opacity: 1, y: 0 }}
@@ -237,13 +260,13 @@ export function HomePage() {
               >
                 <MediaShelf
                   title="Anticipated Movies · Discovery"
-                  items={traktSettings.anticipatedMovies}
+                  items={annotatedAnticipatedMovies}
                   onItemClick={handleCardClick}
                 />
               </motion.div>
             )}
 
-            {traktSettings.anticipatedShows && traktSettings.anticipatedShows.length > 0 && (
+            {annotatedAnticipatedShows && annotatedAnticipatedShows.length > 0 && (
               <motion.div
                 initial={{ opacity: 0, y: 12 }}
                 animate={{ opacity: 1, y: 0 }}
@@ -251,7 +274,7 @@ export function HomePage() {
               >
                 <MediaShelf
                   title="Anticipated TV Shows · Discovery"
-                  items={traktSettings.anticipatedShows}
+                  items={annotatedAnticipatedShows}
                   onItemClick={handleCardClick}
                 />
               </motion.div>

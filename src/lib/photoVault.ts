@@ -323,7 +323,7 @@ export async function downloadDecryptedPhoto(
   pin: string,
   preferOriginal = true
 ): Promise<void> {
-  const canGetOriginal = preferOriginal && !!photo.remoteOriginalPath;
+  const canGetOriginal = preferOriginal && !!(photo.remoteOriginalPath || photo.remotePath);
   const cacheKey = canGetOriginal ? `${photo.id}-orig` : photo.id;
 
   const { bytes, mimeType } = await fetchPhotoEncryptedBytes(
@@ -333,7 +333,7 @@ export async function downloadDecryptedPhoto(
     canGetOriginal
   );
 
-  const activePath = canGetOriginal ? photo.remoteOriginalPath : (photo.remotePreviewPath || photo.remotePath);
+  const activePath = canGetOriginal ? (photo.remoteOriginalPath || photo.remotePath) : (photo.remotePreviewPath || photo.remotePath);
   const isEncrypted = activePath?.endsWith(".enc");
 
   let decryptedBytes = bytes;

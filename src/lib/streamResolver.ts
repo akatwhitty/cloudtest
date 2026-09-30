@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { LibraryType, MediaItem } from "../store/appStore";
+import { isDebridResolvableUrl, resolveDebridLink } from "./debrid";
 
 export type WebStreamInfo = {
   original_url: string;
@@ -121,10 +122,32 @@ export async function getStreamProxyUrl(url: string, referer?: string): Promise<
 }
 
 /**
- * Fetch web stream metadata, OpenGraph tags, and direct stream links via native Rust.
+ * Fetch web stream metadata, OpenGraph tags, and direct stream links via native Rust or Debrid.
  */
 export async function fetchWebStreamInfo(url: string): Promise<WebStreamInfo> {
-  const info = await invoke<WebStreamInfo>("fetch_web_stream_info", { url: url.trim() });
+  const trimmed = url.trim();
+
+  // If URL is a cyberlocker link or magnet link, resolve via Debrid (Real-Debrid, Premiumize, Offcloud)
+  if (isDebridResolvableUrl(trimmed)) {
+    try {
+      const debridStream = await resolveDebridLink(trimmed);
+      if (debridStream) {
+        return {
+          original_url: trimmed,
+          direct_stream_url: debridStream.streamUrl,
+          raw_title: debridStream.filename,
+          clean_title: debridStream.filename.replace(/\.[^/.]+$/, "").replace(/[_.]+/g, " ").trim(),
+          provider: debridStream.provider,
+          is_direct_media: true,
+          media_type: "video",
+        };
+      }
+    } catch (e) {
+      console.warn("Debrid resolution failed during fetchWebStreamInfo:", e);
+    }
+  }
+
+  const info = await invoke<WebStreamInfo>("fetch_web_stream_info", { url: trimmed });
   if (info.direct_stream_url?.startsWith("cinextream://")) {
     try {
       const parts = info.direct_stream_url.replace("cinextream://", "").split("/");
@@ -146,6 +169,18 @@ export async function fetchWebStreamInfo(url: string): Promise<WebStreamInfo> {
  */
 export async function resolveWebStreamUrl(url: string): Promise<string> {
   const trimmed = url.trim();
+
+  // If cyberlocker or magnet link, resolve via configured Debrid service
+  if (isDebridResolvableUrl(trimmed)) {
+    try {
+      const debridStream = await resolveDebridLink(trimmed);
+      if (debridStream?.streamUrl) {
+        return debridStream.streamUrl;
+      }
+    } catch (e) {
+      console.warn("Debrid resolution failed during resolveWebStreamUrl:", e);
+    }
+  }
 
   // If URL is a cinextream marker, resolve via in-browser WebAssembly
   if (trimmed.startsWith("cinextream://")) {
@@ -181,14 +216,16 @@ export async function resolveWebStreamUrl(url: string): Promise<string> {
 
   try {
     const resolved = await invoke<string>("resolve_web_stream_url", { url: trimmed });
-    if (resolved.startsWith("cinextream://")) {
-      const parts = resolved.replace("cinextream://", "").split("/");
-      const payload = await invoke<CinextreamPayload>("get_cinextream_payload", {
-        anilistId: parts[0],
-        episode: parts[1] || "1",
-      });
-      const decrypted = await decryptCineXtreamInBrowser(payload);
-      return await getStreamProxyUrl(decrypted);
+    if (resolved.includes("cinextream://")) {
+      const match = resolved.match(/cinextream:\/\/(\d+)\/(\d+)/i);
+      if (match) {
+        const payload = await invoke<CinextreamPayload>("get_cinextream_payload", {
+          anilistId: match[1],
+          episode: match[2],
+        });
+        const decrypted = await decryptCineXtreamInBrowser(payload);
+        return await getStreamProxyUrl(decrypted);
+      }
     }
     // If on Windows and resolved stream is a remote HTTP(S) m3u8 or video not yet proxied, wrap it with getStreamProxyUrl to guarantee zero CORS/Origin errors
     const isWin = typeof navigator !== "undefined" && /win/i.test(navigator.platform || navigator.userAgent);

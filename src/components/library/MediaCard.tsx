@@ -1,6 +1,6 @@
 import { memo, useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { Play, MoreVertical, Wrench, CheckCircle2, Clock, Heart, ListPlus, Info, Star, Film, Globe, Trash2, Zap, BookOpen } from "lucide-react";
+import { Play, MoreVertical, Wrench, CheckCircle2, Clock, Heart, ListPlus, Info, Star, Film, Globe, Trash2, Zap, BookOpen, Copy, Check } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import { useAppStore, isItemFavorited, findAlbumAndTracksForTrack, type MediaItem, type WatchProgress } from "../../store/appStore";
 import { useToastStore } from "../../store/toastStore";
@@ -30,6 +30,41 @@ const PLACEHOLDER_COLORS = [
   "from-rose-900 to-pink-900",
   "from-cyan-900 to-blue-900",
 ];
+
+function formatFileSize(bytes?: number): string {
+  if (!bytes || bytes <= 0) return "";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let i = 0;
+  let val = bytes;
+  while (val >= 1024 && i < units.length - 1) {
+    val /= 1024;
+    i++;
+  }
+  return `${val.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
+}
+
+function getItemMediaSpecs(item: MediaItem) {
+  const container = item.container || item.filename?.split(".").pop()?.toUpperCase() || "";
+  let resolution = item.resolution;
+  if (!resolution && item.filename) {
+    const fn = item.filename.toLowerCase();
+    if (fn.includes("2160p") || fn.includes("4k") || fn.includes("uhd")) resolution = "4K";
+    else if (fn.includes("1080p") || fn.includes("1080i") || fn.includes("fhd")) resolution = "1080p";
+    else if (fn.includes("720p") || fn.includes("hd")) resolution = "720p";
+    else if (fn.includes("480p") || fn.includes("576p") || fn.includes("sd")) resolution = "480p";
+  }
+  let codec = item.videoCodec;
+  if (!codec && item.filename) {
+    const fn = item.filename.toLowerCase();
+    if (fn.includes("x265") || fn.includes("h265") || fn.includes("hevc")) codec = "HEVC";
+    else if (fn.includes("x264") || fn.includes("h264") || fn.includes("avc")) codec = "H.264";
+    else if (fn.includes("av1")) codec = "AV1";
+    else if (fn.includes("vp9")) codec = "VP9";
+  }
+  const size = formatFileSize(item.sizeBytes);
+  const duration = item.duration && item.duration > 0 ? formatTime(item.duration) : undefined;
+  return { container, resolution, codec, size, duration };
+}
 
 function ProgressBar({ progress }: { progress: WatchProgress }) {
   if (!progress.duration || progress.duration === 0) return null;
@@ -62,6 +97,7 @@ export const MediaCard = memo(function MediaCard({ item, progress, onPlay, onFix
   const isLowConfidence = item.metadataConfidence === "low";
   const navigate = useNavigate();
   const posterSrc = useArtwork(item.showPosterUrl || item.posterUrl);
+  const { container, resolution, codec, size, duration } = getItemMediaSpecs(item);
 
   const handleCardClick = () => {
     if (onClick) {
@@ -208,8 +244,16 @@ export const MediaCard = memo(function MediaCard({ item, progress, onPlay, onFix
           </div>
         )}
 
+        {/* In Library badge */}
+        {(item.inLibrary || item.badge === "In Library") && (
+          <div className="absolute top-2 left-2 z-10 px-2 py-0.5 rounded-md bg-emerald-600/90 text-white text-[10px] font-bold tracking-wider shadow-md uppercase flex items-center gap-1 border border-emerald-400/40 backdrop-blur-sm">
+            <CheckCircle2 size={11} className="text-emerald-200" />
+            <span>In Library</span>
+          </div>
+        )}
+
         {/* Group / Status badge (e.g. "8 New Episodes", "12 Tracks", "15 Chapters") */}
-        {item.badge && !item.isSourceBookmark && (
+        {item.badge && item.badge !== "In Library" && !item.inLibrary && !item.isSourceBookmark && (
           <div className="absolute top-2 left-2 z-10 px-2 py-0.5 rounded-md bg-accent text-void text-[10px] font-bold tracking-wider shadow-md uppercase">
             {item.badge}
           </div>
@@ -463,6 +507,52 @@ export const MediaCard = memo(function MediaCard({ item, progress, onPlay, onFix
               )}
             </p>
           </>
+        )}
+
+        {/* Media Technical Info Badges */}
+        {(container || resolution || codec || size || duration) && (
+          <div className="flex items-center gap-1 mt-1 flex-wrap">
+            {resolution && (
+              <span className="px-1.5 py-0.5 rounded bg-accent/15 border border-accent/30 text-[9px] font-mono text-accent font-semibold leading-tight">
+                {resolution}
+              </span>
+            )}
+            {container && (
+              <span className="px-1.5 py-0.5 rounded bg-panel border border-border/80 text-[9px] font-mono uppercase text-subtle font-medium leading-tight">
+                {container}
+              </span>
+            )}
+            {codec && (
+              <span className="px-1.5 py-0.5 rounded bg-panel border border-border/80 text-[9px] font-mono text-subtle leading-tight">
+                {codec}
+              </span>
+            )}
+            {size && (
+              <span className="px-1.5 py-0.5 rounded bg-panel border border-border/80 text-[9px] font-mono text-subtle leading-tight">
+                {size}
+              </span>
+            )}
+            {duration && (
+              <span className="px-1.5 py-0.5 rounded bg-panel border border-border/80 text-[9px] font-mono text-subtle leading-tight">
+                {duration}
+              </span>
+            )}
+          </div>
+        )}
+
+        {/* Cloud file path tooltip / preview on hover */}
+        {item.remotePath && (
+          <p
+            className="text-[10px] font-mono text-subtle/60 hover:text-white truncate mt-0.5 transition-colors cursor-copy"
+            title={`Full Path: ${item.remotePath} (Click to copy)`}
+            onClick={(e) => {
+              e.stopPropagation();
+              navigator.clipboard.writeText(item.remotePath);
+              addToast("Copied file path to clipboard", "success");
+            }}
+          >
+            {item.remotePath.split("/").pop() || item.filename}
+          </p>
         )}
       </div>
 

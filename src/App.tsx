@@ -74,11 +74,18 @@ export default function App() {
     if (!secretsReady || !setupComplete || hasAutoScanned.current) return;
     hasAutoScanned.current = true;
 
-    // Only rescan when the library is actually stale. A full pass over a large
-    // library costs a minute of listing plus a long metadata phase, and running
-    // it on every single launch made the app feel busy for no reason.
-    const { scanState, libraries } = useAppStore.getState();
+    // Only rescan on launch if explicitly enabled in Settings and the library is stale.
+    // Full scans across cloud remotes like OpenDrive trigger strict API rate limits and IP bans.
+    const { scanState, libraries, rcloneSettings } = useAppStore.getState();
     if (libraries.length === 0) return;
+
+    if (!rcloneSettings?.autoScanOnStartup) {
+      log.info(
+        "scan",
+        "skipping startup scan — autoScanOnStartup is disabled in Settings to protect cloud remotes from rate limits and IP bans"
+      );
+      return;
+    }
 
     const age = scanState.lastScanAt ? Date.now() - scanState.lastScanAt : Infinity;
     if (age < AUTO_SCAN_INTERVAL_MS) {
@@ -124,6 +131,7 @@ export default function App() {
           <Route path="/movies" element={<LibraryPage libraryType="movies" />} />
           <Route path="/tv" element={<TvLibraryPage />} />
           <Route path="/tv/show/:showId" element={<TvShowPage />} />
+          <Route path="/tv/show/*" element={<TvShowPage />} />
           <Route path="/music" element={<MusicLibraryPage />} />
           <Route path="/audiobooks" element={<LibraryPage libraryType="audiobooks" />} />
           <Route path="/books" element={<LibraryPage libraryType="books" />} />

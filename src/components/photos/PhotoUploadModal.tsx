@@ -3,13 +3,14 @@ import { motion } from "framer-motion";
 import {
   X, UploadCloud, Folder, FileImage, Shield, HardDrive,
   CheckCircle2, AlertCircle, Loader2, Trash2, ArrowRight,
-  Sparkles, Image as ImageIcon, Plus
+  Sparkles, Image as ImageIcon, Plus, Layers
 } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   useAppStore,
   type PhotoGallery,
   type GalleryPhoto,
+  type PhotoStorageMode,
   isLocalPath,
 } from "../../store/appStore";
 import { useToastStore } from "../../store/toastStore";
@@ -70,6 +71,7 @@ export function PhotoUploadModal({ isOpen, onClose, targetGalleryId, initialIsAd
   const [galleryTitle, setGalleryTitle] = useState(existingGallery ? existingGallery.title : "");
   const [description, setDescription] = useState(existingGallery?.description || "");
   const [isAdult, setIsAdult] = useState(existingGallery ? existingGallery.isAdult : (initialIsAdult || false));
+  const [storageMode, setStorageMode] = useState<PhotoStorageMode>(existingGallery?.storageMode || "original");
   const [filePaths, setFilePaths] = useState<string[]>([]);
   const [isUploading, setIsUploading] = useState(false);
   const [currentStep, setCurrentStep] = useState<string>("");
@@ -82,6 +84,7 @@ export function PhotoUploadModal({ isOpen, onClose, targetGalleryId, initialIsAd
       setGalleryTitle(existingGallery.title);
       setDescription(existingGallery.description || "");
       setIsAdult(existingGallery.isAdult);
+      if (existingGallery.storageMode) setStorageMode(existingGallery.storageMode);
     } else if (initialIsAdult !== undefined) {
       setIsAdult(initialIsAdult);
     }
@@ -185,47 +188,113 @@ export function PhotoUploadModal({ isOpen, onClose, targetGalleryId, initialIsAd
       setProcessedCount(i + 1);
 
       try {
-        let compWidth = 1400;
-        let compHeight = 900;
-        let photoBytes: Uint8Array;
+        let compWidth: number | undefined;
+        let compHeight: number | undefined;
 
-        // Auto-optimize to WebP for fast viewing and minimal cloud bandwidth
-        try {
-          setCurrentStep(`Optimizing ${filename}...`);
-          const res = await invoke<{ bytes: number[]; width: number; height: number }>(
-            "compress_photo_vault",
-            { filePath }
-          );
-          photoBytes = new Uint8Array(res.bytes);
-          compWidth = res.width;
-          compHeight = res.height;
-        } catch (err) {
-          console.warn("Native optimization failed, reading original:", err);
-          photoBytes = await readLocalFileBytes(filePath);
+        if (storageMode === "original") {
+          // 1. ORIGINAL QUALITY: Exact bytes, original filename & extension, zero conversion
+          setCurrentStep(`Reading ${filename}...`);
+          const photoBytes = await readLocalFileBytes(filePath);
+          const destPath = `${remoteBaseDir}/${filename}`;
+
+          setCurrentStep(`Uploading original ${filename} to ${activeRemote}...`);
+          await uploadWithRetry(() => rcloneUploadBytes(rcloneConfigPath, destPath, photoBytes));
+
+          // Cache locally for instant preview
+          saveCachedVaultPhoto(photoId, photoBytes, localStorageCapMb).catch(() => {});
+
+          uploadedPhotos.push({
+            id: photoId,
+            remoteOriginalPath: destPath,
+            remotePath: destPath,
+            filename: filename,
+            sizeBytes: photoBytes.byteLength,
+            isAdult,
+            uploadedAt: Date.now(),
+            storageMode: "original",
+          });
+        } else if (storageMode === "both") {
+          // 2. BOTH: Original full-res file + fast WebP preview for instant gallery browsing
+          setCurrentStep(`Reading original ${filename}...`);
+          const originalBytes = await readLocalFileBytes(filePath);
+          const origDestPath = `${remoteBaseDir}/${filename}`;
+
+          setCurrentStep(`Uploading original ${filename} to ${activeRemote}...`);
+          await uploadWithRetry(() => rcloneUploadBytes(rcloneConfigPath, origDestPath, originalBytes));
+
+          let previewPath: string | undefined;
+          try {
+            setCurrentStep(`Generating preview for ${filename}...`);
+            const res = await invoke<{ bytes: number[]; width: number; height: number }>(
+              "compress_photo_vault",
+              { filePath }
+            );
+            const previewBytes = new Uint8Array(res.bytes);
+            previewPath = `${remoteBaseDir}/.previews/${baseName}.webp`;
+            await uploadWithRetry(() => rcloneUploadBytes(rcloneConfigPath, previewPath!, previewBytes));
+            saveCachedVaultPhoto(photoId, previewBytes, localStorageCapMb).catch(() => {});
+            compWidth = res.width;
+            compHeight = res.height;
+          } catch {
+            // Preview generation failed, fallback to original as preview
+            previewPath = origDestPath;
+            saveCachedVaultPhoto(photoId, originalBytes, localStorageCapMb).catch(() => {});
+          }
+
+          uploadedPhotos.push({
+            id: photoId,
+            remoteOriginalPath: origDestPath,
+            remotePreviewPath: previewPath,
+            remotePath: origDestPath,
+            filename: filename,
+            sizeBytes: originalBytes.byteLength,
+            width: compWidth,
+            height: compHeight,
+            isAdult,
+            uploadedAt: Date.now(),
+            storageMode: "both",
+          });
+        } else {
+          // 3. COMPRESSED: WebP optimized
+          let photoBytes: Uint8Array;
+          let destPath: string;
+          let savedFilename = filename;
+
+          try {
+            setCurrentStep(`Optimizing ${filename}...`);
+            const res = await invoke<{ bytes: number[]; width: number; height: number }>(
+              "compress_photo_vault",
+              { filePath }
+            );
+            photoBytes = new Uint8Array(res.bytes);
+            compWidth = res.width;
+            compHeight = res.height;
+            savedFilename = `${baseName}.webp`;
+            destPath = `${remoteBaseDir}/${savedFilename}`;
+          } catch (err) {
+            console.warn("Optimization failed, preserving original format:", err);
+            photoBytes = await readLocalFileBytes(filePath);
+            destPath = `${remoteBaseDir}/${filename}`;
+            savedFilename = filename;
+          }
+
+          setCurrentStep(`Uploading to ${activeRemote}...`);
+          await uploadWithRetry(() => rcloneUploadBytes(rcloneConfigPath, destPath, photoBytes));
+          saveCachedVaultPhoto(photoId, photoBytes, localStorageCapMb).catch(() => {});
+
+          uploadedPhotos.push({
+            id: photoId,
+            remotePreviewPath: destPath,
+            remotePath: destPath,
+            filename: savedFilename,
+            sizeBytes: photoBytes.byteLength,
+            width: compWidth,
+            height: compHeight,
+            isAdult,
+            uploadedAt: Date.now(),
+            storageMode: "compressed",
+          });
         }
-
-        // Upload as standard .webp directly to the remote.
-        // If the remote is a crypt remote (e.g. odrivecrypt), Rclone automatically encrypts it!
-        const ext = ".webp";
-        const destPath = `${remoteBaseDir}/${baseName}${ext}`;
-
-        setCurrentStep(`Uploading to ${activeRemote}...`);
-        await uploadWithRetry(() => rcloneUploadBytes(rcloneConfigPath, destPath, photoBytes));
-
-        // Cache locally for instant replay
-        saveCachedVaultPhoto(photoId, photoBytes, localStorageCapMb).catch(() => {});
-
-        uploadedPhotos.push({
-          id: photoId,
-          remotePreviewPath: destPath,
-          remotePath: destPath,
-          filename: `${baseName}${ext}`,
-          sizeBytes: photoBytes.byteLength,
-          width: compWidth,
-          height: compHeight,
-          isAdult,
-          uploadedAt: Date.now(),
-        });
 
         if (i < filePaths.length - 1) {
           await new Promise((r) => setTimeout(r, 200));
@@ -246,6 +315,7 @@ export function PhotoUploadModal({ isOpen, onClose, targetGalleryId, initialIsAd
         photos: uploadedPhotos,
         remoteName: activeRemote,
         remotePath: remoteBaseDir,
+        storageMode,
         createdAt: existingGallery ? existingGallery.createdAt : Date.now(),
         updatedAt: Date.now(),
       };
@@ -350,6 +420,75 @@ export function PhotoUploadModal({ isOpen, onClose, targetGalleryId, initialIsAd
                 disabled={isUploading}
                 className="w-full px-3.5 py-2 rounded-xl bg-panel border border-border text-bright placeholder-subtle/50 text-sm font-body focus:outline-none focus:border-accent transition-all"
               />
+            </div>
+          </div>
+
+          {/* Storage & Quality Mode Selector */}
+          <div className="space-y-2">
+            <label className="block text-xs font-mono text-subtle uppercase tracking-wider">
+              Upload Quality &amp; Storage Format
+            </label>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs font-body">
+              <button
+                type="button"
+                onClick={() => setStorageMode("original")}
+                disabled={isUploading}
+                className={`p-3 rounded-xl border text-left transition-all ${
+                  storageMode === "original"
+                    ? "bg-accent/15 border-accent text-bright ring-1 ring-accent"
+                    : "bg-panel/40 border-border text-subtle hover:text-text hover:bg-panel"
+                }`}
+              >
+                <div className="flex items-center justify-between mb-1">
+                  <span className="font-semibold text-white flex items-center gap-1.5">
+                    <Sparkles size={14} className="text-accent" /> Original Quality
+                  </span>
+                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-accent/20 text-accent font-mono font-medium">Default</span>
+                </div>
+                <p className="text-[11px] text-subtle leading-snug">
+                  100% original fidelity, raw resolution, EXIF metadata &amp; format (JPEG, PNG, RAW, TIFF). Zero forced re-encoding.
+                </p>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setStorageMode("both")}
+                disabled={isUploading}
+                className={`p-3 rounded-xl border text-left transition-all ${
+                  storageMode === "both"
+                    ? "bg-accent/15 border-accent text-bright ring-1 ring-accent"
+                    : "bg-panel/40 border-border text-subtle hover:text-text hover:bg-panel"
+                }`}
+              >
+                <div className="flex items-center justify-between mb-1">
+                  <span className="font-semibold text-white flex items-center gap-1.5">
+                    <Layers size={14} className="text-purple-400" /> Both (Archive + Fast)
+                  </span>
+                </div>
+                <p className="text-[11px] text-subtle leading-snug">
+                  Upload full original file for lossless archiving + fast WebP preview for instant gallery navigation.
+                </p>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setStorageMode("compressed")}
+                disabled={isUploading}
+                className={`p-3 rounded-xl border text-left transition-all ${
+                  storageMode === "compressed"
+                    ? "bg-accent/15 border-accent text-bright ring-1 ring-accent"
+                    : "bg-panel/40 border-border text-subtle hover:text-text hover:bg-panel"
+                }`}
+              >
+                <div className="flex items-center justify-between mb-1">
+                  <span className="font-semibold text-white flex items-center gap-1.5">
+                    <FileImage size={14} className="text-blue-400" /> Optimized WebP
+                  </span>
+                </div>
+                <p className="text-[11px] text-subtle leading-snug">
+                  Downscale &amp; compress to WebP to minimize cloud storage footprint and bandwidth.
+                </p>
+              </button>
             </div>
           </div>
 

@@ -128,6 +128,15 @@ export type MediaItem = {
   subtitle?: string;
   itemCount?: number;
   groupType?: "show" | "album" | "book" | "single";
+  // Technical media specs
+  sizeBytes?: number;
+  container?: string;
+  videoCodec?: string;
+  audioCodec?: string;
+  resolution?: string;
+  streamUrl?: string;
+  inLibrary?: boolean;
+  matchedLibraryId?: string;
 };
 
 // ─── TV Show grouping ─────────────────────────────────────────────────────────
@@ -248,6 +257,42 @@ export type AppConfig = {
   kaggleUsername: string;
   kaggleKey: string;
   iptvConfig: IptvConfig;
+  easynewsConfig: EasynewsConfig;
+  debridConfig: DebridConfig;
+  rcloneSettings: RcloneSettings;
+};
+
+export type RcloneSettings = {
+  dirCacheTime: string;
+  vfsReadChunkSize: string;
+  vfsReadChunkSizeLimit: string;
+  vfsCacheMode: string;
+  tpsLimit: number;
+  tpsLimitBurst: number;
+  autoScanOnStartup: boolean;
+};
+
+export const defaultRcloneSettings: RcloneSettings = {
+  dirCacheTime: "72h",
+  vfsReadChunkSize: "16M",
+  vfsReadChunkSizeLimit: "64M",
+  vfsCacheMode: "full",
+  tpsLimit: 4,
+  tpsLimitBurst: 2,
+  autoScanOnStartup: false,
+};
+
+export type EasynewsConfig = {
+  enabled: boolean;
+  username: string;
+  password: string;
+  port: number; // 443 or 444
+};
+
+export type DebridConfig = {
+  realDebridApiKey: string;
+  premiumizeApiKey: string;
+  offcloudApiKey: string;
 };
 
 export type IptvConfig = {
@@ -334,6 +379,9 @@ type AppStore = AppConfig & {
     anticipatedShows?: MediaItem[];
     lastDiscoveryFetchAt?: number;
   }) => void;
+  setEasynewsConfig: (updates: Partial<EasynewsConfig>) => void;
+  setDebridConfig: (updates: Partial<DebridConfig>) => void;
+  setRcloneSettings: (updates: Partial<RcloneSettings>) => void;
   resetConfig: () => void;
   importConfig: (config: Partial<AppConfig> & {
     mediaItems?: Record<string, MediaItem>;
@@ -455,6 +503,18 @@ const defaultConfig: AppConfig = {
     epgUrl: "",
     favoriteChannels: [],
   },
+  easynewsConfig: {
+    enabled: false,
+    username: "",
+    password: "",
+    port: 443,
+  },
+  debridConfig: {
+    realDebridApiKey: "",
+    premiumizeApiKey: "",
+    offcloudApiKey: "",
+  },
+  rcloneSettings: defaultRcloneSettings,
 };
 
 const defaultIptvConfig: IptvConfig = {
@@ -568,6 +628,12 @@ export const useAppStore = create<AppStore>()(
         set((s) => ({ traktSettings: { ...s.traktSettings, ...updates } })),
       setTraktDiscoveryData: (data) =>
         set((s) => ({ traktSettings: { ...s.traktSettings, ...data } })),
+      setEasynewsConfig: (updates) =>
+        set((s) => ({ easynewsConfig: { ...s.easynewsConfig, ...updates } })),
+      setDebridConfig: (updates) =>
+        set((s) => ({ debridConfig: { ...s.debridConfig, ...updates } })),
+      setRcloneSettings: (updates) =>
+        set((s) => ({ rcloneSettings: { ...(s.rcloneSettings || defaultRcloneSettings), ...updates } })),
       resetConfig: () => set({
         ...defaultConfig,
         mediaItems: {},

@@ -327,4 +327,13 @@ export async function saveAccessPassFile(defaultName: string): Promise<string | 
   return selected as string | null;
 }
 
+export async function saveRcloneSettings(settings: import("../store/appStore").RcloneSettings): Promise<void> {
+  return invoke("save_rclone_settings", { settings });
+}
+
+export async function loadRcloneSettings(): Promise<import("../store/appStore").RcloneSettings> {
+  return invoke("load_rclone_settings");
+}
+
+
 

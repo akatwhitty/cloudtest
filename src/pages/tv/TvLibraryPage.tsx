@@ -1,13 +1,15 @@
 import { useState, useMemo } from "react";
 import { useNavigate } from "react-router-dom";
 import { motion, AnimatePresence } from "framer-motion";
-import { Search, RefreshCw, Sparkles, SortAsc } from "lucide-react";
+import { Search, RefreshCw, Sparkles, SortAsc, MoreVertical, Wrench, Tv, Info } from "lucide-react";
 import { useAppStore, selectTvShows, type TvShow } from "../../store/appStore";
+import { useToastStore } from "../../store/toastStore";
 import { ScanBar } from "../../components/common/ScanBar";
 import { ExpiredPassBanner } from "../../components/accessPass/ExpiredPassBanner";
 import { MediaShelf } from "../../components/library/MediaShelf";
 import { scanLibrary, refreshLibraryMetadata } from "../../lib/scanner";
 import { selectInProgress } from "../../store/appStore";
+import { FixMatchModal } from "../../components/library/FixMatchModal";
 
 type TvSortKey = "addedAt" | "year" | "title" | "rating";
 
@@ -206,46 +208,181 @@ export function TvLibraryPage() {
 }
 
 function ShowCard({ show, index, onClick }: { show: TvShow; index: number; onClick: () => void }) {
+  const navigate = useNavigate();
   const [imgError, setImgError] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [showFixMatch, setShowFixMatch] = useState(false);
   const COLORS = [
     "from-blue-900 to-blue-800", "from-purple-900 to-purple-800",
     "from-green-900 to-green-800", "from-orange-900 to-orange-800",
   ];
 
+  const repEpisode = useMemo(() => {
+    for (const season of Object.values(show.seasons)) {
+      if (season.episodes.length > 0) return season.episodes[0];
+    }
+    return null;
+  }, [show]);
+
+  const repItem = useMemo(() => {
+    if (!repEpisode) return null;
+    return {
+      ...repEpisode,
+      title: show.title,
+      showTitle: show.title,
+      posterUrl: show.posterUrl || repEpisode.posterUrl,
+      backdropUrl: show.backdropUrl || repEpisode.backdropUrl,
+      overview: show.overview || repEpisode.overview,
+      year: show.year || repEpisode.year,
+    };
+  }, [repEpisode, show]);
+
   return (
-    <motion.div
-      initial={{ opacity: 0, y: 12 }}
-      animate={{ opacity: 1, y: 0 }}
-      transition={{ delay: Math.min(index * 0.03, 0.5) }}
-      className="flex flex-col gap-2 cursor-pointer group"
-      onClick={onClick}
-    >
-      <div className="relative rounded-xl overflow-hidden aspect-[2/3] bg-panel border border-border
-        hover:border-muted hover:scale-[1.03] hover:shadow-card-hover transition-all duration-300">
-        {show.posterUrl && !imgError ? (
-          <img
-            src={show.posterUrl}
-            alt={show.title}
-            className="w-full h-full object-cover"
-            onError={() => setImgError(true)}
-            loading="lazy"
-          />
-        ) : (
-          <div className={`w-full h-full bg-gradient-to-br ${COLORS[index % COLORS.length]} flex items-center justify-center p-3`}>
-            <span className="text-white/60 font-display text-center text-sm leading-tight">{show.title}</span>
+    <>
+      <motion.div
+        initial={{ opacity: 0, y: 12 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ delay: Math.min(index * 0.03, 0.5) }}
+        className="flex flex-col gap-2 cursor-pointer group"
+        onClick={onClick}
+      >
+        <div className="relative rounded-xl overflow-hidden aspect-[2/3] bg-panel border border-border
+          hover:border-muted hover:scale-[1.03] hover:shadow-card-hover transition-all duration-300">
+          {show.posterUrl && !imgError ? (
+            <img
+              src={show.posterUrl}
+              alt={show.title}
+              className="w-full h-full object-cover"
+              onError={() => setImgError(true)}
+              loading="lazy"
+            />
+          ) : (
+            <div className={`w-full h-full bg-gradient-to-br ${COLORS[index % COLORS.length]} flex items-center justify-center p-3`}>
+              <span className="text-white/60 font-display text-center text-sm leading-tight">{show.title}</span>
+            </div>
+          )}
+
+          {/* 3-dots Menu Button */}
+          <div className="absolute top-2 right-2 opacity-0 group-hover:opacity-100 transition-opacity z-20">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setMenuOpen(!menuOpen);
+              }}
+              className="w-7 h-7 rounded-lg bg-black/70 hover:bg-black/90 flex items-center justify-center text-white/80 hover:text-white transition-all shadow-md backdrop-blur-sm"
+              title="Show Options"
+            >
+              <MoreVertical size={14} />
+            </button>
           </div>
-        )}
-        {/* Episode count badge */}
-        <div className="absolute bottom-2 right-2 bg-black/70 rounded px-1.5 py-0.5">
-          <span className="text-white/80 text-xs font-body">
-            {Object.keys(show.seasons).length}S · {show.episodeCount}E
-          </span>
+
+          {/* Menu Dropdown */}
+          <AnimatePresence>
+            {menuOpen && (
+              <motion.div
+                initial={{ opacity: 0, scale: 0.95 }}
+                animate={{ opacity: 1, scale: 1 }}
+                exit={{ opacity: 0, scale: 0.95 }}
+                transition={{ duration: 0.1 }}
+                className="absolute top-10 right-2 w-44 bg-surface/95 backdrop-blur-md border border-border rounded-xl shadow-xl z-30 py-1 overflow-hidden"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setMenuOpen(false);
+                    onClick();
+                  }}
+                  className="w-full flex items-center gap-2.5 px-3 py-2 text-xs font-body text-text hover:bg-panel transition-colors text-left"
+                >
+                  <Tv size={13} className="text-accent" />
+                  <span>View Episodes</span>
+                </button>
+
+                {repItem && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setMenuOpen(false);
+                      navigate("/detail", { state: { item: repItem } });
+                    }}
+                    className="w-full flex items-center gap-2.5 px-3 py-2 text-xs font-body text-text hover:bg-panel transition-colors text-left"
+                  >
+                    <Info size={13} className="text-accent" />
+                    <span>Show Details</span>
+                  </button>
+                )}
+
+                {repItem && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setMenuOpen(false);
+                      setShowFixMatch(true);
+                    }}
+                    className="w-full flex items-center gap-2.5 px-3 py-2 text-xs font-body text-text hover:bg-panel transition-colors text-left"
+                  >
+                    <Wrench size={13} className="text-subtle" />
+                    <span>Fix Match</span>
+                  </button>
+                )}
+              </motion.div>
+            )}
+          </AnimatePresence>
+
+          {/* Episode count badge */}
+          <div className="absolute bottom-2 right-2 bg-black/70 rounded px-1.5 py-0.5 pointer-events-none">
+            <span className="text-white/80 text-xs font-body">
+              {Object.keys(show.seasons).length}S · {show.episodeCount}E
+            </span>
+          </div>
         </div>
-      </div>
-      <div className="px-0.5">
-        <p className="text-text font-body text-sm font-medium truncate">{show.title}</p>
-        <p className="text-subtle font-body text-xs">{show.year}</p>
-      </div>
-    </motion.div>
+        <div className="px-0.5">
+          <p className="text-text font-body text-sm font-medium truncate">{show.title}</p>
+          <div className="flex items-center gap-1.5 flex-wrap mt-0.5">
+            {show.year && <span className="text-subtle font-body text-xs">{show.year}</span>}
+            {repItem?.resolution && (
+              <span className="px-1 py-0.2 rounded bg-accent/15 border border-accent/30 text-[9px] font-mono text-accent font-semibold">
+                {repItem.resolution}
+              </span>
+            )}
+            {repItem?.container && (
+              <span className="px-1 py-0.2 rounded bg-panel border border-border/80 text-[9px] font-mono uppercase text-subtle font-medium">
+                {repItem.container}
+              </span>
+            )}
+            {repItem?.videoCodec && (
+              <span className="px-1 py-0.2 rounded bg-panel border border-border/80 text-[9px] font-mono text-subtle">
+                {repItem.videoCodec}
+              </span>
+            )}
+          </div>
+          {repEpisode?.remotePath && (
+            <p
+              className="text-[10px] font-mono text-subtle/60 hover:text-white truncate mt-0.5 transition-colors cursor-copy"
+              title={`File Path: ${repEpisode.remotePath} (Click to copy)`}
+              onClick={(e) => {
+                e.stopPropagation();
+                navigator.clipboard.writeText(repEpisode.remotePath);
+                useToastStore.getState().addToast("Copied file path to clipboard", "success");
+              }}
+            >
+              {repEpisode.remotePath.split("/").slice(-2).join("/")}
+            </p>
+          )}
+        </div>
+      </motion.div>
+
+      {showFixMatch && repItem && (
+        <FixMatchModal
+          item={repItem}
+          onClose={() => setShowFixMatch(false)}
+        />
+      )}
+    </>
   );
 }

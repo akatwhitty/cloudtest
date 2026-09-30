@@ -917,6 +917,50 @@ async fn extract_vkspeed(url: &str, client: &reqwest::Client, referer: Option<&s
     None
 }
 
+/// OK.ru / Odnoklassniki: Extracts HLS video manifest or direct MP4 from embedded video player.
+async fn extract_ok_ru(url: &str, client: &reqwest::Client, referer: Option<&str>) -> Option<String> {
+    let clean_url = if url.starts_with("//") {
+        format!("https:{}", url)
+    } else {
+        url.to_string()
+    };
+    let mut req = client.get(&clean_url)
+        .header("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36");
+    if let Some(ref_val) = referer {
+        req = req.header("Referer", ref_val);
+    }
+    let resp = req.send().await.ok()?;
+    let bytes = resp.bytes().await.ok()?;
+    let body = String::from_utf8_lossy(&bytes);
+
+    let opt_re = Regex::new(r#"data-options=["']([^"']+)["']"#).ok()?;
+    if let Some(cap) = opt_re.captures(&body) {
+        let raw_options = cap.get(1)?.as_str();
+        let decoded = decode_html_entities(raw_options);
+        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&decoded) {
+            if let Some(hls) = json["flashvars"]["hlsManifestUrl"].as_str() {
+                if !hls.is_empty() {
+                    return Some(hls.to_string());
+                }
+            }
+            if let Some(videos) = json["flashvars"]["videos"].as_array() {
+                for quality in ["hd", "sd", "low", "lowest", "mobile"] {
+                    for v in videos {
+                        if v["name"].as_str() == Some(quality) {
+                            if let Some(u) = v["url"].as_str() {
+                                if !u.is_empty() {
+                                    return Some(u.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Streamtape (`streamtape.com`, `streamtape.to`, `streamtape.net`, `streamtape.xyz`):
 /// Normalizes endpoint and captures 302 redirect via HEAD request to tapecontent.net.
 async fn extract_streamtape(url: &str, body: &str) -> Option<String> {
@@ -1548,10 +1592,13 @@ pub async fn fetch_web_stream_info(url: String) -> Result<WebStreamInfo, String>
     }
 
     // Read HTML body
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| format!("Failed to read webpage content: {}", e))?;
+    let body = match resp.bytes().await {
+        Ok(b) => String::from_utf8_lossy(&b).to_string(),
+        Err(e) => {
+            warn!(target: "stream", "Failed reading response body bytes for {}: {}", trimmed, e);
+            String::new()
+        }
+    };
 
     // OpenGraph & metadata tags
     let og_title_re = Regex::new(r#"(?i)<meta\s+(?:property|name)=["']og:title["']\s+content=["']([^"']+)["']"#).unwrap();
@@ -1732,7 +1779,7 @@ pub async fn fetch_web_stream_info(url: String) -> Result<WebStreamInfo, String>
             }
         }
 
-        let link_re = Regex::new(r#"(?i)<a[^>]+href=["'](https?://[^"']*(?:vidmoly|voe|vkspeed|streamtape|dood|mixdrop|filemoon|bunkr|lulustream|luluvdo|lulu|sxyprn|showcamrips|cloudbate|fileditch|1anime|pornhub|bysesayeveum|byse)[^"']*)["']"#).unwrap();
+        let link_re = Regex::new(r#"(?i)<a[^>]+href=["'](https?://[^"']*(?:vidmoly|voe|vkspeed|streamtape|advtpe|strtape|ok\.ru|dood|mixdrop|filemoon|bunkr|lulustream|luluvdo|lulu|sxyprn|showcamrips|cloudbate|fileditch|1anime|pornhub|bysesayeveum|byse)[^"']*)["']"#).unwrap();
         for cap in link_re.captures_iter(&body) {
             candidates.push(cap.get(1).unwrap().as_str().to_string());
         }
@@ -1751,13 +1798,19 @@ pub async fn fetch_web_stream_info(url: String) -> Result<WebStreamInfo, String>
                     provider = "VKSpeed".to_string();
                     break;
                 }
+            } else if cand_lower.contains("ok.ru/") {
+                if let Some(stream) = extract_ok_ru(&cand, &client, Some(&trimmed)).await {
+                    direct_stream_url = Some(stream);
+                    provider = "OK.ru".to_string();
+                    break;
+                }
             } else if cand_lower.contains("voe.") || cand_lower.contains("johnfullwonder.") {
                 if let Some(stream) = extract_voe(&cand, &client, Some(&trimmed)).await {
                     direct_stream_url = Some(stream);
                     provider = "VOE".to_string();
                     break;
                 }
-            } else if cand_lower.contains("streamtape.") || cand_lower.contains("tapecontent.net") {
+            } else if cand_lower.contains("streamtape.") || cand_lower.contains("tapecontent.net") || cand_lower.contains("advtpe.") || cand_lower.contains("strtape.") || cand_lower.contains("streamta.pe") {
                 if let Ok(resp_iframe) = client.get(&cand).header("Referer", &trimmed).send().await {
                     if let Ok(ibody) = resp_iframe.text().await {
                         if let Some(stream) = extract_streamtape(&cand, &ibody).await {
@@ -2868,7 +2921,10 @@ pub async fn resolve_web_stream_url(url: String) -> Result<String, String> {
         info!(target: "stream", "Successfully resolved direct stream via provider '{}': {}", info.provider, stream);
         let lower = stream.to_lowercase();
         let orig_lower = trimmed.to_lowercase();
-        if !stream.starts_with("http://127.0.0.1") && (
+        if (stream.starts_with("http://") || stream.starts_with("https://"))
+            && !stream.starts_with("http://127.0.0.1")
+            && !stream.starts_with("cinextream://")
+            && (
             lower.contains(".m3u8")
                 || lower.contains("vidmoly")
                 || lower.contains("saturn.")
@@ -2880,11 +2936,11 @@ pub async fn resolve_web_stream_url(url: String) -> Result<String, String> {
                 || lower.contains("bright")
                 || lower.contains("nebula")
                 || lower.contains("gogoanime")
+                || lower.contains("ok.ru")
+                || lower.contains("vkuser.net")
                 || orig_lower.contains("vidmoly")
                 || orig_lower.contains("moviebite")
                 || orig_lower.contains("baddieseast")
-                || orig_lower.contains("yomi")
-                || orig_lower.contains("cinextream")
                 || orig_lower.contains("brokensilenze")
                 || orig_lower.contains("gogoanime")
                 || orig_lower.contains("pornhub")

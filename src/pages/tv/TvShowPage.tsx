@@ -1,15 +1,51 @@
 import { useState, useMemo, useEffect } from "react";
 import { useLocation, useNavigate, useParams } from "react-router-dom";
 import { motion, AnimatePresence } from "framer-motion";
-import { ArrowLeft, Star, Play, ChevronDown, ChevronUp, Download, Trash2, CheckCircle2 } from "lucide-react";
-import { useAppStore, selectTvShows, type TvShow, type TvEpisode } from "../../store/appStore";
+import { ArrowLeft, Star, Play, ChevronDown, ChevronUp, Download, Trash2, CheckCircle2, Wrench, Copy, Check, Info } from "lucide-react";
+import { useAppStore, selectTvShows, type TvShow, type TvEpisode, type MediaItem } from "../../store/appStore";
 import { useToastStore } from "../../store/toastStore";
 import { downloadSingleItem, downloadSeason } from "../../lib/downloadManager";
 import { FavoriteButton } from "../../components/common/FavoriteButton";
 import { AddToPlaylistButton } from "../../components/playlist/AddToPlaylistButton";
+import { FixMatchModal } from "../../components/library/FixMatchModal";
+
+function formatFileSize(bytes?: number): string {
+  if (!bytes || bytes <= 0) return "";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let i = 0;
+  let val = bytes;
+  while (val >= 1024 && i < units.length - 1) {
+    val /= 1024;
+    i++;
+  }
+  return `${val.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
+}
+
+function getEpisodeMediaSpecs(ep: TvEpisode) {
+  const container = ep.container || ep.filename.split(".").pop()?.toUpperCase() || "";
+  let resolution = ep.resolution;
+  if (!resolution) {
+    const fn = ep.filename.toLowerCase();
+    if (fn.includes("2160p") || fn.includes("4k") || fn.includes("uhd")) resolution = "4K";
+    else if (fn.includes("1080p") || fn.includes("1080i") || fn.includes("fhd")) resolution = "1080p";
+    else if (fn.includes("720p") || fn.includes("hd")) resolution = "720p";
+    else if (fn.includes("480p") || fn.includes("576p") || fn.includes("sd")) resolution = "480p";
+  }
+  let codec = ep.videoCodec;
+  if (!codec) {
+    const fn = ep.filename.toLowerCase();
+    if (fn.includes("x265") || fn.includes("h265") || fn.includes("hevc")) codec = "HEVC";
+    else if (fn.includes("x264") || fn.includes("h264") || fn.includes("avc")) codec = "H.264";
+    else if (fn.includes("av1")) codec = "AV1";
+    else if (fn.includes("vp9")) codec = "VP9";
+  }
+  const size = formatFileSize(ep.sizeBytes);
+  return { container, resolution, codec, size };
+}
 
 export function TvShowPage() {
-  const { showId } = useParams<{ showId: string }>();
+  const params = useParams<{ showId?: string; "*"?: string }>();
+  const showId = params.showId || params["*"];
   const location = useLocation();
   const navigate = useNavigate();
   const { mediaItems, watchProgress } = useAppStore();
@@ -106,6 +142,24 @@ export function TvShowPage() {
   }, [show, watchNext, expandedSeason]);
 
   const [posterError, setPosterError] = useState(false);
+  const [showFixMatch, setShowFixMatch] = useState(false);
+
+  const seriesGenres = useMemo(() => {
+    return Array.from(new Set(allEpisodes.flatMap((e) => e.genres || [])));
+  }, [allEpisodes]);
+
+  const representativeItem = useMemo<MediaItem | null>(() => {
+    if (!allEpisodes.length) return null;
+    return {
+      ...allEpisodes[0],
+      title: show?.title || allEpisodes[0].showTitle || allEpisodes[0].title,
+      showTitle: show?.title || allEpisodes[0].showTitle,
+      posterUrl: show?.posterUrl || allEpisodes[0].showPosterUrl || allEpisodes[0].posterUrl,
+      backdropUrl: show?.backdropUrl || allEpisodes[0].showBackdropUrl || allEpisodes[0].backdropUrl,
+      overview: show?.overview || allEpisodes[0].showOverview || allEpisodes[0].overview,
+      year: show?.year || allEpisodes[0].year,
+    };
+  }, [allEpisodes, show]);
 
   if (!show) {
     return (
@@ -166,9 +220,33 @@ export function TvShowPage() {
             </div>
           </div>
 
-          {/* Watch Next / Play Next Hero Action Button */}
-          {watchNext && (
-            <div className="flex items-center gap-2 shrink-0 pb-1">
+          {/* Hero Action Buttons (Details, Fix Match & Watch Next) */}
+          <div className="flex items-center gap-2.5 shrink-0 pb-1">
+            {representativeItem && (
+              <button
+                onClick={() =>
+                  navigate("/detail", {
+                    state: { item: representativeItem },
+                  })
+                }
+                className="btn-secondary flex items-center gap-2 px-3.5 py-3 rounded-xl border border-border/80 text-xs font-semibold text-white/90 hover:text-white hover:border-accent transition-all cursor-pointer shadow-lg bg-surface/80 hover:bg-surface"
+                title="View Full Series Details, Trailer & Metadata"
+              >
+                <Info size={15} className="text-accent" />
+                <span>Show Details</span>
+              </button>
+            )}
+
+            <button
+              onClick={() => setShowFixMatch(true)}
+              className="btn-secondary flex items-center gap-2 px-3.5 py-3 rounded-xl border border-border/80 text-xs font-semibold text-white/90 hover:text-white hover:border-accent transition-all cursor-pointer shadow-lg bg-surface/80 hover:bg-surface"
+              title="Fix series metadata match"
+            >
+              <Wrench size={15} className="text-accent" />
+              <span>Fix Match</span>
+            </button>
+
+            {watchNext && (
               <button
                 onClick={() =>
                   navigate("/play/video", {
@@ -198,15 +276,27 @@ export function TvShowPage() {
                   )}
                 </div>
               </button>
-            </div>
-          )}
+            )}
+          </div>
         </div>
       </div>
 
-      {/* Overview */}
+      {/* Overview & Genres */}
       <div className={`px-6 ${show.posterUrl ? "pt-10" : "pt-4"} pb-4`}>
         {show.overview && (
           <p className="text-subtle font-body text-sm leading-relaxed max-w-2xl">{show.overview}</p>
+        )}
+        {seriesGenres.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5 mt-2.5">
+            {seriesGenres.map((genre) => (
+              <span
+                key={genre}
+                className="px-2 py-0.5 rounded-full bg-panel border border-border/80 text-[11px] font-body text-subtle"
+              >
+                {genre}
+              </span>
+            ))}
+          </div>
         )}
       </div>
 
@@ -278,6 +368,13 @@ export function TvShowPage() {
           </div>
         ))}
       </div>
+
+      {showFixMatch && representativeItem && (
+        <FixMatchModal
+          item={representativeItem}
+          onClose={() => setShowFixMatch(false)}
+        />
+      )}
     </div>
   );
 }
@@ -299,105 +396,186 @@ function EpisodeRow({
   const pct = progress && progress.duration ? (progress.position / progress.duration) * 100 : 0;
   const isCompleted = progress?.completed || (progress && progress.duration > 0 && progress.position / progress.duration > 0.9);
   const [thumbError, setThumbError] = useState(false);
+  const [showFixMatch, setShowFixMatch] = useState(false);
+  const [copiedPath, setCopiedPath] = useState(false);
+
+  const { container, resolution, codec, size } = getEpisodeMediaSpecs(episode);
+
+  const handleCopyPath = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    navigator.clipboard.writeText(episode.remotePath || episode.filename);
+    setCopiedPath(true);
+    addToast("Copied file path to clipboard", "success");
+    setTimeout(() => setCopiedPath(false), 2000);
+  };
 
   return (
-    <motion.div
-      initial={{ opacity: 0 }}
-      animate={{ opacity: 1 }}
-      transition={{ delay: index * 0.03 }}
-      className="flex items-start gap-4 px-5 py-4 hover:bg-muted transition-colors cursor-pointer border-b border-border/50 last:border-0 group"
-      onClick={() =>
-        navigate("/play/video", {
-          state: {
-            item: episode,
-            resumeAt: progress?.position,
-            seriesEpisodes: allEpisodes,
-          },
-        })
-      }
-    >
-      {/* Thumbnail */}
-      <div className="relative w-28 h-16 rounded-lg overflow-hidden bg-muted flex-shrink-0">
-        {episode.thumbUrl && !thumbError ? (
-          <img
-            src={episode.thumbUrl}
-            alt=""
-            className="w-full h-full object-cover"
-            onError={() => setThumbError(true)}
-          />
-        ) : (
-          <div className="w-full h-full bg-gradient-to-br from-panel to-muted flex items-center justify-center">
-            <Play size={20} className="text-subtle" />
-          </div>
-        )}
-        {/* Completed indicator */}
-        {isCompleted && (
-          <div className="absolute top-1.5 right-1.5 z-10 p-0.5 rounded-full bg-black/70 text-emerald-400 backdrop-blur-sm border border-emerald-500/30">
-            <CheckCircle2 size={13} />
-          </div>
-        )}
-        {/* Progress bar */}
-        {pct > 0 && !isCompleted && (
-          <div className="absolute bottom-0 left-0 right-0 h-1 bg-black/60">
-            <div className="h-full bg-accent" style={{ width: `${pct}%` }} />
-          </div>
-        )}
-        {/* Play overlay */}
-        <div className="absolute inset-0 bg-black/0 group-hover:bg-black/40 flex items-center justify-center transition-all">
-          <div className="w-8 h-8 rounded-full bg-accent/90 items-center justify-center hidden group-hover:flex">
-            <Play size={14} className="text-void ml-0.5" fill="currentColor" />
+    <>
+      <motion.div
+        initial={{ opacity: 0 }}
+        animate={{ opacity: 1 }}
+        transition={{ delay: index * 0.03 }}
+        className="flex items-start gap-4 px-5 py-4 hover:bg-muted transition-colors cursor-pointer border-b border-border/50 last:border-0 group"
+        onClick={() =>
+          navigate("/play/video", {
+            state: {
+              item: episode,
+              resumeAt: progress?.position,
+              seriesEpisodes: allEpisodes,
+            },
+          })
+        }
+      >
+        {/* Thumbnail */}
+        <div className="relative w-28 h-16 rounded-lg overflow-hidden bg-muted flex-shrink-0">
+          {episode.thumbUrl && !thumbError ? (
+            <img
+              src={episode.thumbUrl}
+              alt=""
+              className="w-full h-full object-cover"
+              onError={() => setThumbError(true)}
+            />
+          ) : (
+            <div className="w-full h-full bg-gradient-to-br from-panel to-muted flex items-center justify-center">
+              <Play size={20} className="text-subtle" />
+            </div>
+          )}
+          {/* Completed indicator */}
+          {isCompleted && (
+            <div className="absolute top-1.5 right-1.5 z-10 p-0.5 rounded-full bg-black/70 text-emerald-400 backdrop-blur-sm border border-emerald-500/30">
+              <CheckCircle2 size={13} />
+            </div>
+          )}
+          {/* Progress bar */}
+          {pct > 0 && !isCompleted && (
+            <div className="absolute bottom-0 left-0 right-0 h-1 bg-black/60">
+              <div className="h-full bg-accent" style={{ width: `${pct}%` }} />
+            </div>
+          )}
+          {/* Play overlay */}
+          <div className="absolute inset-0 bg-black/0 group-hover:bg-black/40 flex items-center justify-center transition-all">
+            <div className="w-8 h-8 rounded-full bg-accent/90 items-center justify-center hidden group-hover:flex">
+              <Play size={14} className="text-void ml-0.5" fill="currentColor" />
+            </div>
           </div>
         </div>
-      </div>
 
-      {/* Info */}
-      <div className="flex-1 min-w-0">
-        <div className="flex items-center gap-2 mb-1">
-          <span className="text-subtle font-body text-xs font-medium">
-            E{String(episode.episode).padStart(2, "0")}
-          </span>
-          <span className="text-text font-body text-sm font-medium truncate">
-            {episode.episodeTitle ?? episode.title}
-          </span>
+        {/* Info */}
+        <div className="flex-1 min-w-0">
+          <div className="flex items-center gap-2 mb-1">
+            <span className="text-subtle font-body text-xs font-medium">
+              E{String(episode.episode).padStart(2, "0")}
+            </span>
+            <span className="text-text font-body text-sm font-medium truncate">
+              {episode.episodeTitle ?? episode.title}
+            </span>
+          </div>
+
+          {/* Technical Specs Badges */}
+          <div className="flex items-center gap-1.5 mb-1.5 flex-wrap">
+            {container && (
+              <span className="px-1.5 py-0.5 rounded bg-panel border border-border/80 text-[10px] font-mono uppercase text-subtle font-medium">
+                {container}
+              </span>
+            )}
+            {resolution && (
+              <span className="px-1.5 py-0.5 rounded bg-accent/15 border border-accent/30 text-[10px] font-mono text-accent font-semibold">
+                {resolution}
+              </span>
+            )}
+            {codec && (
+              <span className="px-1.5 py-0.5 rounded bg-panel border border-border/80 text-[10px] font-mono text-subtle">
+                {codec}
+              </span>
+            )}
+            {size && (
+              <span className="px-1.5 py-0.5 rounded bg-panel border border-border/80 text-[10px] font-mono text-subtle">
+                {size}
+              </span>
+            )}
+            {episode.remotePath && (
+              <button
+                type="button"
+                onClick={handleCopyPath}
+                title={`Full path: ${episode.remotePath} (Click to copy)`}
+                className="inline-flex items-center gap-1 text-[10px] font-mono text-subtle/70 hover:text-white transition-colors max-w-[200px] truncate"
+              >
+                {copiedPath ? <Check size={10} className="text-emerald-400 shrink-0" /> : <Copy size={10} className="shrink-0" />}
+                <span className="truncate">{episode.remotePath.split("/").pop()}</span>
+              </button>
+            )}
+          </div>
+
+          {episode.overview && (
+            <p className="text-subtle font-body text-xs line-clamp-2 leading-relaxed">{episode.overview}</p>
+          )}
+          {progress && !progress.completed && pct > 0 && (
+            <p className="text-accent font-body text-xs mt-1">
+              Resume · {Math.round(pct)}% watched
+            </p>
+          )}
         </div>
-        {episode.overview && (
-          <p className="text-subtle font-body text-xs line-clamp-2 leading-relaxed">{episode.overview}</p>
-        )}
-        {progress && !progress.completed && pct > 0 && (
-          <p className="text-accent font-body text-xs mt-1">
-            Resume · {Math.round(pct)}% watched
-          </p>
-        )}
-      </div>
 
-      {/* Episode actions */}
-      <div className="flex items-center gap-1.5 self-center pl-2 opacity-0 group-hover:opacity-100 transition-opacity">
-        <FavoriteButton itemId={episode.id} size="sm" />
-        <AddToPlaylistButton items={episode} size="sm" />
-        <button
-          onClick={(e) => {
-            e.stopPropagation();
-            downloadSingleItem(episode);
-          }}
-          title={`Download E${episode.episode ?? ""}: ${episode.episodeTitle ?? episode.title}`}
-          className="p-2 rounded-lg bg-surface/80 hover:bg-surface text-subtle hover:text-accent transition-colors"
-        >
-          <Download size={15} />
-        </button>
-        {episode.isSourceBookmark && (
+        {/* Episode actions */}
+        <div className="flex items-center gap-1.5 self-center pl-2 opacity-0 group-hover:opacity-100 transition-opacity">
           <button
+            type="button"
             onClick={(e) => {
               e.stopPropagation();
-              removeMediaItem(episode.id);
-              addToast(`Deleted bookmark "${episode.episodeTitle ?? episode.title}"`, "info");
+              navigate("/detail", { state: { item: episode } });
             }}
-            title="Delete Bookmark"
-            className="p-2 rounded-lg bg-surface/80 hover:bg-danger/20 text-subtle hover:text-danger transition-colors"
+            title={`View details for E${episode.episode ?? ""}: ${episode.episodeTitle ?? episode.title}`}
+            className="p-2 rounded-lg bg-surface/80 hover:bg-surface text-subtle hover:text-accent transition-colors"
           >
-            <Trash2 size={15} />
+            <Info size={14} />
           </button>
-        )}
-      </div>
-    </motion.div>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setShowFixMatch(true);
+            }}
+            title={`Fix Match for E${episode.episode ?? ""}: ${episode.episodeTitle ?? episode.title}`}
+            className="p-2 rounded-lg bg-surface/80 hover:bg-surface text-subtle hover:text-accent transition-colors"
+          >
+            <Wrench size={14} />
+          </button>
+          <FavoriteButton itemId={episode.id} size="sm" />
+          <AddToPlaylistButton items={episode} size="sm" />
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              downloadSingleItem(episode);
+            }}
+            title={`Download E${episode.episode ?? ""}: ${episode.episodeTitle ?? episode.title}`}
+            className="p-2 rounded-lg bg-surface/80 hover:bg-surface text-subtle hover:text-accent transition-colors"
+          >
+            <Download size={15} />
+          </button>
+          {episode.isSourceBookmark && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                removeMediaItem(episode.id);
+                addToast(`Deleted bookmark "${episode.episodeTitle ?? episode.title}"`, "info");
+              }}
+              title="Delete Bookmark"
+              className="p-2 rounded-lg bg-surface/80 hover:bg-danger/20 text-subtle hover:text-danger transition-colors"
+            >
+              <Trash2 size={15} />
+            </button>
+          )}
+        </div>
+      </motion.div>
+
+      {showFixMatch && (
+        <FixMatchModal
+          item={episode}
+          onClose={() => setShowFixMatch(false)}
+        />
+      )}
+    </>
   );
 }

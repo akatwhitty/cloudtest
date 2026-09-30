@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, useRef } from "react";
 import {
   Folder, Lock, RefreshCw, Key, Shield, AlertCircle, Play,
   Trash2, Plus, Edit2, X, Cloud, EyeOff, Save, Check, HardDrive, Share2, Compass,
@@ -22,9 +22,11 @@ import { useCastStore, type CastDevice } from "../lib/cast";
 import {
   useAppStore,
   isLocalPath,
+  defaultRcloneSettings,
   type Library,
   type LibraryType,
   type RcloneRemote,
+  type RcloneSettings,
 } from "../store/appStore";
 import { useToastStore } from "../store/toastStore";
 import { hashPin } from "../lib/pin";
@@ -32,14 +34,16 @@ import { getLogPath, readLogTail } from "../lib/log";
 import { backupToRemote, restoreFromRemote, BACKUP_FILE } from "../lib/rcloneSync";
 import { artworkCacheStats, clearArtworkCache } from "../lib/artwork";
 import { RemoteBrowser } from "../components/common/RemoteBrowser";
-import { pickLocalFolder, vaultPhotoCacheStats, clearVaultPhotoCache, rcloneCreateCryptRemote, rcloneCreateWebdavRemote, pickRcloneConfig, parseRcloneConfig } from "../lib/tauri";
+import { pickLocalFolder, vaultPhotoCacheStats, clearVaultPhotoCache, rcloneCreateCryptRemote, rcloneCreateWebdavRemote, pickRcloneConfig, parseRcloneConfig, saveRcloneSettings } from "../lib/tauri";
 import { readTextFile } from "@tauri-apps/plugin-fs";
 import { scanLibrary } from "../lib/scanner";
 import { CreateAccessPassModal } from "../components/accessPass/CreateAccessPassModal";
 import { ImportAccessPassModal } from "../components/accessPass/ImportAccessPassModal";
 import { removeSharedPass, revokeIssuedPass, formatDuration, syncIssuedPasses } from "../lib/accessPass";
 import { refreshTraktDiscovery } from "../lib/trakt";
-import { refreshSimklDiscovery } from "../lib/simkl";
+import { refreshSimklDiscovery, getSimklPin, pollSimklPin, DEFAULT_SIMKL_CLIENT_ID, type SimklPinResponse } from "../lib/simkl";
+import { testEasynewsConnection } from "../lib/easynews";
+import { testRealDebridKey, testPremiumizeKey, testOffcloudKey } from "../lib/debrid";
 import {
   testKaggleConnection,
   loadKaggleCredentials,
@@ -47,7 +51,7 @@ import {
   useCloudTranscodeStore,
 } from "../lib/kaggleTranscode";
 
-type SettingsSection = "libraries" | "passes" | "apikeys" | "playback" | "adult" | "sync" | "diagnostics" | "trakt" | "transcoder" | "dlna";
+type SettingsSection = "libraries" | "passes" | "apikeys" | "playback" | "rclone" | "adult" | "sync" | "diagnostics" | "trakt" | "transcoder" | "dlna" | "debrid";
 
 const LIBRARY_TYPES: { value: LibraryType; label: string }[] = [
   { value: "movies", label: "Movies" },
@@ -96,10 +100,36 @@ export function SettingsPage() {
     setRcloneConfigPath,
     setRemotes,
     setRcloneConfigContent,
+    easynewsConfig,
+    setEasynewsConfig,
+    debridConfig,
+    setDebridConfig,
+    rcloneSettings,
+    setRcloneSettings,
   } = useAppStore();
 
   const [section, setSection] = useState<SettingsSection>("libraries");
   const [version, setVersion] = useState("");
+
+  // Rclone Streaming & Rate Limiting state
+  const [localRclone, setLocalRclone] = useState<RcloneSettings>(rcloneSettings || defaultRcloneSettings);
+  const [savedRclone, setSavedRclone] = useState(false);
+
+  useEffect(() => {
+    if (rcloneSettings) {
+      setLocalRclone(rcloneSettings);
+    }
+  }, [rcloneSettings]);
+
+  const handleSaveRcloneSettings = async () => {
+    setRcloneSettings(localRclone);
+    try {
+      await saveRcloneSettings(localRclone);
+    } catch {}
+    setSavedRclone(true);
+    useToastStore.getState().addToast("Rclone streaming & rate limiting settings saved!", "success");
+    setTimeout(() => setSavedRclone(false), 2500);
+  };
 
   // Access Pass modals
   const [showCreatePassModal, setShowCreatePassModal] = useState(false);
@@ -124,11 +154,39 @@ export function SettingsPage() {
     }
   }, [section]);
 
-  // Trakt states
+  // Trakt / Simkl states
   const [traktClientIdInput, setTraktClientIdInput] = useState(traktSettings?.clientId || "");
   const [traktTokenInput, setTraktTokenInput] = useState(traktSettings?.accessToken || "");
   const [savedTrakt, setSavedTrakt] = useState(false);
   const [refreshingTrakt, setRefreshingTrakt] = useState(false);
+
+  // Simkl Device PIN state
+  const [simklPinState, setSimklPinState] = useState<SimklPinResponse | null>(null);
+  const [isPinRequesting, setIsPinRequesting] = useState(false);
+  const pinPollIntervalRef = useRef<any>(null);
+
+  // Easynews states
+  const [easynewsUsername, setEasynewsUsername] = useState(easynewsConfig?.username || "");
+  const [easynewsPassword, setEasynewsPassword] = useState(easynewsConfig?.password || "");
+  const [easynewsPort, setEasynewsPort] = useState(easynewsConfig?.port || 443);
+  const [easynewsEnabled, setEasynewsEnabled] = useState(easynewsConfig?.enabled ?? false);
+  const [testingEasynews, setTestingEasynews] = useState(false);
+  const [easynewsTestResult, setEasynewsTestResult] = useState<{ ok: boolean; message: string } | null>(null);
+  const [savedEasynews, setSavedEasynews] = useState(false);
+
+  // Debrid states
+  const [realDebridKey, setRealDebridKey] = useState(debridConfig?.realDebridApiKey || "");
+  const [premiumizeKey, setPremiumizeKey] = useState(debridConfig?.premiumizeApiKey || "");
+  const [offcloudKey, setOffcloudKey] = useState(debridConfig?.offcloudApiKey || "");
+  const [testingDebrid, setTestingDebrid] = useState<string | null>(null);
+  const [debridTestResult, setDebridTestResult] = useState<{ provider: string; ok: boolean; message: string } | null>(null);
+  const [savedDebrid, setSavedDebrid] = useState(false);
+
+  useEffect(() => {
+    return () => {
+      if (pinPollIntervalRef.current) clearInterval(pinPollIntervalRef.current);
+    };
+  }, []);
 
 
   // Telegram Drive WebDAV modal states
@@ -368,6 +426,123 @@ export function SettingsPage() {
       useToastStore.getState().addToast("Discovery shelves updated!", "success");
     } else {
       useToastStore.getState().addToast("Failed to refresh discovery shelves. Check your API Client ID.", "error");
+    }
+  };
+
+  const handleStartSimklPin = async () => {
+    setIsPinRequesting(true);
+    try {
+      const pin = await getSimklPin(traktClientIdInput);
+      setSimklPinState(pin);
+      if (pinPollIntervalRef.current) clearInterval(pinPollIntervalRef.current);
+
+      const pollInterval = Math.max(pin.interval || 5, 3) * 1000;
+      pinPollIntervalRef.current = setInterval(async () => {
+        try {
+          const res = await pollSimklPin(pin.user_code, traktClientIdInput);
+          if (res.result === "OK" && res.access_token) {
+            if (pinPollIntervalRef.current) {
+              clearInterval(pinPollIntervalRef.current);
+              pinPollIntervalRef.current = null;
+            }
+            setSimklPinState(null);
+            setTraktTokenInput(res.access_token);
+            const cid = traktClientIdInput.trim() || DEFAULT_SIMKL_CLIENT_ID;
+            setTraktClientIdInput(cid);
+            setTraktSettings({
+              clientId: cid,
+              accessToken: res.access_token,
+              enabled: true,
+              scrobbleEnabled: true,
+              discoveryShelvesEnabled: true,
+            });
+            useToastStore.getState().addToast("Simkl connected successfully! Scrobbling is now enabled.", "success");
+            await refreshSimklDiscovery(true);
+          }
+        } catch {
+          // ignore error while polling
+        }
+      }, pollInterval);
+    } catch (e: any) {
+      useToastStore.getState().addToast(`Failed to generate Simkl PIN: ${e?.message || e}`, "error");
+    } finally {
+      setIsPinRequesting(false);
+    }
+  };
+
+  const handleCancelSimklPin = () => {
+    if (pinPollIntervalRef.current) {
+      clearInterval(pinPollIntervalRef.current);
+      pinPollIntervalRef.current = null;
+    }
+    setSimklPinState(null);
+  };
+
+  const handleSaveEasynews = () => {
+    setEasynewsConfig({
+      username: easynewsUsername.trim(),
+      password: easynewsPassword.trim(),
+      port: Number(easynewsPort) || 443,
+      enabled: easynewsEnabled,
+    });
+    setSavedEasynews(true);
+    setTimeout(() => setSavedEasynews(false), 2000);
+    useToastStore.getState().addToast("Easynews settings saved", "success");
+  };
+
+  const handleTestEasynews = async () => {
+    setTestingEasynews(true);
+    setEasynewsTestResult(null);
+    try {
+      const res = await testEasynewsConnection(
+        easynewsUsername.trim(),
+        easynewsPassword.trim(),
+        Number(easynewsPort) || 443
+      );
+      setEasynewsTestResult(res);
+    } catch (e: any) {
+      setEasynewsTestResult({ ok: false, message: `Connection error: ${e?.message || e}` });
+    } finally {
+      setTestingEasynews(false);
+    }
+  };
+
+  const handleSaveDebrid = () => {
+    setDebridConfig({
+      realDebridApiKey: realDebridKey.trim(),
+      premiumizeApiKey: premiumizeKey.trim(),
+      offcloudApiKey: offcloudKey.trim(),
+    });
+    setSavedDebrid(true);
+    setTimeout(() => setSavedDebrid(false), 2000);
+    useToastStore.getState().addToast("Debrid & Resolver settings saved", "success");
+  };
+
+  const handleTestDebrid = async (provider: "realdebrid" | "premiumize" | "offcloud") => {
+    setTestingDebrid(provider);
+    setDebridTestResult(null);
+    try {
+      let res = { ok: false, message: "" };
+      let name = "";
+      if (provider === "realdebrid") {
+        name = "Real-Debrid";
+        res = await testRealDebridKey(realDebridKey.trim());
+      } else if (provider === "premiumize") {
+        name = "Premiumize.me";
+        res = await testPremiumizeKey(premiumizeKey.trim());
+      } else if (provider === "offcloud") {
+        name = "Offcloud";
+        res = await testOffcloudKey(offcloudKey.trim());
+      }
+      setDebridTestResult({
+        provider,
+        ok: res.ok,
+        message: res.message || (res.ok ? `Successfully connected to ${name}!` : `Failed to authenticate with ${name}. Check your API token.`),
+      });
+    } catch (e: any) {
+      setDebridTestResult({ provider, ok: false, message: `Error: ${e?.message || e}` });
+    } finally {
+      setTestingDebrid(null);
     }
   };
 
@@ -627,6 +802,14 @@ export function SettingsPage() {
             <Play size={16} /> Playback
           </button>
           <button
+            onClick={() => setSection("rclone")}
+            className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg font-body text-sm transition-colors ${
+              section === "rclone" ? "bg-panel text-accent font-semibold" : "text-subtle hover:text-text"
+            }`}
+          >
+            <HardDrive size={16} /> Rclone &amp; Streaming
+          </button>
+          <button
             onClick={() => setSection("adult")}
             className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg font-body text-sm transition-colors ${
               section === "adult" ? "bg-panel text-accent font-semibold" : "text-subtle hover:text-text"
@@ -673,6 +856,14 @@ export function SettingsPage() {
             }`}
           >
             <Cast size={16} /> Cast, DLNA &amp; Remote
+          </button>
+          <button
+            onClick={() => setSection("debrid")}
+            className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg font-body text-sm transition-colors ${
+              section === "debrid" ? "bg-panel text-accent font-semibold" : "text-subtle hover:text-text"
+            }`}
+          >
+            <Globe size={16} /> Easynews &amp; Debrid
           </button>
         </nav>
 
@@ -1167,6 +1358,213 @@ export function SettingsPage() {
                   uses it for single-audio files and hands anything with multiple audio tracks
                   to VLC, so the track menu is always available when it is needed.
                 </p>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Rclone & Streaming Cache */}
+        {section === "rclone" && (
+          <div className="max-w-xl space-y-6">
+            <div>
+              <h2 className="font-display text-3xl text-bright tracking-wide">RCLONE &amp; STREAMING CACHE</h2>
+              <p className="text-subtle font-body text-sm mt-1">
+                Configure directory caching, chunk sizes, and rate limiting to prevent API bans on strict cloud remotes (like OpenDrive).
+              </p>
+            </div>
+
+            {/* Provider Guidelines / IP Blacklist Notice */}
+            <div className="bg-panel border border-border/80 rounded-xl p-4 space-y-2">
+              <div className="flex items-center gap-2 text-accent font-heading font-semibold text-sm">
+                <Shield size={16} /> OpenDrive &amp; Strict Provider Protection
+              </div>
+              <p className="text-xs text-subtle leading-relaxed">
+                Cloud providers like OpenDrive enforce aggressive API rate limits. Rapid burst requests during directory traversal or stream start can result in temporary IP blacklists.
+              </p>
+              <ul className="text-xs text-text/80 space-y-1 list-disc list-inside">
+                <li><strong className="text-white">Long Directory Cache (72h):</strong> Caches folder structures for days so seeking, browsing, and replaying files make zero API requests.</li>
+                <li><strong className="text-white">VFS Cache (Full):</strong> Writes downloaded stream chunks directly to disk for instantaneous seeking and replay.</li>
+                <li><strong className="text-white">Rate Limiting (4 req/s):</strong> Enforces a strict transaction speed limit across all listing, streaming, and scanning commands.</li>
+                <li><strong className="text-white">Avoid Full Rescans:</strong> Once media is scanned, it is cached permanently in your local database. Use Cloud Explorer folder matching for new content.</li>
+              </ul>
+            </div>
+
+            <div className="space-y-4">
+              {/* Rate Limiting */}
+              <div className="grid grid-cols-2 gap-4">
+                <div>
+                  <label className="text-sm font-heading font-medium text-white mb-1.5 block">
+                    Transaction Limit (--tpslimit)
+                  </label>
+                  <input
+                    type="number"
+                    min="1"
+                    max="20"
+                    step="0.5"
+                    value={localRclone.tpsLimit}
+                    onChange={(e) =>
+                      setLocalRclone({
+                        ...localRclone,
+                        tpsLimit: Math.max(0.5, parseFloat(e.target.value) || 4),
+                      })
+                    }
+                    className="input-field text-sm font-mono w-full"
+                  />
+                  <p className="text-xs text-subtle mt-1">
+                    Max transactions/sec sent to cloud remotes (recommended: 2 - 4).
+                  </p>
+                </div>
+
+                <div>
+                  <label className="text-sm font-heading font-medium text-white mb-1.5 block">
+                    Burst Transactions (--tpslimit-burst)
+                  </label>
+                  <input
+                    type="number"
+                    min="1"
+                    max="10"
+                    value={localRclone.tpsLimitBurst}
+                    onChange={(e) =>
+                      setLocalRclone({
+                        ...localRclone,
+                        tpsLimitBurst: Math.max(1, parseInt(e.target.value) || 2),
+                      })
+                    }
+                    className="input-field text-sm font-mono w-full"
+                  />
+                  <p className="text-xs text-subtle mt-1">
+                    Permitted burst size for initial connections (recommended: 2).
+                  </p>
+                </div>
+              </div>
+
+              {/* Dir Cache Time */}
+              <div>
+                <label className="text-sm font-heading font-medium text-white mb-1.5 block">
+                  Directory Cache Duration (--dir-cache-time)
+                </label>
+                <select
+                  value={localRclone.dirCacheTime}
+                  onChange={(e) => setLocalRclone({ ...localRclone, dirCacheTime: e.target.value })}
+                  className="input-field text-sm w-full"
+                >
+                  <option value="24h">24h (1 Day)</option>
+                  <option value="72h">72h (3 Days — Recommended)</option>
+                  <option value="168h">168h (1 Week)</option>
+                  <option value="720h">720h (1 Month)</option>
+                </select>
+                <p className="text-xs text-subtle mt-1">
+                  How long rclone keeps remote directory structures cached in memory.
+                </p>
+              </div>
+
+              {/* VFS Cache Mode */}
+              <div>
+                <label className="text-sm font-heading font-medium text-white mb-1.5 block">
+                  VFS Cache Mode (--vfs-cache-mode)
+                </label>
+                <select
+                  value={localRclone.vfsCacheMode}
+                  onChange={(e) => setLocalRclone({ ...localRclone, vfsCacheMode: e.target.value })}
+                  className="input-field text-sm w-full"
+                >
+                  <option value="full">full (Full disk caching — Recommended for seeking &amp; stability)</option>
+                  <option value="writes">writes (Cache writes only)</option>
+                  <option value="minimal">minimal (Minimal memory buffer)</option>
+                  <option value="off">off (No VFS caching)</option>
+                </select>
+                <p className="text-xs text-subtle mt-1">
+                  Caching media segments locally on disk eliminates repeat cloud reads during seeking.
+                </p>
+              </div>
+
+              {/* Chunk Sizes */}
+              <div className="grid grid-cols-2 gap-4">
+                <div>
+                  <label className="text-sm font-heading font-medium text-white mb-1.5 block">
+                    Read Chunk Size (--vfs-read-chunk-size)
+                  </label>
+                  <select
+                    value={localRclone.vfsReadChunkSize}
+                    onChange={(e) => setLocalRclone({ ...localRclone, vfsReadChunkSize: e.target.value })}
+                    className="input-field text-sm w-full font-mono"
+                  >
+                    <option value="8M">8M</option>
+                    <option value="16M">16M (Recommended)</option>
+                    <option value="32M">32M</option>
+                    <option value="64M">64M</option>
+                  </select>
+                  <p className="text-xs text-subtle mt-1">
+                    Initial chunk size downloaded at playback start.
+                  </p>
+                </div>
+
+                <div>
+                  <label className="text-sm font-heading font-medium text-white mb-1.5 block">
+                    Chunk Size Limit (--vfs-read-chunk-size-limit)
+                  </label>
+                  <select
+                    value={localRclone.vfsReadChunkSizeLimit}
+                    onChange={(e) => setLocalRclone({ ...localRclone, vfsReadChunkSizeLimit: e.target.value })}
+                    className="input-field text-sm w-full font-mono"
+                  >
+                    <option value="32M">32M</option>
+                    <option value="64M">64M (Recommended)</option>
+                    <option value="128M">128M</option>
+                    <option value="256M">256M</option>
+                    <option value="off">off (Unlimited doubling)</option>
+                  </select>
+                  <p className="text-xs text-subtle mt-1">
+                    Maximum chunk size doubling during continuous playback.
+                  </p>
+                </div>
+              </div>
+
+              {/* Rescan Safeguards */}
+              <div className="bg-panel border border-border rounded-xl p-4 flex items-center justify-between">
+                <div className="pr-4">
+                  <p className="font-heading font-semibold text-white text-sm">
+                    Automatic Full Library Rescan on Startup
+                  </p>
+                  <p className="text-subtle font-body text-xs mt-1">
+                    Keep this OFF when using cloud remotes like OpenDrive. When disabled, RcloneFlix loads your media instantaneously from your local database without triggering cloud API limits.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setLocalRclone({
+                      ...localRclone,
+                      autoScanOnStartup: !localRclone.autoScanOnStartup,
+                    })
+                  }
+                  className={`w-12 h-6 flex items-center rounded-full p-1 transition-colors duration-200 shrink-0 ${
+                    localRclone.autoScanOnStartup ? "bg-accent" : "bg-border"
+                  }`}
+                >
+                  <div
+                    className={`bg-white w-4 h-4 rounded-full shadow-md transform transition-transform duration-200 ${
+                      localRclone.autoScanOnStartup ? "translate-x-6" : "translate-x-0"
+                    }`}
+                  />
+                </button>
+              </div>
+
+              {/* Action buttons */}
+              <div className="flex items-center gap-3 pt-2">
+                <button
+                  onClick={handleSaveRcloneSettings}
+                  className="btn-primary text-xs py-2 px-5 flex items-center gap-1.5"
+                >
+                  {savedRclone ? <Check size={16} /> : <Save size={16} />}
+                  {savedRclone ? "Settings Saved!" : "Save Rclone Settings"}
+                </button>
+                <button
+                  onClick={() => setLocalRclone(defaultRcloneSettings)}
+                  className="btn-secondary text-xs py-2 px-4 flex items-center gap-1.5"
+                >
+                  <RefreshCw size={14} /> Reset Defaults
+                </button>
               </div>
             </div>
           </div>
@@ -1818,9 +2216,118 @@ export function SettingsPage() {
 
             {traktSettings?.enabled && (
               <div className="space-y-6">
-                {/* Credentials */}
+                {/* Simkl Fast Connect Box */}
                 <div className="p-5 rounded-xl bg-panel border border-border space-y-4">
-                  <h4 className="text-sm font-body font-semibold text-bright">API Credentials</h4>
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <h4 className="text-sm font-body font-semibold text-bright">Simkl Fast Connect</h4>
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-accent/20 text-accent font-mono font-medium">1-Click PIN Auth</span>
+                      </div>
+                      <p className="text-xs text-subtle font-body mt-0.5">
+                        Authorize scrobbling and cloud discovery in seconds. Requires a free Simkl App Client ID from{" "}
+                        <a
+                          href="https://simkl.com/apps/"
+                          target="_blank"
+                          rel="noreferrer"
+                          className="text-accent hover:underline font-medium"
+                        >
+                          simkl.com/apps
+                        </a>.
+                      </p>
+                    </div>
+
+                    {!simklPinState && (
+                      <button
+                        type="button"
+                        onClick={handleStartSimklPin}
+                        disabled={isPinRequesting}
+                        className="btn-accent text-xs py-1.5 px-3 flex items-center gap-1.5 shrink-0"
+                      >
+                        {isPinRequesting ? <Loader2 size={13} className="animate-spin" /> : <Key size={13} />}
+                        <span>{isPinRequesting ? "Connecting…" : "Get Simkl PIN"}</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {!traktClientIdInput.trim() && !simklPinState && (
+                    <div className="p-3 rounded-lg bg-surface/60 border border-accent/20 space-y-2">
+                      <label className="block text-[11px] font-medium text-text">
+                        Enter your Simkl App Client ID to begin PIN authorization:
+                      </label>
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="text"
+                          value={traktClientIdInput}
+                          onChange={(e) => setTraktClientIdInput(e.target.value)}
+                          placeholder="Paste Client ID from simkl.com/apps..."
+                          className="input-field flex-1 text-xs font-mono"
+                        />
+                        <button
+                          type="button"
+                          onClick={handleStartSimklPin}
+                          disabled={isPinRequesting || !traktClientIdInput.trim()}
+                          className="btn-primary text-xs py-1.5 px-3 shrink-0 disabled:opacity-50"
+                        >
+                          Continue
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {simklPinState && (
+                    <div className="p-4 rounded-lg bg-black/40 border border-accent/40 space-y-3 font-body">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs text-text font-medium">1. Open Simkl Authorization:</span>
+                        <a
+                          href={simklPinState.verification_url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="text-xs text-accent hover:underline flex items-center gap-1 font-medium"
+                        >
+                          <span>{simklPinState.verification_url}</span>
+                          <ExternalLink size={12} />
+                        </a>
+                      </div>
+                      <div className="flex items-center justify-between bg-surface/80 p-3 rounded border border-border">
+                        <span className="text-xs text-subtle">2. Enter this code on Simkl:</span>
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono text-xl font-bold text-accent tracking-widest px-3 py-1 rounded bg-black/60 border border-accent/30">
+                            {simklPinState.user_code}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              navigator.clipboard.writeText(simklPinState.user_code);
+                              useToastStore.getState().addToast("Code copied to clipboard!", "success");
+                            }}
+                            className="btn-secondary text-xs py-1.5 px-2.5 flex items-center gap-1"
+                          >
+                            <Copy size={12} />
+                            <span>Copy</span>
+                          </button>
+                        </div>
+                      </div>
+                      <div className="flex items-center justify-between pt-1">
+                        <div className="flex items-center gap-2 text-xs text-subtle">
+                          <Loader2 size={13} className="animate-spin text-accent" />
+                          <span>Waiting for authorization on Simkl…</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={handleCancelSimklPin}
+                          className="btn-secondary text-xs py-1 px-2.5 text-subtle hover:text-white"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Manual Credentials */}
+                <div className="p-5 rounded-xl bg-panel border border-border space-y-4">
+                  <h4 className="text-sm font-body font-semibold text-bright">Manual API Credentials</h4>
                   <div>
                     <label className="block text-xs font-body text-subtle mb-1.5">
                       Client ID (Simkl or Trakt)
@@ -2418,6 +2925,287 @@ export function SettingsPage() {
                   Tailscale CLI is not detected on this system. Install Tailscale to enable zero-configuration HTTPS tunnels for WebDAV.
                 </div>
               )}
+            </div>
+          </div>
+        )}
+
+        {/* Easynews & Debrid Resolvers */}
+        {section === "debrid" && (
+          <div className="max-w-2xl space-y-6">
+            <div>
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-lg bg-accent/15 border border-accent/30 flex items-center justify-center text-accent">
+                  <Globe size={18} />
+                </div>
+                <h2 className="font-display text-3xl text-bright tracking-wide">EASYNEWS &amp; DEBRID RESOLVERS</h2>
+              </div>
+              <p className="text-subtle font-body text-sm mt-1">
+                Configure Usenet multi-search credentials and cyberlocker debrid unrestrict resolvers (Real-Debrid, Premiumize, Offcloud) to seamlessly play and save web streams.
+              </p>
+            </div>
+
+            {/* Easynews Card */}
+            <div className="bg-panel border border-border rounded-xl p-5 space-y-5">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h3 className="font-heading font-semibold text-white text-sm flex items-center gap-2">
+                    <Cloud size={16} className="text-accent" />
+                    <span>Easynews Global Multi-Search</span>
+                  </h3>
+                  <p className="text-xs text-subtle font-body mt-0.5">
+                    Search millions of Usenet video, audio, book, and archive releases directly from RcloneFlix.
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setEasynewsEnabled(!easynewsEnabled)}
+                  className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
+                    easynewsEnabled ? "bg-accent" : "bg-white/10"
+                  }`}
+                >
+                  <span
+                    className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
+                      easynewsEnabled ? "translate-x-5 bg-void" : "translate-x-0"
+                    }`}
+                  />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 border-t border-border/80 pt-4 font-body">
+                <div>
+                  <label className="block text-xs font-medium text-white mb-1.5">Easynews Username</label>
+                  <input
+                    type="text"
+                    value={easynewsUsername}
+                    onChange={(e) => setEasynewsUsername(e.target.value)}
+                    placeholder="e.g. your_easynews_login"
+                    className="input-field w-full text-xs font-mono"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-white mb-1.5">Easynews Password</label>
+                  <input
+                    type="password"
+                    value={easynewsPassword}
+                    onChange={(e) => setEasynewsPassword(e.target.value)}
+                    placeholder="Account password"
+                    className="input-field w-full text-xs font-mono"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-white mb-1.5">SSL Port</label>
+                  <select
+                    value={easynewsPort}
+                    onChange={(e) => setEasynewsPort(Number(e.target.value))}
+                    className="input-field w-full text-xs font-mono"
+                  >
+                    <option value={443}>443 (Standard HTTPS)</option>
+                    <option value={444}>444 (Alternative SSL)</option>
+                  </select>
+                </div>
+
+                <div className="flex flex-col justify-end">
+                  <div className="p-2.5 rounded-lg bg-surface/50 border border-border/60 text-[11px] text-subtle">
+                    Searches: <span className="text-white font-medium">Video, Audio, Books/PDFs, Archives</span>. DirectPlay actions enabled on all results.
+                  </div>
+                </div>
+              </div>
+
+              {easynewsTestResult && (
+                <div
+                  className={`p-3 rounded-xl border flex items-start gap-2.5 text-xs font-body ${
+                    easynewsTestResult.ok
+                      ? "bg-emerald-950/40 border-emerald-800/40 text-emerald-200"
+                      : "bg-red-950/40 border-red-800/40 text-red-200"
+                  }`}
+                >
+                  {easynewsTestResult.ok ? (
+                    <Check size={15} className="text-emerald-400 shrink-0 mt-0.5" />
+                  ) : (
+                    <AlertCircle size={15} className="text-red-400 shrink-0 mt-0.5" />
+                  )}
+                  <span>{easynewsTestResult.message}</span>
+                </div>
+              )}
+
+              <div className="flex items-center gap-3 pt-1">
+                <button
+                  type="button"
+                  onClick={handleSaveEasynews}
+                  className="btn-accent text-xs py-2 px-4 flex items-center gap-1.5"
+                >
+                  {savedEasynews ? <Check size={14} /> : <Save size={14} />}
+                  <span>{savedEasynews ? "Saved" : "Save Easynews"}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleTestEasynews}
+                  disabled={testingEasynews || !easynewsUsername.trim() || !easynewsPassword.trim()}
+                  className="btn-secondary text-xs py-2 px-4 flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  {testingEasynews ? (
+                    <Loader2 size={14} className="animate-spin text-accent" />
+                  ) : (
+                    <RefreshCw size={14} />
+                  )}
+                  <span>{testingEasynews ? "Verifying…" : "Test Connection"}</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Debrid Resolvers Card */}
+            <div className="bg-panel border border-border rounded-xl p-5 space-y-5">
+              <div>
+                <h3 className="font-heading font-semibold text-white text-sm flex items-center gap-2">
+                  <Zap size={16} className="text-accent" />
+                  <span>Debrid Unrestrict Resolvers (DirectPlay Link Resolver)</span>
+                </h3>
+                <p className="text-xs text-subtle font-body mt-0.5">
+                  Paste Rapidgator, Gofile, Pixeldrain, 1fichier, Turbobit, Scribd, or torrent magnet links into DirectPlay. RcloneFlix will automatically resolve and stream them high-speed via your debrid account.
+                </p>
+              </div>
+
+              <div className="space-y-4 border-t border-border/80 pt-4 font-body text-xs">
+                {/* Real-Debrid */}
+                <div className="p-3.5 rounded-lg bg-surface/50 border border-border/70 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="font-medium text-white flex items-center gap-1.5">
+                      <span className="text-accent font-mono">⚡</span> Real-Debrid API Token
+                    </span>
+                    <a
+                      href="https://real-debrid.com/apitoken"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-[11px] text-accent hover:underline flex items-center gap-1"
+                    >
+                      <span>Get API Token</span>
+                      <ExternalLink size={10} />
+                    </a>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="password"
+                      value={realDebridKey}
+                      onChange={(e) => setRealDebridKey(e.target.value)}
+                      placeholder="Paste your Real-Debrid API token"
+                      className="input-field flex-1 text-xs font-mono"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => handleTestDebrid("realdebrid")}
+                      disabled={testingDebrid === "realdebrid" || !realDebridKey.trim()}
+                      className="btn-secondary text-xs py-2 px-3 flex items-center gap-1 shrink-0 disabled:opacity-50"
+                    >
+                      {testingDebrid === "realdebrid" ? <Loader2 size={12} className="animate-spin text-accent" /> : <RefreshCw size={12} />}
+                      <span>Test</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Premiumize.me */}
+                <div className="p-3.5 rounded-lg bg-surface/50 border border-border/70 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="font-medium text-white flex items-center gap-1.5">
+                      <span className="text-accent font-mono">⭐</span> Premiumize.me API Key
+                    </span>
+                    <a
+                      href="https://www.premiumize.me/account"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-[11px] text-accent hover:underline flex items-center gap-1"
+                    >
+                      <span>Account Settings</span>
+                      <ExternalLink size={10} />
+                    </a>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="password"
+                      value={premiumizeKey}
+                      onChange={(e) => setPremiumizeKey(e.target.value)}
+                      placeholder="Paste your Premiumize.me API key"
+                      className="input-field flex-1 text-xs font-mono"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => handleTestDebrid("premiumize")}
+                      disabled={testingDebrid === "premiumize" || !premiumizeKey.trim()}
+                      className="btn-secondary text-xs py-2 px-3 flex items-center gap-1 shrink-0 disabled:opacity-50"
+                    >
+                      {testingDebrid === "premiumize" ? <Loader2 size={12} className="animate-spin text-accent" /> : <RefreshCw size={12} />}
+                      <span>Test</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Offcloud */}
+                <div className="p-3.5 rounded-lg bg-surface/50 border border-border/70 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="font-medium text-white flex items-center gap-1.5">
+                      <span className="text-accent font-mono">🌐</span> Offcloud API Key
+                    </span>
+                    <a
+                      href="https://offcloud.com"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-[11px] text-accent hover:underline flex items-center gap-1"
+                    >
+                      <span>offcloud.com</span>
+                      <ExternalLink size={10} />
+                    </a>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="password"
+                      value={offcloudKey}
+                      onChange={(e) => setOffcloudKey(e.target.value)}
+                      placeholder="Paste your Offcloud API key"
+                      className="input-field flex-1 text-xs font-mono"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => handleTestDebrid("offcloud")}
+                      disabled={testingDebrid === "offcloud" || !offcloudKey.trim()}
+                      className="btn-secondary text-xs py-2 px-3 flex items-center gap-1 shrink-0 disabled:opacity-50"
+                    >
+                      {testingDebrid === "offcloud" ? <Loader2 size={12} className="animate-spin text-accent" /> : <RefreshCw size={12} />}
+                      <span>Test</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {debridTestResult && (
+                <div
+                  className={`p-3 rounded-xl border flex items-start gap-2.5 text-xs font-body ${
+                    debridTestResult.ok
+                      ? "bg-emerald-950/40 border-emerald-800/40 text-emerald-200"
+                      : "bg-red-950/40 border-red-800/40 text-red-200"
+                  }`}
+                >
+                  {debridTestResult.ok ? (
+                    <Check size={15} className="text-emerald-400 shrink-0 mt-0.5" />
+                  ) : (
+                    <AlertCircle size={15} className="text-red-400 shrink-0 mt-0.5" />
+                  )}
+                  <span>{debridTestResult.message}</span>
+                </div>
+              )}
+
+              <div className="flex items-center gap-3 pt-1">
+                <button
+                  type="button"
+                  onClick={handleSaveDebrid}
+                  className="btn-accent text-xs py-2 px-4 flex items-center gap-1.5"
+                >
+                  {savedDebrid ? <Check size={14} /> : <Save size={14} />}
+                  <span>{savedDebrid ? "Saved" : "Save Debrid Resolvers"}</span>
+                </button>
+              </div>
             </div>
           </div>
         )}

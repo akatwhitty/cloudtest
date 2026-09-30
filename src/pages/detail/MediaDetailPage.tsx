@@ -1,7 +1,7 @@
 import { useState, useMemo } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { motion } from "framer-motion";
-import { ArrowLeft, Play, Star, Clock, Calendar, Tag, Wrench, Download, CheckCircle2, HardDrive, Film, Tv, Compass } from "lucide-react";
+import { ArrowLeft, Play, Star, Clock, Calendar, Tag, Wrench, Download, CheckCircle2, HardDrive, Film, Tv, Compass, Copy, Check, Info, Globe } from "lucide-react";
 import {
   useAppStore,
   isLocalItem,
@@ -12,11 +12,13 @@ import {
 } from "../../store/appStore";
 import { useToastStore } from "../../store/toastStore";
 import { FixMatchModal } from "../../components/library/FixMatchModal";
+import { EasynewsSearchModal } from "../../components/discovery/EasynewsSearchModal";
 import { AUDIO_EXTENSIONS } from "../../lib/mediaTypes";
 import { downloadSingleItem } from "../../lib/downloadManager";
 import { FavoriteButton } from "../../components/common/FavoriteButton";
 import { AddToPlaylistButton } from "../../components/playlist/AddToPlaylistButton";
 import { useArtwork } from "../../lib/artwork";
+import { extractMediaTechnicalSpecs } from "../../lib/mediaInfo";
 
 export function MediaDetailPage() {
   const location = useLocation();
@@ -27,6 +29,9 @@ export function MediaDetailPage() {
 
   // Find the canonical/merged version of this item from store
   const item = useMemo(() => {
+    if (rawItem.matchedLibraryId && mediaItems[rawItem.matchedLibraryId]) {
+      return mediaItems[rawItem.matchedLibraryId];
+    }
     if (!rawItem.id) return rawItem;
     const direct = mediaItems[rawItem.id];
     if (direct) return direct;
@@ -43,7 +48,10 @@ export function MediaDetailPage() {
   }, [rawItem, mediaItems]);
 
   const [showFixMatch, setShowFixMatch] = useState(false);
+  const [showEasynewsSearch, setShowEasynewsSearch] = useState(false);
   const [downloading, setDownloading] = useState(false);
+  const [copiedPath, setCopiedPath] = useState(false);
+  const tech = useMemo(() => extractMediaTechnicalSpecs(item), [item]);
   const isDownloaded = isLocalItem(item);
 
   // Derive progress: check direct ID first, then fallback to deduplication key
@@ -256,14 +264,24 @@ export function MediaDetailPage() {
                 : (item.libraryType === "books" ? "Read Now" : "Play")}
             </motion.button>
           ) : (
-            <button
-              onClick={() => navigate("/explorer")}
-              className="btn-primary flex items-center gap-2 px-6 py-3"
-              title="Search your cloud remotes in Cloud Explorer"
-            >
-              <Compass size={18} />
-              Find in Cloud Explorer
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                onClick={() => setShowEasynewsSearch(true)}
+                className="btn-accent flex items-center gap-2 px-6 py-3"
+                title={`Search Usenet for "${item.title}"`}
+              >
+                <Globe size={18} />
+                Search on Easynews
+              </button>
+              <button
+                onClick={() => navigate("/explorer")}
+                className="btn-secondary flex items-center gap-2 px-5 py-3"
+                title="Search your cloud remotes in Cloud Explorer"
+              >
+                <Compass size={18} />
+                Find in Cloud Explorer
+              </button>
+            </div>
           )}
 
           <FavoriteButton itemId={item.id} size="lg" showLabel />
@@ -297,6 +315,29 @@ export function MediaDetailPage() {
                 <Wrench size={16} />
                 Fix Match
               </button>
+
+              {(item.libraryType === "tv" || item.showTitle || item.showId) && (
+                <button
+                  onClick={() => {
+                    const targetId = item.showId || item.showTitle || item.title;
+                    navigate(`/tv/show/${encodeURIComponent(targetId)}`);
+                  }}
+                  className="btn-secondary flex items-center gap-2 px-4 py-3 text-accent border-accent/30 hover:border-accent"
+                  title="View full series episode list and seasons"
+                >
+                  <Tv size={16} />
+                  <span>Series Episodes</span>
+                </button>
+              )}
+
+              <button
+                onClick={() => setShowEasynewsSearch(true)}
+                className="btn-secondary flex items-center gap-2 px-4 py-3 text-subtle hover:text-white"
+                title="Search Easynews Usenet for alternative releases or extras"
+              >
+                <Globe size={16} />
+                Search Easynews
+              </button>
             </>
           )}
         </div>
@@ -311,28 +352,87 @@ export function MediaDetailPage() {
           </div>
         )}
 
-        {/* File info */}
+        {/* File & Technical Media Info */}
         {item.remotePath ? (
-          <div className="bg-panel border border-border rounded-xl p-4">
-            <h3 className="text-text font-body font-semibold text-xs uppercase tracking-wider mb-3">File Info</h3>
-            <div className="space-y-2">
-              <div className="flex gap-3">
-                <span className="text-subtle font-body text-xs w-24 flex-shrink-0">Filename</span>
-                <span className="text-text font-mono text-xs truncate">{item.filename}</span>
+          <div className="bg-panel border border-border rounded-xl p-5 space-y-3">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Info size={14} className="text-accent" />
+                <h3 className="text-text font-body font-semibold text-xs uppercase tracking-wider">Media & File Specs</h3>
               </div>
-              <div className="flex gap-3">
-                <span className="text-subtle font-body text-xs w-24 flex-shrink-0">Path</span>
-                <span className="text-text font-mono text-xs truncate">{item.remotePath}</span>
-              </div>
+              {tech.container && (
+                <span className="px-2 py-0.5 rounded bg-surface border border-border text-[10px] font-mono uppercase text-accent font-semibold">
+                  {tech.container}
+                </span>
+              )}
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2.5">
+              {tech.resolution && (
+                <div className="p-2.5 rounded-lg bg-surface/60 border border-border/40">
+                  <span className="text-subtle/70 block text-[10px] uppercase font-mono">Resolution</span>
+                  <span className="text-accent font-mono font-semibold text-xs">{tech.resolution}</span>
+                </div>
+              )}
+              {tech.videoCodec && (
+                <div className="p-2.5 rounded-lg bg-surface/60 border border-border/40">
+                  <span className="text-subtle/70 block text-[10px] uppercase font-mono">Video Codec</span>
+                  <span className="text-text font-mono text-xs font-medium">{tech.videoCodec}</span>
+                </div>
+              )}
+              {tech.audioCodec && (
+                <div className="p-2.5 rounded-lg bg-surface/60 border border-border/40">
+                  <span className="text-subtle/70 block text-[10px] uppercase font-mono">Audio Codec</span>
+                  <span className="text-text font-mono text-xs font-medium">{tech.audioCodec}</span>
+                </div>
+              )}
+              {tech.sizeFormatted && (
+                <div className="p-2.5 rounded-lg bg-surface/60 border border-border/40">
+                  <span className="text-subtle/70 block text-[10px] uppercase font-mono">File Size</span>
+                  <span className="text-text font-mono text-xs font-medium">{tech.sizeFormatted}</span>
+                </div>
+              )}
+              {tech.durationFormatted && (
+                <div className="p-2.5 rounded-lg bg-surface/60 border border-border/40">
+                  <span className="text-subtle/70 block text-[10px] uppercase font-mono">Duration</span>
+                  <span className="text-text font-mono text-xs font-medium">{tech.durationFormatted}</span>
+                </div>
+              )}
               {item.metadataSource && (
-                <div className="flex gap-3">
-                  <span className="text-subtle font-body text-xs w-24 flex-shrink-0">Metadata</span>
-                  <span className="text-text font-body text-xs capitalize">
-                    {item.metadataSource} · {item.metadataConfidence ?? "unknown"} confidence
+                <div className="p-2.5 rounded-lg bg-surface/60 border border-border/40">
+                  <span className="text-subtle/70 block text-[10px] uppercase font-mono">Metadata Match</span>
+                  <span className="text-text uppercase font-mono text-[10px] font-semibold">
+                    {item.metadataSource} ({item.metadataConfidence ?? "auto"})
                   </span>
                 </div>
               )}
             </div>
+
+            {/* Remote File Path with 1-click Copy */}
+            {tech.fullPath && (
+              <div className="pt-2.5 border-t border-border/40 flex items-center justify-between gap-3">
+                <div className="min-w-0 flex-1">
+                  <span className="text-subtle/70 text-[10px] uppercase font-mono block">Full Remote Path</span>
+                  <p className="text-text font-mono text-xs truncate" title={tech.fullPath}>
+                    {tech.fullPath}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard.writeText(tech.fullPath);
+                    setCopiedPath(true);
+                    useToastStore.getState().addToast("Copied file path to clipboard", "success");
+                    setTimeout(() => setCopiedPath(false), 2000);
+                  }}
+                  className="btn-secondary text-xs py-1.5 px-3 flex items-center gap-1.5 shrink-0"
+                  title="Copy full remote path"
+                >
+                  {copiedPath ? <Check size={12} className="text-emerald-400" /> : <Copy size={12} />}
+                  <span>{copiedPath ? "Copied" : "Copy Path"}</span>
+                </button>
+              </div>
+            )}
           </div>
         ) : (
           <div className="bg-panel border border-border rounded-xl p-4">
@@ -345,6 +445,12 @@ export function MediaDetailPage() {
       </div>
 
       {showFixMatch && <FixMatchModal item={item} onClose={() => setShowFixMatch(false)} />}
+
+      <EasynewsSearchModal
+        isOpen={showEasynewsSearch}
+        onClose={() => setShowEasynewsSearch(false)}
+        initialQuery={item.title || item.showTitle || ""}
+      />
     </div>
   );
 }

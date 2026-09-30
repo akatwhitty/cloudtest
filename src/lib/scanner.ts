@@ -498,6 +498,49 @@ export async function fetchCinemetaMovie(
 
 const cinemetaSeriesCache = new Map<string, any>();
 
+/** Folder-level caches guaranteeing all sibling episodes or tracks in the same directory tree share the exact same metadata match */
+export const tvFolderSeriesCache = new Map<string, Partial<MediaItem>>();
+export const musicFolderAlbumCache = new Map<string, Partial<MediaItem>>();
+export const bookFolderAlbumCache = new Map<string, Partial<MediaItem>>();
+
+export function clearFolderMetadataCaches() {
+  tvFolderSeriesCache.clear();
+  musicFolderAlbumCache.clear();
+  bookFolderAlbumCache.clear();
+}
+
+export function getTvShowFolderKey(remotePath: string): string {
+  const parts = remotePath.replace(/\\/g, "/").split("/").filter(Boolean);
+  if (parts.length <= 1) return remotePath;
+  parts.pop(); // remove filename
+  // If deepest folder is Season XX, Specials, SXX, strip it to point to show directory
+  if (parts.length > 0) {
+    const last = parts[parts.length - 1];
+    if (
+      /^(?:Season|Series|Staffel|Saison)\s*\d+$/i.test(last) ||
+      /^S\d{1,2}$/i.test(last) ||
+      /^(?:Specials?|Season\s*0)$/i.test(last)
+    ) {
+      parts.pop();
+    }
+  }
+  return parts.join("/");
+}
+
+export function getAlbumFolderKey(remotePath: string): string {
+  const parts = remotePath.replace(/\\/g, "/").split("/").filter(Boolean);
+  if (parts.length <= 1) return remotePath;
+  parts.pop(); // remove filename
+  return parts.join("/");
+}
+
+export function getBookFolderKey(remotePath: string): string {
+  const parts = remotePath.replace(/\\/g, "/").split("/").filter(Boolean);
+  if (parts.length <= 1) return remotePath;
+  parts.pop(); // remove filename
+  return parts.join("/");
+}
+
 export async function fetchCinemetaTv(
   showTitle: string,
   season: number | undefined,
@@ -1315,6 +1358,46 @@ export async function fetchThePornDbMetadata(
   return {};
 }
 
+// ─── Technical Media Specs Parser ──────────────────────────────────────────
+
+export function parseTechnicalMediaSpecs(filename: string, sizeBytes?: number) {
+  const ext = filename.split(".").pop()?.toUpperCase() || "";
+  const fn = filename.toLowerCase();
+
+  let resolution: string | undefined;
+  if (/\b(2160p|4k|uhd)\b/i.test(fn)) resolution = "4K";
+  else if (/\b(1080p|1080i|fhd)\b/i.test(fn)) resolution = "1080p";
+  else if (/\b(720p|hd)\b/i.test(fn)) resolution = "720p";
+  else if (/\b(480p|576p|sd)\b/i.test(fn)) resolution = "480p";
+
+  let videoCodec: string | undefined;
+  if (/\b(x265|h265|hevc)\b/i.test(fn)) videoCodec = "HEVC";
+  else if (/\b(x264|h264|avc)\b/i.test(fn)) videoCodec = "H.264";
+  else if (/\b(av1)\b/i.test(fn)) videoCodec = "AV1";
+  else if (/\b(vp9)\b/i.test(fn)) videoCodec = "VP9";
+  else if (/\b(xvid|divx)\b/i.test(fn)) videoCodec = "XviD";
+
+  let audioCodec: string | undefined;
+  if (/\b(ddp\+?5\.1|eac3)\b/i.test(fn)) audioCodec = "DDP 5.1";
+  else if (/\b(dd5\.1|ac3)\b/i.test(fn)) audioCodec = "DD 5.1";
+  else if (/\b(dts-hd\s*ma|dts-hd)\b/i.test(fn)) audioCodec = "DTS-HD";
+  else if (/\b(truehd)\b/i.test(fn)) audioCodec = "TrueHD";
+  else if (/\b(atmos)\b/i.test(fn)) audioCodec = "Atmos";
+  else if (/\b(dts)\b/i.test(fn)) audioCodec = "DTS";
+  else if (/\b(flac)\b/i.test(fn)) audioCodec = "FLAC";
+  else if (/\b(aac)\b/i.test(fn)) audioCodec = "AAC";
+  else if (/\b(mp3)\b/i.test(fn)) audioCodec = "MP3";
+  else if (/\b(opus)\b/i.test(fn)) audioCodec = "Opus";
+
+  return {
+    container: ext,
+    resolution,
+    videoCodec,
+    audioCodec,
+    sizeBytes: sizeBytes && sizeBytes > 0 ? sizeBytes : undefined,
+  };
+}
+
 // ─── Single File Processor (Fail-Safe) ───────────────────────────────────────
 
 async function processSingleFile(
@@ -1334,6 +1417,8 @@ async function processSingleFile(
     id = await invoke("hash_remote_path", { remotePath: file.remote_path });
   } catch {}
 
+  const techSpecs = parseTechnicalMediaSpecs(file.filename, file.size);
+
   const baseItem: MediaItem = {
     id,
     libraryId: library.id,
@@ -1347,6 +1432,11 @@ async function processSingleFile(
     addedAt: Date.now(),
     lastScannedAt: skipMetadata ? 0 : Date.now(),
     metadataConfidence: "low",
+    sizeBytes: techSpecs.sizeBytes,
+    container: techSpecs.container,
+    videoCodec: techSpecs.videoCodec,
+    audioCodec: techSpecs.audioCodec,
+    resolution: techSpecs.resolution,
   };
 
   // Path-derived music tags are free and reliable; apply them always so the
@@ -1439,40 +1529,107 @@ async function processSingleFile(
           meta = await fetchTmdbMovie(parsed.title, parsed.year, apiKeys.tmdb);
         }
       } else if (library.type === "tv") {
-        const showQuery =
-          parsed.title && parsed.title.length > 1 && !/^[sS]\d{1,2}[eE]\d{1,2}/i.test(parsed.title)
-            ? parsed.title
-            : baseItem.showTitle || parsed.title || file.filename;
+        const showFolderKey = getTvShowFolderKey(file.remote_path);
         const seasonVal = baseItem.season ?? parsed.season;
         const episodeVal = baseItem.episode ?? parsed.episode;
+        const showQuery =
+          baseItem.showTitle ||
+          (parsed.title && !/^[sS]\d{1,2}[eE]\d{1,2}/i.test(parsed.title) && parsed.title !== file.filename
+            ? parsed.title
+            : file.filename.replace(/\.[^/.]+$/, ""));
 
-        meta = await fetchCinemetaTv(showQuery, seasonVal, episodeVal);
-        if (!meta.showPosterUrl && !meta.posterUrl && apiKeys.tmdb) {
-          meta = await fetchTmdbTv(
-            showQuery,
-            seasonVal,
-            episodeVal,
-            apiKeys.tmdb
-          );
+        let seriesMeta = tvFolderSeriesCache.get(showFolderKey);
+
+        if (!seriesMeta && showQuery) {
+          meta = await fetchCinemetaTv(showQuery, seasonVal, episodeVal);
+          if (!meta.showPosterUrl && !meta.posterUrl && apiKeys.tmdb) {
+            meta = await fetchTmdbTv(
+              showQuery,
+              seasonVal,
+              episodeVal,
+              apiKeys.tmdb
+            );
+          }
+          if (meta.showTitle || meta.metadataId) {
+            seriesMeta = {
+              showTitle: meta.showTitle || showQuery,
+              showId: meta.showId,
+              showPosterUrl: meta.showPosterUrl,
+              showBackdropUrl: meta.showBackdropUrl,
+              showOverview: meta.showOverview,
+              year: meta.year,
+              genres: meta.genres,
+              metadataId: meta.metadataId,
+              metadataSource: meta.metadataSource,
+              metadataConfidence: meta.metadataConfidence,
+            };
+            tvFolderSeriesCache.set(showFolderKey, seriesMeta);
+          }
+        } else if (seriesMeta) {
+          const query = seriesMeta.showTitle || showQuery;
+          meta = await fetchCinemetaTv(query, seasonVal, episodeVal);
+          meta = {
+            ...meta,
+            showTitle: seriesMeta.showTitle || meta.showTitle,
+            showId: seriesMeta.showId || meta.showId,
+            showPosterUrl: seriesMeta.showPosterUrl || meta.showPosterUrl,
+            showBackdropUrl: seriesMeta.showBackdropUrl || meta.showBackdropUrl,
+            showOverview: seriesMeta.showOverview || meta.showOverview,
+            genres: seriesMeta.genres || meta.genres,
+            metadataId: seriesMeta.metadataId || meta.metadataId,
+            metadataSource: seriesMeta.metadataSource || meta.metadataSource,
+            metadataConfidence: seriesMeta.metadataConfidence || meta.metadataConfidence,
+          };
+          if (!meta.posterUrl) {
+            meta.posterUrl = seriesMeta.showPosterUrl;
+          }
         }
       } else if (library.type === "music") {
-        const musicMeta = await fetchMusicMetadata(
-          baseItem.artist,
-          baseItem.album,
-          baseItem.title
-        );
-        meta = {
-          posterUrl: musicMeta.posterUrl,
-          duration: musicMeta.duration ?? baseItem.duration,
-          year: baseItem.year ?? musicMeta.year,
-          genres: musicMeta.genres,
-          metadataId: musicMeta.metadataId,
-          metadataSource: musicMeta.metadataSource,
-          metadataConfidence: musicMeta.posterUrl ? "high" : "low",
-          artist: baseItem.artist ?? musicMeta.artist,
-          album: baseItem.album ?? musicMeta.album,
-          trackNumber: baseItem.trackNumber ?? musicMeta.trackNumber,
-        };
+        const albumFolderKey = getAlbumFolderKey(file.remote_path);
+        const cachedAlbum = musicFolderAlbumCache.get(albumFolderKey);
+
+        if (cachedAlbum) {
+          meta = {
+            posterUrl: cachedAlbum.posterUrl,
+            year: baseItem.year ?? cachedAlbum.year,
+            genres: cachedAlbum.genres,
+            metadataId: cachedAlbum.metadataId,
+            metadataSource: cachedAlbum.metadataSource,
+            metadataConfidence: "high",
+            artist: baseItem.artist ?? cachedAlbum.artist,
+            album: baseItem.album ?? cachedAlbum.album,
+            trackNumber: baseItem.trackNumber,
+          };
+        } else {
+          const musicMeta = await fetchMusicMetadata(
+            baseItem.artist,
+            baseItem.album,
+            baseItem.title
+          );
+          meta = {
+            posterUrl: musicMeta.posterUrl,
+            duration: musicMeta.duration ?? baseItem.duration,
+            year: baseItem.year ?? musicMeta.year,
+            genres: musicMeta.genres,
+            metadataId: musicMeta.metadataId,
+            metadataSource: musicMeta.metadataSource,
+            metadataConfidence: musicMeta.posterUrl ? "high" : "low",
+            artist: baseItem.artist ?? musicMeta.artist,
+            album: baseItem.album ?? musicMeta.album,
+            trackNumber: baseItem.trackNumber ?? musicMeta.trackNumber,
+          };
+          if (meta.posterUrl || meta.album) {
+            musicFolderAlbumCache.set(albumFolderKey, {
+              posterUrl: meta.posterUrl,
+              year: meta.year,
+              genres: meta.genres,
+              artist: meta.artist,
+              album: meta.album,
+              metadataId: meta.metadataId,
+              metadataSource: meta.metadataSource,
+            });
+          }
+        }
       } else if (library.type === "adult" && apiKeys.theporndb) {
         meta = await fetchThePornDbMetadata(parsed.title, file.filename, apiKeys.theporndb);
       }
@@ -1480,8 +1637,41 @@ async function processSingleFile(
   }
 
   if (library.type === "books" || library.type === "audiobooks") {
+    const bookFolderKey = getBookFolderKey(file.remote_path);
+    const cachedBook = bookFolderAlbumCache.get(bookFolderKey);
     const bookInfo = extractBookInfo(file.remote_path, file.filename, library.remotePaths);
     const isMultiChapter = Boolean(bookInfo.album && bookInfo.album !== bookInfo.title);
+
+    if (cachedBook) {
+      return {
+        ...baseItem,
+        ...cachedBook,
+        title: isMultiChapter ? baseItem.title : (cachedBook.title || baseItem.title),
+        album: cachedBook.album || baseItem.album || bookInfo.album,
+        author: cachedBook.author || baseItem.author,
+        artist: cachedBook.artist || cachedBook.author || baseItem.artist,
+        year: cachedBook.year || baseItem.year,
+        posterUrl: cachedBook.posterUrl || baseItem.posterUrl,
+        overview: cachedBook.overview || baseItem.overview,
+        genres: cachedBook.genres || baseItem.genres,
+      };
+    }
+
+    if (meta.title || meta.posterUrl) {
+      bookFolderAlbumCache.set(bookFolderKey, {
+        title: meta.title,
+        album: meta.title || baseItem.album || bookInfo.album,
+        author: meta.author || baseItem.author,
+        artist: meta.artist || meta.author || baseItem.artist,
+        year: meta.year || baseItem.year,
+        posterUrl: meta.posterUrl || baseItem.posterUrl,
+        overview: meta.overview || baseItem.overview,
+        genres: meta.genres || baseItem.genres,
+        metadataId: meta.metadataId,
+        metadataSource: meta.metadataSource,
+      });
+    }
+
     return {
       ...baseItem,
       ...meta,

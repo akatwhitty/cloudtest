@@ -36,6 +36,7 @@ import {
 import { SiteDiscoveryDrawer } from "../discovery/SiteDiscoveryDrawer";
 import { AddStreamBookmarkModal } from "../library/AddStreamBookmarkModal";
 import { MediaDetailsModal } from "../library/MediaDetailsModal";
+import { EasynewsSearchModal } from "../discovery/EasynewsSearchModal";
 
 export function UniversalSearchBar() {
   const navigate = useNavigate();
@@ -52,6 +53,10 @@ export function UniversalSearchBar() {
   const [discoveryFeed, setDiscoveryFeed] = useState<SiteDiscoveryFeed | null>(null);
   const [discoveryError, setDiscoveryError] = useState<string | null>(null);
   const [lastCrawlUrl, setLastCrawlUrl] = useState<string>("");
+
+  // Easynews Search Modal state
+  const [isEasynewsOpen, setIsEasynewsOpen] = useState(false);
+  const [easynewsInitialQuery, setEasynewsInitialQuery] = useState("");
 
   // Action Card / Bookmark Modal state
   const [isActionModalOpen, setIsActionModalOpen] = useState(false);
@@ -510,14 +515,29 @@ export function UniversalSearchBar() {
                   </div>
                 )}
 
-                {/* Fallback option if nothing or minimal found */}
-                <div className="pt-2 border-t border-border/50">
+                {/* Fallback option & Easynews search */}
+                <div className="pt-2 border-t border-border/50 space-y-1">
+                  <button
+                    onMouseDown={() => {
+                      setEasynewsInitialQuery(query.trim());
+                      setIsEasynewsOpen(true);
+                      setIsFocused(false);
+                    }}
+                    className="w-full flex items-center justify-between p-2 rounded-lg text-left hover:bg-muted/40 text-subtle hover:text-bright transition-colors text-xs"
+                  >
+                    <span className="flex items-center gap-2">
+                      <Globe className="w-3.5 h-3.5 text-accent" />
+                      <span>Search Easynews Usenet for &ldquo;<strong className="text-white">{query.trim()}</strong>&rdquo;</span>
+                    </span>
+                    <ArrowRight className="w-3 h-3 text-accent" />
+                  </button>
+
                   <button
                     onMouseDown={() => handleCrawlSite("https://moviebite.org")}
                     className="w-full flex items-center justify-between p-2 rounded-lg text-left hover:bg-muted/40 text-subtle hover:text-bright transition-colors text-xs"
                   >
                     <span className="flex items-center gap-2">
-                      <Globe className="w-3.5 h-3.5 text-accent" />
+                      <Compass className="w-3.5 h-3.5 text-subtle" />
                       <span>Explore web releases on MovieBite</span>
                     </span>
                     <ArrowRight className="w-3 h-3" />
@@ -562,7 +582,22 @@ export function UniversalSearchBar() {
                   </div>
                 )}
 
-                <div className="pt-1 border-t border-border/50">
+                <div className="pt-1 border-t border-border/50 space-y-1">
+                  <button
+                    onMouseDown={() => {
+                      setEasynewsInitialQuery("");
+                      setIsEasynewsOpen(true);
+                      setIsFocused(false);
+                    }}
+                    className="w-full flex items-center justify-between p-2 rounded-lg text-left hover:bg-muted/40 text-subtle hover:text-accent transition-colors text-xs"
+                  >
+                    <span className="flex items-center gap-2">
+                      <Globe className="w-3.5 h-3.5 text-accent" />
+                      <span>Easynews Multi-Type Search (Videos, Audio, Books, Archives)</span>
+                    </span>
+                    <ArrowRight className="w-3 h-3 text-accent" />
+                  </button>
+
                   <button
                     onMouseDown={() => navigate("/directplay")}
                     className="w-full flex items-center justify-between p-2 rounded-lg text-left hover:bg-muted/40 text-subtle hover:text-accent transition-colors text-xs"
@@ -628,6 +663,13 @@ export function UniversalSearchBar() {
                 }}
               />
             )}
+
+            {/* Easynews Multi-Type Search Modal */}
+            <EasynewsSearchModal
+              isOpen={isEasynewsOpen}
+              onClose={() => setIsEasynewsOpen(false)}
+              initialQuery={easynewsInitialQuery}
+            />
           </>,
           document.body
         )}
