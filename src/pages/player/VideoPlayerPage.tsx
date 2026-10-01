@@ -93,24 +93,26 @@ function shouldForceVlc(filename?: string, streamUrl?: string, sourceUrl?: strin
     return false;
   }
 
-  // Linux WebKitGTK path (existing behavior preserved)
-  const combined = `${filename ?? ""} ${streamUrl ?? ""} ${sourceUrl ?? ""}`.toLowerCase();
-  if (
-    combined.includes(".m3u8") ||
-    combined.includes(".m3u") ||
-    combined.includes("/hls/") ||
-    combined.includes("manifest") ||
-    combined.includes("playlist") ||
-    combined.includes("googlevideo.com") ||
-    combined.includes("moviebite") ||
-    combined.includes("streamtape") ||
-    combined.includes("pornhub") ||
-    combined.includes("phncdn") ||
-    combined.includes("baddieseast") ||
-    combined.includes("vidmoly") ||
-    combined.includes("ok.ru")
-  ) {
-    return true;
+  // Linux WebKitGTK path
+  if (streamUrl) {
+    const sLower = streamUrl.toLowerCase();
+    // Do NOT force VLC on web streams or HLS manifests — hls.js handles them cleanly
+    if (
+      sLower.includes(".m3u8") ||
+      sLower.includes(".m3u") ||
+      sLower.includes("/hls/") ||
+      sLower.includes("manifest") ||
+      sLower.includes("playlist") ||
+      sLower.includes("googlevideo.com") ||
+      sLower.includes("/videoplayback") ||
+      sLower.includes("moviebite") ||
+      sLower.includes("streamtape") ||
+      sLower.includes("baddieseast") ||
+      sLower.includes("ok.ru") ||
+      sLower.includes("127.0.0.1")
+    ) {
+      return false;
+    }
   }
   if (!filename) return false;
   const lower = filename.toLowerCase();
@@ -122,9 +124,7 @@ function shouldForceVlc(filename?: string, streamUrl?: string, sourceUrl?: strin
     lower.endsWith(".m2ts") ||
     lower.endsWith(".vob") ||
     lower.endsWith(".flv") ||
-    lower.endsWith(".wmv") ||
-    lower.includes(".m3u8") ||
-    lower.includes(".m3u")
+    lower.endsWith(".wmv")
   ) {
     return true;
   }
@@ -668,6 +668,11 @@ export function VideoPlayerPage() {
     // Explorer file preview or standalone stream without a persistent library
     if (item.libraryId === "explorer" || (!libraries.some((l) => l.id === item.libraryId) && item.streamUrl)) {
       const activeStream = item.streamUrl || "";
+      if (!activeStream) {
+        setPs((s) => ({ ...s, error: "Stream URL not available for file preview", buffering: false }));
+        setLoading(false);
+        return;
+      }
       if (playback.videoEngine === "vlc" || shouldForceVlc(item.filename, activeStream)) {
         void startVlcPlayback(activeStream);
         return;
@@ -968,19 +973,6 @@ export function VideoPlayerPage() {
     if (!video) return;
     durationRef.current = video.duration;
 
-    // On Linux WebKitGTK: if videoWidth is 0 after metadata is loaded (audio-only decode bug or missing video codec),
-    // automatically fallback to native VLC
-    if (!isWindows && video.videoWidth === 0 && item?.libraryType !== "music" && item?.libraryType !== "audiobooks") {
-      console.warn("HTML5 video loaded with videoWidth=0 (audio only) — switching to native VLC");
-      if (hlsRef.current) {
-        hlsRef.current.destroy();
-        hlsRef.current = null;
-      }
-      setStreamUrl(null);
-      void startVlcPlayback();
-      return;
-    }
-
     const existing = item ? watchProgress[item.id] : undefined;
     const initialTime = resumeAt ?? existing?.position ?? 0;
     if (initialTime > 5) video.currentTime = initialTime;
@@ -1258,18 +1250,7 @@ export function VideoPlayerPage() {
           onLoadedMetadata={handleVideoLoadedMetadata}
           onTimeUpdate={handleVideoTimeUpdate}
           onWaiting={() => setPs((s) => ({ ...s, buffering: true }))}
-          onPlaying={() => {
-            setPs((s) => ({ ...s, buffering: false, playing: true }));
-            if (!isWindows && videoRef.current && videoRef.current.videoWidth === 0 && item?.libraryType !== "music" && item?.libraryType !== "audiobooks") {
-              console.warn("HTML5 video playing with videoWidth=0 (audio only) — switching to native VLC");
-              if (hlsRef.current) {
-                hlsRef.current.destroy();
-                hlsRef.current = null;
-              }
-              setStreamUrl(null);
-              void startVlcPlayback();
-            }
-          }}
+          onPlaying={() => setPs((s) => ({ ...s, buffering: false, playing: true }))}
           onPause={() => setPs((s) => ({ ...s, playing: false }))}
           onEnded={handlePlaybackEnded}
           onError={() => {

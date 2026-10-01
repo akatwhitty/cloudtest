@@ -132,6 +132,18 @@ export async function fetchWebStreamInfo(url: string): Promise<WebStreamInfo> {
     try {
       const debridStream = await resolveDebridLink(trimmed);
       if (debridStream) {
+        const fn = debridStream.filename.toLowerCase();
+        let detectedType: "video" | "audio" | "document" | "archive" | "photo" = "video";
+        if (fn.endsWith(".mp3") || fn.endsWith(".flac") || fn.endsWith(".m4a") || fn.endsWith(".m4b") || fn.endsWith(".wav") || fn.endsWith(".opus") || fn.endsWith(".ogg")) {
+          detectedType = "audio";
+        } else if (fn.endsWith(".epub") || fn.endsWith(".pdf") || fn.endsWith(".mobi") || fn.endsWith(".cbr") || fn.endsWith(".cbz") || fn.endsWith(".azw3")) {
+          detectedType = "document";
+        } else if (fn.endsWith(".zip") || fn.endsWith(".rar") || fn.endsWith(".7z") || fn.endsWith(".tar") || fn.endsWith(".gz") || fn.endsWith(".iso")) {
+          detectedType = "archive";
+        } else if (fn.endsWith(".jpg") || fn.endsWith(".jpeg") || fn.endsWith(".png") || fn.endsWith(".webp") || fn.endsWith(".gif")) {
+          detectedType = "photo";
+        }
+
         return {
           original_url: trimmed,
           direct_stream_url: debridStream.streamUrl,
@@ -139,12 +151,16 @@ export async function fetchWebStreamInfo(url: string): Promise<WebStreamInfo> {
           clean_title: debridStream.filename.replace(/\.[^/.]+$/, "").replace(/[_.]+/g, " ").trim(),
           provider: debridStream.provider,
           is_direct_media: true,
-          media_type: "video",
+          media_type: detectedType as any,
         };
       }
     } catch (e) {
       console.warn("Debrid resolution failed during fetchWebStreamInfo:", e);
     }
+  }
+
+  if (trimmed.startsWith("magnet:?")) {
+    throw new Error("Unable to resolve magnet link. Please verify your Real-Debrid, Premiumize, or Offcloud account in Settings.");
   }
 
   const info = await invoke<WebStreamInfo>("fetch_web_stream_info", { url: trimmed });

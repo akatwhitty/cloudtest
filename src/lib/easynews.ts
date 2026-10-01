@@ -38,6 +38,24 @@ async function httpFetch(url: string, init?: RequestInit): Promise<Response> {
   return await window.fetch(url, init);
 }
 
+function getFtyValues(fileType: EasynewsFileType): string[] {
+  switch (fileType) {
+    case "video":
+      return ["VIDEO"];
+    case "audio":
+      return ["AUDIO"];
+    case "document":
+      return ["DOCUMENT"];
+    case "archive":
+      return ["ARCHIVE"];
+    case "photo":
+      return ["IMAGE"];
+    case "all":
+    default:
+      return [];
+  }
+}
+
 function getFlyValue(fileType: EasynewsFileType): number {
   switch (fileType) {
     case "video":
@@ -57,11 +75,11 @@ function getFlyValue(fileType: EasynewsFileType): number {
 }
 
 function getMediaTypeFromExt(ext: string, fly: number): "video" | "audio" | "document" | "archive" | "photo" {
-  const e = ext.toLowerCase();
+  const e = ext.toLowerCase().replace(/^\./, "");
   if (["mkv", "mp4", "avi", "mov", "wmv", "m4v", "webm", "ts"].includes(e)) return "video";
-  if (["mp3", "flac", "m4a", "m4b", "aac", "ogg", "wav", "alac"].includes(e)) return "audio";
-  if (["epub", "pdf", "mobi", "cbr", "cbz", "azw3", "txt"].includes(e)) return "document";
-  if (["zip", "rar", "7z", "tar", "gz"].includes(e)) return "archive";
+  if (["mp3", "flac", "m4a", "m4b", "aac", "ogg", "wav", "alac", "opus"].includes(e)) return "audio";
+  if (["epub", "pdf", "mobi", "cbr", "cbz", "azw3", "txt", "djvu"].includes(e)) return "document";
+  if (["zip", "rar", "7z", "tar", "gz", "bz2", "xz", "iso"].includes(e)) return "archive";
   if (["jpg", "jpeg", "png", "webp", "gif", "bmp", "svg", "tiff", "avif"].includes(e)) return "photo";
   if (fly === 1) return "audio";
   if (fly === 4) return "document";
@@ -108,9 +126,25 @@ export async function searchEasynews(
   }
 
   const fly = getFlyValue(fileType);
+  const ftyValues = getFtyValues(fileType);
   const solrUrl = new URL("https://members.easynews.com/2.0/search/solr-search/advanced");
   solrUrl.searchParams.set("gps", query.trim());
-  solrUrl.searchParams.set("fly", String(fly));
+
+  // Set modern Solr 2.0 type filters (fty[]=VIDEO, AUDIO, DOCUMENT, ARCHIVE, IMAGE)
+  for (const fty of ftyValues) {
+    solrUrl.searchParams.append("fty[]", fty);
+  }
+  // Include legacy fly param for backwards-compatibility
+  if (fly > 0) {
+    solrUrl.searchParams.set("fly", String(fly));
+  }
+
+  // Server-side size cutoff so Solr returns only items within size threshold
+  if (maxSizeGb > 0) {
+    solrUrl.searchParams.set("b2", String(maxSizeGb));
+    solrUrl.searchParams.set("b2t", "22"); // 22 is Gigabytes in Easynews Solr
+  }
+
   solrUrl.searchParams.set("sbx", "1");
   solrUrl.searchParams.set("pby", String(pageSize));
   solrUrl.searchParams.set("pno", String(page));
@@ -205,6 +239,17 @@ export async function searchEasynews(
       resolution,
       codec,
     });
+  }
+
+  // Guarantee client-side ordering matches chosen sort option
+  if (sort === "dsize_asc") {
+    results.sort((a, b) => a.sizeBytes - b.sizeBytes);
+  } else if (sort === "dsize_desc") {
+    results.sort((a, b) => b.sizeBytes - a.sizeBytes);
+  } else if (sort === "dtime_desc") {
+    results.sort((a, b) => (b.postDate || 0) - (a.postDate || 0));
+  } else if (sort === "dtime_asc") {
+    results.sort((a, b) => (a.postDate || 0) - (b.postDate || 0));
   }
 
   return {

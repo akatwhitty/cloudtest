@@ -610,57 +610,94 @@ pub async fn download_web_stream(
             },
         );
 
-        let mut cmd = tokio_command(&yt_dlp);
-        cmd.args([
-            "--no-warnings",
-            "--no-playlist",
-            "-o", local_target_file.to_str().unwrap_or(""),
-        ]);
-        if is_video {
-            cmd.args([
-                "--remux-video", "mp4",
-                "--merge-output-format", "mp4",
-            ]);
-        }
+        let mut download_success = false;
+        let mut download_err: Option<String> = None;
 
-        // Add headers if needed
-        let mut referer = None;
-        if let Some(ref orig) = original_url {
-            if orig.contains("moviebite.org") {
-                referer = Some("https://moviebite.org/".to_string());
-            } else if orig.contains("dood") {
-                referer = Some(orig.clone());
-            } else if orig.contains("streamtape") {
-                referer = Some("https://streamtape.com/".to_string());
-            }
-        }
-        if let Some(ref r) = referer {
-            cmd.args(["--add-header", &format!("Referer: {}", r)]);
-        }
-        cmd.args([
-            "--add-header",
-            "User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
-        ]);
-        cmd.arg(&stream_url);
-
-        let output = cmd.output().await;
-
-        let mut download_success = match &output {
-            Ok(out) => out.status.success(),
-            Err(_) => false,
-        };
-
-        // Fallback for non-video direct HTTP binary files (archives, photos, documents)
-        if !download_success && !is_video && stream_url.starts_with("http") {
-            if let Ok(client) = reqwest::Client::builder().build() {
-                if let Ok(resp) = client.get(&stream_url).send().await {
+        if !is_video && stream_url.starts_with("http") {
+            // Direct streaming download for non-video files (books, audio, archives, photos)
+            let client = reqwest::Client::builder()
+                .danger_accept_invalid_certs(true)
+                .build()
+                .unwrap_or_default();
+            match client.get(&stream_url).send().await {
+                Ok(mut resp) => {
                     if resp.status().is_success() {
-                        if let Ok(bytes) = resp.bytes().await {
-                            if tokio::fs::write(&local_target_file, &bytes).await.is_ok() {
-                                download_success = true;
+                        match tokio::fs::File::create(&local_target_file).await {
+                            Ok(mut file) => {
+                                use tokio::io::AsyncWriteExt;
+                                let mut ok = true;
+                                while let Ok(Some(chunk)) = resp.chunk().await {
+                                    if file.write_all(&chunk).await.is_err() {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                                if ok && file.flush().await.is_ok() {
+                                    download_success = true;
+                                } else {
+                                    download_err = Some("Failed writing file chunks to disk".to_string());
+                                }
+                            }
+                            Err(e) => {
+                                download_err = Some(format!("Failed creating destination file: {}", e));
                             }
                         }
+                    } else {
+                        download_err = Some(format!("Server returned HTTP {}", resp.status()));
                     }
+                }
+                Err(e) => {
+                    download_err = Some(format!("HTTP request failed: {}", e));
+                }
+            }
+        } else {
+            let mut cmd = tokio_command(&yt_dlp);
+            cmd.args([
+                "--no-warnings",
+                "--no-playlist",
+                "-o", local_target_file.to_str().unwrap_or(""),
+            ]);
+            if is_video {
+                cmd.args([
+                    "--remux-video", "mp4",
+                    "--merge-output-format", "mp4",
+                ]);
+            }
+
+            // Add headers if needed
+            let mut referer = None;
+            if let Some(ref orig) = original_url {
+                if orig.contains("moviebite.org") {
+                    referer = Some("https://moviebite.org/".to_string());
+                } else if orig.contains("dood") {
+                    referer = Some(orig.clone());
+                } else if orig.contains("streamtape") {
+                    referer = Some("https://streamtape.com/".to_string());
+                }
+            }
+            if let Some(ref r) = referer {
+                cmd.args(["--add-header", &format!("Referer: {}", r)]);
+            }
+            cmd.args([
+                "--add-header",
+                "User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+            ]);
+            cmd.arg(&stream_url);
+
+            let output = cmd.output().await;
+
+            match output {
+                Ok(out) => {
+                    if out.status.success() {
+                        download_success = true;
+                    } else {
+                        let stderr = String::from_utf8_lossy(&out.stderr);
+                        let stdout = String::from_utf8_lossy(&out.stdout);
+                        download_err = Some(format!("Download failed: {} {}", stderr.trim(), stdout.trim()));
+                    }
+                }
+                Err(e) => {
+                    download_err = Some(format!("Failed to spawn download process: {}", e));
                 }
             }
         }
@@ -767,14 +804,7 @@ pub async fn download_web_stream(
                 }
             }
         } else {
-            let err_msg = match output {
-                Ok(out) => {
-                    let stderr = String::from_utf8_lossy(&out.stderr);
-                    let stdout = String::from_utf8_lossy(&out.stdout);
-                    format!("Download failed: {} {}", stderr.trim(), stdout.trim())
-                }
-                Err(e) => format!("Failed to spawn download process: {}", e),
-            };
+            let err_msg = download_err.unwrap_or_else(|| "Download failed: connection error or file not found".to_string());
             crate::log_error!(&app_clone, "download", "{}", err_msg);
             let _ = app_clone.emit(
                 "download-progress",

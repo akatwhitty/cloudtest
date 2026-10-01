@@ -795,43 +795,33 @@ export function CloudExplorerPage() {
           <div className="flex items-center gap-1 bg-panel border border-border rounded-xl p-0.5 text-xs text-subtle">
             <button
               type="button"
-              onClick={() => {
-                if (sortField === "name") {
-                  setSortDirection((d) => (d === "asc" ? "desc" : "asc"));
-                } else {
-                  setSortField("name");
-                  setSortDirection("asc");
-                }
-              }}
+              onClick={() => setSortField("name")}
               className={`px-2 py-1 rounded-lg transition-colors flex items-center gap-1 ${
                 sortField === "name" ? "bg-accent/15 text-accent font-semibold" : "hover:text-bright"
               }`}
               title="Sort by Name"
             >
               <span>Name</span>
-              {sortField === "name" && (
-                <span>{sortDirection === "asc" ? "↑" : "↓"}</span>
-              )}
             </button>
             <button
               type="button"
-              onClick={() => {
-                if (sortField === "size") {
-                  setSortDirection((d) => (d === "asc" ? "desc" : "asc"));
-                } else {
-                  setSortField("size");
-                  setSortDirection("desc");
-                }
-              }}
+              onClick={() => setSortField("size")}
               className={`px-2 py-1 rounded-lg transition-colors flex items-center gap-1 ${
                 sortField === "size" ? "bg-accent/15 text-accent font-semibold" : "hover:text-bright"
               }`}
               title="Sort by Size"
             >
               <span>Size</span>
-              {sortField === "size" && (
-                <span>{sortDirection === "asc" ? "↑" : "↓"}</span>
-              )}
+            </button>
+            <div className="w-[1px] h-3.5 bg-border/60 mx-0.5" />
+            <button
+              type="button"
+              onClick={() => setSortDirection((d) => (d === "asc" ? "desc" : "asc"))}
+              className="px-2 py-1 rounded-lg transition-colors flex items-center gap-1 text-accent font-medium hover:bg-accent/10"
+              title={`Sort Direction: ${sortDirection === "asc" ? "Ascending (A-Z, Small-Large)" : "Descending (Z-A, Large-Small)"}`}
+            >
+              <ArrowUpDown size={12} />
+              <span>{sortDirection === "asc" ? "Asc (↑)" : "Desc (↓)"}</span>
             </button>
           </div>
 

@@ -140,7 +140,7 @@ pub fn clean_scraped_title(raw: &str) -> (String, Option<u32>) {
     let mut title = raw.trim().to_string();
 
     // 1. Remove file extension at end first
-    let ext_re = Regex::new(r"(?i)\.(mp4|mkv|avi|webm|mov|flv|ts|m4v)$").unwrap();
+    let ext_re = Regex::new(r"(?i)\.(mp4|mkv|avi|webm|mov|flv|ts|m4v|epub|pdf|cbr|cbz|zip|rar|7z|mp3|flac|m4a|m4b|jpg|jpeg|png)$").unwrap();
     title = ext_re.replace(&title, "").to_string();
 
     // 2. Strip site watermarks like "Watch <Title> Online Free | SiteName"
@@ -238,13 +238,33 @@ fn detect_media_type(title: &str, url: &str, content_type: &str) -> String {
         return "tv".to_string();
     }
 
-    // 3. Audio / Music - strictly site-specific for iHeart & JioSaavn, or direct audio headers/extensions
+    // 3. Books / Documents
+    let book_exts = [".epub", ".pdf", ".mobi", ".azw3", ".cbr", ".cbz", ".djvu", ".txt"];
+    if book_exts.iter().any(|&e| lower_url.ends_with(e) || lower_title.ends_with(e)) {
+        return "books".to_string();
+    }
+
+    // 4. Archives
+    let archive_exts = [".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".iso"];
+    if archive_exts.iter().any(|&e| lower_url.ends_with(e) || lower_title.ends_with(e)) {
+        return "archive".to_string();
+    }
+
+    // 5. Photos / Images
+    let photo_exts = [".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".svg", ".tiff", ".avif"];
+    if photo_exts.iter().any(|&e| lower_url.ends_with(e) || lower_title.ends_with(e)) {
+        return "photos".to_string();
+    }
+
+    // 5. Audio / Music
     if lower_ct.starts_with("audio/")
         || lower_url.ends_with(".mp3")
         || lower_url.ends_with(".flac")
         || lower_url.ends_with(".m4a")
+        || lower_url.ends_with(".m4b")
         || lower_url.ends_with(".aac")
         || lower_url.ends_with(".ogg")
+        || lower_url.ends_with(".opus")
         || lower_url.ends_with(".wav")
         || lower_url.contains("iheart.com")
         || lower_url.contains("ihrhls.com")
@@ -261,6 +281,16 @@ fn detect_media_type(title: &str, url: &str, content_type: &str) -> String {
 
 fn is_direct_media_url(url: &str) -> bool {
     let clean = url.split('?').next().unwrap_or(url).to_lowercase();
+
+    // Authenticated direct download URLs from Easynews or Debrid providers
+    if (clean.contains("easynews.com/dl/") || clean.contains("easynews.com:443/dl/") || clean.contains("easynews.com:444/dl/"))
+        || clean.contains("pixeldrain.com/api/file/")
+        || clean.contains("real-debrid.com/d/")
+        || (clean.contains("premiumize.me") && (clean.contains("/transfer/") || clean.contains("/file/")))
+        || (clean.contains("offcloud.com") && clean.contains("/cloud/"))
+    {
+        return true;
+    }
 
     // Webpage URLs from video hosts / streaming portals must NOT be treated as raw media files,
     // even if the webpage URL includes a filename like "/v/123/movie.mp4"
@@ -296,6 +326,7 @@ fn is_direct_media_url(url: &str) -> bool {
         return false;
     }
 
+    // Video formats
     clean.ends_with(".mp4")
         || clean.ends_with(".mkv")
         || clean.ends_with(".webm")
@@ -305,10 +336,38 @@ fn is_direct_media_url(url: &str) -> bool {
         || clean.ends_with(".mov")
         || clean.ends_with(".flv")
         || clean.ends_with(".ts")
+        || clean.ends_with(".m2ts")
+        || clean.ends_with(".wmv")
+        || clean.ends_with(".vob")
+        || clean.ends_with(".iso")
+        // Audio formats
         || clean.ends_with(".mp3")
         || clean.ends_with(".m4a")
+        || clean.ends_with(".m4b")
         || clean.ends_with(".aac")
         || clean.ends_with(".flac")
+        || clean.ends_with(".wav")
+        || clean.ends_with(".ogg")
+        || clean.ends_with(".opus")
+        // Document / Book formats
+        || clean.ends_with(".epub")
+        || clean.ends_with(".pdf")
+        || clean.ends_with(".mobi")
+        || clean.ends_with(".cbr")
+        || clean.ends_with(".cbz")
+        || clean.ends_with(".txt")
+        // Archive formats
+        || clean.ends_with(".zip")
+        || clean.ends_with(".rar")
+        || clean.ends_with(".7z")
+        || clean.ends_with(".tar")
+        || clean.ends_with(".gz")
+        // Photo formats
+        || clean.ends_with(".jpg")
+        || clean.ends_with(".jpeg")
+        || clean.ends_with(".png")
+        || clean.ends_with(".webp")
+        || clean.ends_with(".gif")
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -963,7 +1022,12 @@ async fn extract_ok_ru(url: &str, client: &reqwest::Client, referer: Option<&str
                         if v["name"].as_str() == Some(quality) {
                             if let Some(u) = v["url"].as_str() {
                                 if !u.is_empty() {
-                                    return Some(u.to_string());
+                                    // Verify stream is alive and not IP-blocked/400 Bad Request
+                                    if let Ok(resp) = client.head(u).header("Referer", "https://ok.ru/").send().await {
+                                        if resp.status().is_success() || resp.status().as_u16() == 206 {
+                                            return Some(u.to_string());
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -974,7 +1038,11 @@ async fn extract_ok_ru(url: &str, client: &reqwest::Client, referer: Option<&str
             // 2. HLS manifest fallback
             if let Some(hls) = target["hlsManifestUrl"].as_str() {
                 if !hls.is_empty() {
-                    return Some(hls.to_string());
+                    if let Ok(resp) = client.head(hls).header("Referer", "https://ok.ru/").send().await {
+                        if resp.status().is_success() || resp.status().as_u16() == 206 {
+                            return Some(hls.to_string());
+                        }
+                    }
                 }
             }
         }
@@ -2030,6 +2098,18 @@ pub async fn fetch_web_stream_info(url: String) -> Result<WebStreamInfo, String>
         for cap in link_re.captures_iter(&body) {
             candidates.push(cap.get(1).unwrap().as_str().to_string());
         }
+
+        // Prioritize reliable cyberlockers (Vidmoly, VOE, VKSpeed, Streamtape) over IP-sensitive embeds (OK.ru)
+        candidates.sort_by_key(|c| {
+            let lower = c.to_lowercase();
+            if lower.contains("vidmoly.") { 0 }
+            else if lower.contains("voe.") || lower.contains("johnfullwonder.") { 1 }
+            else if lower.contains("streamtape.") || lower.contains("strtape.") || lower.contains("advtpe.") { 2 }
+            else if lower.contains("vkspeed.") { 3 }
+            else if lower.contains("dood.") || lower.contains("doodstream.") || lower.contains("dooood.") { 4 }
+            else if lower.contains("ok.ru/") { 5 }
+            else { 6 }
+        });
 
         for cand in candidates {
             let cand_lower = cand.to_lowercase();

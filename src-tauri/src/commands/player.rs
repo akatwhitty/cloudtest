@@ -153,10 +153,6 @@ impl VlcManager {
             serde_json::json!({ "state": "starting", "message": msg }),
         );
 
-        let rclone_settings = crate::commands::store::get_rclone_settings_sync(app);
-        let tps_limit_str = rclone_settings.clean_tps_limit().to_string();
-        let tps_burst_str = rclone_settings.clean_tps_limit_burst().to_string();
-
         let mut cmd = std_command(&rclone);
         cmd.arg("serve").arg("http");
         if let Some(cfg) = crate::commands::rclone_sync::resolve_config_arg(config_path) {
@@ -168,18 +164,8 @@ impl VlcManager {
             "--read-only",
             "--no-checksum",
             "--copy-links",
-            "--dir-cache-time",
-            rclone_settings.clean_dir_cache_time(),
-            "--vfs-read-chunk-size",
-            rclone_settings.clean_vfs_read_chunk_size(),
-            "--vfs-read-chunk-size-limit",
-            rclone_settings.clean_vfs_read_chunk_size_limit(),
-            "--vfs-cache-mode",
-            rclone_settings.clean_vfs_cache_mode(),
-            "--tpslimit",
-            &tps_limit_str,
-            "--tpslimit-burst",
-            &tps_burst_str,
+            "--allow-origin",
+            "*",
             clean_remote_root,
         ]);
         cmd.stderr(std::process::Stdio::piped());
@@ -1003,20 +989,12 @@ pub async fn download_book_to_temp(
     }
 
     let rclone = rclone_binary(&app);
-    let rclone_settings = crate::commands::store::get_rclone_settings_sync(&app);
-    let tps_limit_str = rclone_settings.clean_tps_limit().to_string();
-    let tps_burst_str = rclone_settings.clean_tps_limit_burst().to_string();
-
     let mut cmd = tokio_command(&rclone);
     cmd.arg("copyto");
     if let Some(cfg) = crate::commands::rclone_sync::resolve_config_arg(&config_path) {
         cmd.args(["--config", &cfg]);
     }
     cmd.args([
-        "--tpslimit",
-        &tps_limit_str,
-        "--tpslimit-burst",
-        &tps_burst_str,
         &remote_path,
         local_path.to_str().unwrap_or(""),
     ]);

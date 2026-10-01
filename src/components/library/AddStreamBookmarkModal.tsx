@@ -300,7 +300,20 @@ export function AddStreamBookmarkModal({
       streamLocation.endsWith(".wav") ||
       streamInfo.original_url.includes("saavn");
 
-    const isAudio = isIheartStream || (streamInfo.media_type === "music" && isDirectAudioFile);
+    const isAudio =
+      isIheartStream ||
+      (streamInfo.media_type === "music" && isDirectAudioFile) ||
+      streamInfo.media_type === "audio" ||
+      isDirectAudioFile;
+
+    const isBook =
+      streamInfo.media_type === "books" ||
+      streamInfo.media_type === "document" ||
+      libraryType === "books" ||
+      streamLocation.endsWith(".epub") ||
+      streamLocation.endsWith(".pdf") ||
+      streamLocation.endsWith(".cbr") ||
+      streamLocation.endsWith(".cbz");
 
     if (isAudio) {
       window.dispatchEvent(
@@ -308,6 +321,12 @@ export function AddStreamBookmarkModal({
           detail: { playlist: [instantItem], playlistIndex: 0 },
         })
       );
+    } else if (isBook) {
+      if (streamLocation.endsWith(".pdf")) {
+        navigate("/play/pdf", { state: { item: instantItem } });
+      } else {
+        navigate("/play/epub", { state: { item: instantItem } });
+      }
     } else {
       navigate("/play/video", { state: { item: instantItem } });
     }
@@ -980,8 +999,10 @@ export function AddStreamBookmarkModal({
                           <option value="movies">Movies</option>
                           <option value="tv">TV Series</option>
                           <option value="music">Music</option>
-                          <option value="adult">Adult</option>
                           <option value="audiobooks">Audiobooks</option>
+                          <option value="books">Books</option>
+                          <option value="photos">Photos</option>
+                          <option value="adult">Adult</option>
                         </select>
                       </div>
                     </div>
@@ -1001,7 +1022,9 @@ export function AddStreamBookmarkModal({
                         className="w-full px-3 py-1.5 rounded-lg bg-surface border border-border text-xs text-text font-mono focus:border-accent focus:outline-none"
                       />
                       <p className="text-[10px] text-subtle mt-1">
-                        Stitches stream into standalone .mp4 using bundled yt-dlp.
+                        {streamInfo?.media_type === "archive" || streamInfo?.media_type === "document" || streamInfo?.media_type === "photo" || streamInfo?.media_type === "books"
+                          ? "Downloads original binary file directly to local storage."
+                          : "Stitches stream into standalone .mp4 using bundled yt-dlp."}
                       </p>
                     </div>
                   )}
@@ -1020,7 +1043,9 @@ export function AddStreamBookmarkModal({
                         className="w-full px-3 py-1.5 rounded-lg bg-surface border border-border text-xs text-text font-mono focus:border-accent focus:outline-none"
                       />
                       <p className="text-[10px] text-subtle mt-1">
-                        Remuxes stream and uploads encrypted to cloud via Rclone.
+                        {streamInfo?.media_type === "archive" || streamInfo?.media_type === "document" || streamInfo?.media_type === "photo" || streamInfo?.media_type === "books"
+                          ? "Downloads and uploads original file directly to remote cloud via Rclone."
+                          : "Remuxes stream and uploads encrypted to cloud via Rclone."}
                       </p>
                     </div>
                   )}
@@ -1040,27 +1065,44 @@ export function AddStreamBookmarkModal({
           </button>
 
           <div className="flex items-center gap-2.5">
-            {/* Play Now (Instant stream without saving) */}
+            {/* Play / Preview Now (Instant stream without saving) */}
             {streamInfo && (
               <>
-                <button
-                  type="button"
-                  onClick={() => setShowCloudTranscode(true)}
-                  className="px-4 py-2 rounded-xl bg-accent/15 hover:bg-accent/25 border border-accent/40 text-accent text-xs font-semibold flex items-center gap-2 transition-all shadow-md"
-                  title="Encode stream to AV1 on Kaggle cloud and save to odrivecrypt"
-                >
-                  <Zap size={14} />
-                  <span>Cloud Transcode</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={handleInstantPlay}
-                  className="px-4 py-2 rounded-xl bg-teal/15 hover:bg-teal/25 border border-teal/40 text-teal text-xs font-semibold flex items-center gap-2 transition-all shadow-md"
-                  title="Play stream immediately without saving to library"
-                >
-                  <Play size={14} fill="currentColor" />
-                  <span>Play Now</span>
-                </button>
+                {streamInfo.media_type !== "archive" &&
+                  streamInfo.media_type !== "document" &&
+                  streamInfo.media_type !== "photo" &&
+                  streamInfo.media_type !== "books" &&
+                  streamInfo.media_type !== "audio" &&
+                  streamInfo.media_type !== "music" && (
+                    <button
+                      type="button"
+                      onClick={() => setShowCloudTranscode(true)}
+                      className="px-4 py-2 rounded-xl bg-accent/15 hover:bg-accent/25 border border-accent/40 text-accent text-xs font-semibold flex items-center gap-2 transition-all shadow-md"
+                      title="Encode stream to AV1 on Kaggle cloud and save to odrivecrypt"
+                    >
+                      <Zap size={14} />
+                      <span>Cloud Transcode</span>
+                    </button>
+                  )}
+                {streamInfo.media_type !== "archive" && (
+                  <button
+                    type="button"
+                    onClick={handleInstantPlay}
+                    className="px-4 py-2 rounded-xl bg-teal/15 hover:bg-teal/25 border border-teal/40 text-teal text-xs font-semibold flex items-center gap-2 transition-all shadow-md"
+                    title="Open media immediately without saving to library"
+                  >
+                    <Play size={14} fill="currentColor" />
+                    <span>
+                      {streamInfo.media_type === "books" || streamInfo.media_type === "document" || libraryType === "books"
+                        ? "Open Reader"
+                        : streamInfo.media_type === "photo" || libraryType === "photos"
+                        ? "View Photo"
+                        : streamInfo.media_type === "audio" || libraryType === "music"
+                        ? "Play Audio"
+                        : "Play Now"}
+                    </span>
+                  </button>
+                )}
               </>
             )}
 
