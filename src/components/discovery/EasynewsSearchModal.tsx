@@ -2,11 +2,12 @@ import { useState, useEffect } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import {
   X, Search, Film, Music, BookOpen, Archive, Globe, Loader2, Play, Download,
-  ExternalLink, HardDrive, FileText, Check, AlertCircle, Zap,
+  ExternalLink, HardDrive, FileText, Check, AlertCircle, Zap, Image, ArrowUpDown, Filter,
 } from "lucide-react";
 import {
   searchEasynews,
   type EasynewsFileType,
+  type EasynewsSortOption,
   type EasynewsSearchResult,
 } from "../../lib/easynews";
 import { AddStreamBookmarkModal } from "../library/AddStreamBookmarkModal";
@@ -28,6 +29,8 @@ export function EasynewsSearchModal({
   const { easynewsConfig } = useAppStore();
   const [query, setQuery] = useState(initialQuery);
   const [fileType, setFileType] = useState<EasynewsFileType>(initialFileType);
+  const [sort, setSort] = useState<EasynewsSortOption>("relevance");
+  const [maxSizeGb, setMaxSizeGb] = useState<number>(20);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
   const [results, setResults] = useState<EasynewsSearchResult[]>([]);
@@ -43,7 +46,7 @@ export function EasynewsSearchModal({
     if (isOpen && query.trim() && easynewsConfig?.username && easynewsConfig?.password) {
       handleSearch();
     }
-  }, [isOpen, fileType]);
+  }, [isOpen, fileType, sort, maxSizeGb]);
 
   const handleSearch = async (targetQuery?: string) => {
     const q = (targetQuery ?? query).trim();
@@ -52,7 +55,7 @@ export function EasynewsSearchModal({
     setLoading(true);
     setErrorMsg("");
     try {
-      const data = await searchEasynews(q, fileType);
+      const data = await searchEasynews(q, fileType, sort, maxSizeGb);
       setResults(data.results);
       if (data.results.length === 0) {
         setErrorMsg(`No results found for "${q}" in ${fileType}.`);
@@ -166,6 +169,18 @@ export function EasynewsSearchModal({
               </button>
               <button
                 type="button"
+                onClick={() => setFileType("photo")}
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors ${
+                  fileType === "photo"
+                    ? "bg-accent text-void font-semibold"
+                    : "bg-panel text-subtle hover:text-text border border-border"
+                }`}
+              >
+                <Image size={13} />
+                <span>Photos &amp; Images</span>
+              </button>
+              <button
+                type="button"
                 onClick={() => setFileType("archive")}
                 className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors ${
                   fileType === "archive"
@@ -188,6 +203,45 @@ export function EasynewsSearchModal({
                 <Globe size={13} />
                 <span>All Files</span>
               </button>
+            </div>
+
+            {/* Sort & Max Size Controls */}
+            <div className="flex items-center justify-between gap-3 pt-1 flex-wrap text-xs text-subtle border-t border-border/40">
+              <div className="flex items-center gap-2">
+                <span className="flex items-center gap-1 font-medium">
+                  <ArrowUpDown size={12} className="text-accent" />
+                  <span>Sort By:</span>
+                </span>
+                <select
+                  value={sort}
+                  onChange={(e) => setSort(e.target.value as EasynewsSortOption)}
+                  className="bg-panel border border-border text-text rounded-lg px-2.5 py-1 text-xs focus:outline-none focus:border-accent"
+                >
+                  <option value="relevance">Relevance (Smart Match)</option>
+                  <option value="dtime_desc">Newest First (Recent)</option>
+                  <option value="dtime_asc">Oldest First</option>
+                  <option value="dsize_asc">Smallest File Size</option>
+                  <option value="dsize_desc">Largest File Size</option>
+                </select>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <span className="flex items-center gap-1 font-medium">
+                  <Filter size={12} className="text-accent" />
+                  <span>Max File Size:</span>
+                </span>
+                <select
+                  value={maxSizeGb}
+                  onChange={(e) => setMaxSizeGb(Number(e.target.value))}
+                  className="bg-panel border border-border text-text rounded-lg px-2.5 py-1 text-xs focus:outline-none focus:border-accent"
+                >
+                  <option value={20}>&lt; 20 GB (Recommended)</option>
+                  <option value={10}>&lt; 10 GB (Fastest)</option>
+                  <option value={5}>&lt; 5 GB (Low Bandwidth)</option>
+                  <option value={2}>&lt; 2 GB (Compact)</option>
+                  <option value={0}>Unlimited (Any Size)</option>
+                </select>
+              </div>
             </div>
           </div>
 
@@ -296,6 +350,8 @@ export function EasynewsSearchModal({
               ? "music"
               : selectedResult.mediaType === "document"
               ? "books"
+              : selectedResult.mediaType === "photo"
+              ? "photos"
               : "movies"
           }
           autoInspect={true}

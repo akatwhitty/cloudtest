@@ -171,15 +171,24 @@ export async function unrestrictPremiumize(url: string, apiKey: string): Promise
     throw new Error(data.message || "Failed to unrestrict link via Premiumize.");
   }
 
-  const firstContent = Array.isArray(data.content) && data.content.length > 0 ? data.content[0] : null;
-  const streamUrl = data.location || firstContent?.stream_link || firstContent?.link;
+  const firstContent = Array.isArray(data.content) && data.content.length > 0
+    ? (data.content.find((c: any) => c.stream_link || c.link) || data.content[0])
+    : null;
+
+  const streamUrl =
+    data.location ||
+    data.link ||
+    data.stream_link ||
+    firstContent?.stream_link ||
+    firstContent?.link;
+
   if (!streamUrl) {
     throw new Error(data.message || "No playable stream URL returned by Premiumize.");
   }
 
   return {
     streamUrl,
-    filename: data.filename || firstContent?.path || "Premiumize_Stream",
+    filename: data.filename || firstContent?.path || firstContent?.name || "Premiumize_Stream",
     sizeBytes: data.filesize || firstContent?.size || undefined,
     provider: "premiumize",
   };
@@ -206,10 +215,66 @@ export async function testOffcloudKey(apiKey: string): Promise<{ ok: boolean; me
 }
 
 export async function unrestrictOffcloud(url: string, apiKey: string): Promise<DebridResolvedStream> {
+  const trimmed = url.trim();
+  const key = apiKey.trim();
+
+  // 1. Check if the URL is already cached / downloaded in user's Offcloud cloud history
+  try {
+    const historyRes = await httpFetch(`https://offcloud.com/api/cloud/history?key=${encodeURIComponent(key)}`);
+    if (historyRes.ok) {
+      const history = await historyRes.json();
+      if (Array.isArray(history)) {
+        const cleanUrl = trimmed.toLowerCase();
+        const cachedItem = history.find((it: any) => {
+          const orig = String(it.originalLink || it.url || "").toLowerCase();
+          return orig === cleanUrl || (orig.length > 10 && cleanUrl.includes(orig));
+        });
+
+        if (cachedItem && (cachedItem.status === "downloaded" || cachedItem.downloadUrl)) {
+          const streamUrl =
+            cachedItem.downloadUrl ||
+            `https://offcloud.com/cloud/download/${cachedItem.requestId}/${encodeURIComponent(cachedItem.fileName || "Offcloud_Stream")}`;
+          return {
+            streamUrl,
+            filename: cachedItem.fileName || "Offcloud_Stream",
+            sizeBytes: cachedItem.fileSize || undefined,
+            provider: "offcloud",
+          };
+        }
+      }
+    }
+  } catch (e) {
+    console.warn("Offcloud history check failed:", e);
+  }
+
+  // 2. Try Offcloud instant download
+  try {
+    const instantRes = await httpFetch(`https://offcloud.com/api/instant?key=${encodeURIComponent(key)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: trimmed }),
+    });
+    if (instantRes.ok) {
+      const instantData = await instantRes.json();
+      const instantUrl = instantData.url || instantData.downloadUrl;
+      if (instantUrl) {
+        return {
+          streamUrl: instantUrl,
+          filename: instantData.fileName || instantData.filename || "Offcloud_Stream",
+          sizeBytes: instantData.fileSize || instantData.filesize || undefined,
+          provider: "offcloud",
+        };
+      }
+    }
+  } catch (e) {
+    console.warn("Offcloud instant check failed:", e);
+  }
+
+  // 3. Fallback to /api/cloud/download
   const res = await httpFetch("https://offcloud.com/api/cloud/download", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ url: url.trim(), key: apiKey.trim() }),
+    body: JSON.stringify({ url: trimmed, key }),
   });
 
   if (!res.ok) {
@@ -217,15 +282,21 @@ export async function unrestrictOffcloud(url: string, apiKey: string): Promise<D
   }
 
   const data = await res.json();
-  const streamUrl = data.url || data.downloadUrl;
+  const streamUrl =
+    data.url ||
+    data.downloadUrl ||
+    (data.requestId && data.fileName
+      ? `https://offcloud.com/cloud/download/${data.requestId}/${encodeURIComponent(data.fileName)}`
+      : null);
+
   if (!streamUrl) {
-    throw new Error("No stream URL returned by Offcloud.");
+    throw new Error(data.error || data.message || "No stream URL returned by Offcloud.");
   }
 
   return {
     streamUrl,
-    filename: data.filename || "Offcloud_Stream",
-    sizeBytes: data.filesize || undefined,
+    filename: data.fileName || data.filename || "Offcloud_Stream",
+    sizeBytes: data.fileSize || data.filesize || undefined,
     provider: "offcloud",
   };
 }
@@ -262,6 +333,21 @@ export async function resolveDebridLink(url: string): Promise<DebridResolvedStre
       return await unrestrictOffcloud(url, debridConfig.offcloudApiKey);
     } catch (e) {
       console.warn("Offcloud unrestrict failed:", e);
+    }
+  }
+
+  // 4. Pixeldrain Direct API Fallback
+  if (url.includes("pixeldrain.com/")) {
+    const fileId =
+      url.split("/u/")[1]?.split(/[?#/]/)[0] ||
+      url.split("/api/file/")[1]?.split(/[?#/]/)[0] ||
+      url.split("/file/")[1]?.split(/[?#/]/)[0];
+    if (fileId) {
+      return {
+        streamUrl: `https://pixeldrain.com/api/file/${fileId}`,
+        filename: `Pixeldrain_${fileId}`,
+        provider: "premiumize",
+      };
     }
   }
 

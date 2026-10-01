@@ -116,3 +116,48 @@ export async function clearArtworkCache(): Promise<void> {
   missing.clear();
   await invoke("clear_artwork_cache");
 }
+
+/**
+ * Hook to retrieve or generate a single-frame video screencap thumbnail via ffmpeg.
+ */
+export function useScreencap(input?: string): string | null {
+  const [src, setSrc] = useState<string | null>(() => {
+    if (!input) return null;
+    return resolved.get(`screencap:${input}`) ?? null;
+  });
+
+  useEffect(() => {
+    if (!input) {
+      setSrc(null);
+      return;
+    }
+    const key = `screencap:${input}`;
+    const cached = resolved.get(key);
+    if (cached) {
+      setSrc(cached);
+      return;
+    }
+    if (missing.has(key)) return;
+
+    let cancelled = false;
+    invoke<string>("generate_screencap", { input, offsetSecs: 10 })
+      .then((path) => {
+        if (cancelled) return;
+        if (path) {
+          const fileSrc = convertFileSrc(path);
+          resolved.set(key, fileSrc);
+          setSrc(fileSrc);
+        }
+      })
+      .catch(() => {
+        missing.add(key);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [input]);
+
+  return src;
+}
+

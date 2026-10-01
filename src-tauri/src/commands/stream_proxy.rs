@@ -16,8 +16,22 @@ pub fn infer_referer(target_url: &str) -> String {
         "https://moviebite.org/".to_string()
     } else if lower.contains("pornhub") || lower.contains("phncdn") {
         "https://www.pornhub.com/".to_string()
-    } else if lower.contains("cinextream") || lower.contains("workers.dev") {
+    } else if lower.contains("cinextream") || lower.contains("workers.dev") || lower.contains("dramahot") {
         "https://cinextream.cc/".to_string()
+    } else if lower.contains("ok.ru") || lower.contains("vkuser.net") || lower.contains("okcdn.ru") {
+        "https://ok.ru/".to_string()
+    } else if lower.contains("vk.com") || lower.contains("vk.ru") || lower.contains("vkvideo.ru") {
+        "https://vk.com/".to_string()
+    } else if lower.contains("dailymotion") || lower.contains("dmcdn.net") {
+        "https://www.dailymotion.com/".to_string()
+    } else if lower.contains("bitchute") {
+        "https://www.bitchute.com/".to_string()
+    } else if lower.contains("odysee") || lower.contains("lbry") {
+        "https://odysee.com/".to_string()
+    } else if lower.contains("tubi") || lower.contains("adrise.io") {
+        "https://tubitv.com/".to_string()
+    } else if lower.contains("pluto.tv") {
+        "https://pluto.tv/".to_string()
     } else if let Ok(parsed) = reqwest::Url::parse(target_url) {
         if let Some(host) = parsed.host_str() {
             let scheme = parsed.scheme();
@@ -39,8 +53,22 @@ pub fn infer_origin(referer_or_url: &str) -> String {
         "https://moviebite.org".to_string()
     } else if lower.contains("pornhub") || lower.contains("phncdn") {
         "https://www.pornhub.com".to_string()
-    } else if lower.contains("cinextream") || lower.contains("workers.dev") {
+    } else if lower.contains("cinextream") || lower.contains("workers.dev") || lower.contains("dramahot") {
         "https://cinextream.cc".to_string()
+    } else if lower.contains("ok.ru") || lower.contains("vkuser.net") || lower.contains("okcdn.ru") {
+        "https://ok.ru".to_string()
+    } else if lower.contains("vk.com") || lower.contains("vk.ru") || lower.contains("vkvideo.ru") {
+        "https://vk.com".to_string()
+    } else if lower.contains("dailymotion") || lower.contains("dmcdn.net") {
+        "https://www.dailymotion.com".to_string()
+    } else if lower.contains("bitchute") {
+        "https://www.bitchute.com".to_string()
+    } else if lower.contains("odysee") || lower.contains("lbry") {
+        "https://odysee.com".to_string()
+    } else if lower.contains("tubi") || lower.contains("adrise.io") {
+        "https://tubitv.com".to_string()
+    } else if lower.contains("pluto.tv") {
+        "https://pluto.tv".to_string()
     } else if let Ok(parsed) = reqwest::Url::parse(referer_or_url) {
         if let Some(host) = parsed.host_str() {
             let scheme = parsed.scheme();

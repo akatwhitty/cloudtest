@@ -15,6 +15,7 @@ import {
   Layers,
   BookOpen,
   Info,
+  Zap,
 } from "lucide-react";
 import {
   useAppStore,
@@ -85,11 +86,12 @@ export function UniversalSearchBar() {
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, []);
 
-  // Detect if query looks like a URL or domain
+  // Detect if query looks like a URL, magnet URI, or domain
   const isUrlOrDomain = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return false;
-    if (q.startsWith("http://") || q.startsWith("https://")) return true;
+    if (q.startsWith("http://") || q.startsWith("https://") || q.startsWith("magnet:?")) return true;
+    if (q === "pluto" || q === "pluto.tv" || q === "tubi" || q === "tubitv" || q === "tubi.tv" || q === "baddies" || q === "baddieseast") return true;
     if (q.includes(".") && !q.includes(" ") && q.length > 4) {
       const tlds = [
         ".com", ".org", ".net", ".co", ".to", ".sx", ".me", ".tv",
@@ -162,7 +164,18 @@ export function UniversalSearchBar() {
   const handleCrawlSite = async (targetUrl: string) => {
     let formatted = targetUrl.trim();
     if (!formatted || formatted === "https://" || formatted === "http://") return;
-    if (!formatted.startsWith("http://") && !formatted.startsWith("https://")) {
+    if (formatted.toLowerCase().startsWith("magnet:?")) {
+      handleOpenActionModal(formatted);
+      return;
+    }
+    const lower = formatted.toLowerCase();
+    if (lower === "pluto" || lower === "pluto.tv" || lower === "plutotv") {
+      formatted = "https://pluto.tv";
+    } else if (lower === "tubi" || lower === "tubitv" || lower === "tubi.tv") {
+      formatted = "https://tubitv.com";
+    } else if (lower === "baddies" || lower === "baddieseast") {
+      formatted = "https://baddieseast.com.co";
+    } else if (!formatted.startsWith("http://") && !formatted.startsWith("https://")) {
       formatted = `https://${formatted}`;
     }
     setLastCrawlUrl(formatted);
@@ -186,7 +199,7 @@ export function UniversalSearchBar() {
 
   const handleOpenActionModal = (targetUrl: string) => {
     let formatted = targetUrl.trim();
-    if (!formatted.startsWith("http://") && !formatted.startsWith("https://")) {
+    if (!formatted.startsWith("http://") && !formatted.startsWith("https://") && !formatted.toLowerCase().startsWith("magnet:?")) {
       formatted = `https://${formatted}`;
     }
     addRecentSearch(formatted);
@@ -350,11 +363,17 @@ export function UniversalSearchBar() {
                   className="w-full flex items-center gap-3 p-2.5 rounded-lg text-left hover:bg-muted/40 text-bright transition-colors"
                 >
                   <div className="p-2 rounded-lg bg-accent/15 text-accent border border-accent/25">
-                    <Globe className="w-4 h-4" />
+                    {query.trim().toLowerCase().startsWith("magnet:?") ? (
+                      <Zap className="w-4 h-4 text-amber-400" />
+                    ) : (
+                      <Globe className="w-4 h-4" />
+                    )}
                   </div>
                   <div className="flex-1 min-w-0">
                     <p className="text-xs font-semibold truncate text-bright">
-                      {isSpecificStreamOrFile(query)
+                      {query.trim().toLowerCase().startsWith("magnet:?")
+                        ? "Resolve Torrent Magnet via Debrid"
+                        : isSpecificStreamOrFile(query)
                         ? "Resolve and Play Direct Stream"
                         : `Crawl Releases on ${query}`}
                     </p>
@@ -607,6 +626,28 @@ export function UniversalSearchBar() {
                       Browse DirectPlay & Curated Portals
                     </span>
                     <ArrowRight className="w-3 h-3" />
+                  </button>
+
+                  <button
+                    onMouseDown={() => handleCrawlSite("https://pluto.tv")}
+                    className="w-full flex items-center justify-between p-2 rounded-lg text-left hover:bg-muted/40 text-subtle hover:text-accent transition-colors text-xs"
+                  >
+                    <span className="flex items-center gap-2">
+                      <Tv className="w-3.5 h-3.5 text-accent" />
+                      <span>Pluto TV Live Channels (Free Live Television)</span>
+                    </span>
+                    <ArrowRight className="w-3 h-3 text-accent" />
+                  </button>
+
+                  <button
+                    onMouseDown={() => handleCrawlSite("https://tubitv.com")}
+                    className="w-full flex items-center justify-between p-2 rounded-lg text-left hover:bg-muted/40 text-subtle hover:text-accent transition-colors text-xs"
+                  >
+                    <span className="flex items-center gap-2">
+                      <Tv className="w-3.5 h-3.5 text-accent" />
+                      <span>Tubi TV Live Channels (Free News, Sports & Entertainment)</span>
+                    </span>
+                    <ArrowRight className="w-3 h-3 text-accent" />
                   </button>
                 </div>
               </div>

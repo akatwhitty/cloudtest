@@ -550,8 +550,13 @@ pub async fn download_web_stream(
     })?;
 
     let clean_name = sanitize_path_segment(&req.filename);
+    let ext = clean_name.rsplit('.').next().map(|e| e.to_lowercase()).unwrap_or_default();
+    let is_video = [
+        "mp4", "mkv", "avi", "mov", "webm", "m4v", "ts", "m2ts", "flv", "wmv", "vob"
+    ].contains(&ext.as_str());
+
     let mut final_name = clean_name.clone();
-    if !final_name.to_lowercase().ends_with(".mp4") {
+    if is_video && !final_name.to_lowercase().ends_with(".mp4") {
         if let Some(idx) = final_name.rfind('.') {
             final_name.truncate(idx);
         }
@@ -609,10 +614,14 @@ pub async fn download_web_stream(
         cmd.args([
             "--no-warnings",
             "--no-playlist",
-            "--remux-video", "mp4",
-            "--merge-output-format", "mp4",
             "-o", local_target_file.to_str().unwrap_or(""),
         ]);
+        if is_video {
+            cmd.args([
+                "--remux-video", "mp4",
+                "--merge-output-format", "mp4",
+            ]);
+        }
 
         // Add headers if needed
         let mut referer = None;
@@ -636,12 +645,32 @@ pub async fn download_web_stream(
 
         let output = cmd.output().await;
 
-        match output {
-            Ok(out) if out.status.success() => {
+        let mut download_success = match &output {
+            Ok(out) => out.status.success(),
+            Err(_) => false,
+        };
+
+        // Fallback for non-video direct HTTP binary files (archives, photos, documents)
+        if !download_success && !is_video && stream_url.starts_with("http") {
+            if let Ok(client) = reqwest::Client::builder().build() {
+                if let Ok(resp) = client.get(&stream_url).send().await {
+                    if resp.status().is_success() {
+                        if let Ok(bytes) = resp.bytes().await {
+                            if tokio::fs::write(&local_target_file, &bytes).await.is_ok() {
+                                download_success = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if download_success {
+            {
                 crate::log_info!(
                     &app_clone,
                     "download",
-                    "yt-dlp stream download completed successfully for {}",
+                    "Stream/file download completed successfully for {}",
                     final_name
                 );
 
@@ -737,40 +766,28 @@ pub async fn download_web_stream(
                     );
                 }
             }
-            Ok(out) => {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                let err_msg = format!("yt-dlp failed to download stream: {} {}", stderr, stdout);
-                crate::log_error!(&app_clone, "download", "{}", err_msg);
-                let _ = app_clone.emit(
-                    "download-progress",
-                    DownloadProgressEvent {
-                        download_id: download_id.clone(),
-                        total_files: 1,
-                        completed_files: 0,
-                        current_file: final_name.clone(),
-                        destination_path: dest_dir_clone.clone(),
-                        status: "error".to_string(),
-                        error: Some(err_msg),
-                    },
-                );
-            }
-            Err(e) => {
-                let err_msg = format!("Failed to spawn yt-dlp: {}", e);
-                crate::log_error!(&app_clone, "download", "{}", err_msg);
-                let _ = app_clone.emit(
-                    "download-progress",
-                    DownloadProgressEvent {
-                        download_id: download_id.clone(),
-                        total_files: 1,
-                        completed_files: 0,
-                        current_file: final_name.clone(),
-                        destination_path: dest_dir_clone.clone(),
-                        status: "error".to_string(),
-                        error: Some(err_msg),
-                    },
-                );
-            }
+        } else {
+            let err_msg = match output {
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    format!("Download failed: {} {}", stderr.trim(), stdout.trim())
+                }
+                Err(e) => format!("Failed to spawn download process: {}", e),
+            };
+            crate::log_error!(&app_clone, "download", "{}", err_msg);
+            let _ = app_clone.emit(
+                "download-progress",
+                DownloadProgressEvent {
+                    download_id: download_id.clone(),
+                    total_files: 1,
+                    completed_files: 0,
+                    current_file: final_name.clone(),
+                    destination_path: dest_dir_clone.clone(),
+                    status: "error".to_string(),
+                    error: Some(err_msg),
+                },
+            );
         }
     });
 

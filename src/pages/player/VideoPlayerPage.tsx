@@ -665,6 +665,18 @@ export function VideoPlayerPage() {
       };
     }
 
+    // Explorer file preview or standalone stream without a persistent library
+    if (item.libraryId === "explorer" || (!libraries.some((l) => l.id === item.libraryId) && item.streamUrl)) {
+      const activeStream = item.streamUrl || "";
+      if (playback.videoEngine === "vlc" || shouldForceVlc(item.filename, activeStream)) {
+        void startVlcPlayback(activeStream);
+        return;
+      }
+      setStreamUrl(activeStream);
+      setLoading(false);
+      return;
+    }
+
     const library = libraries.find((l) => l.id === item.libraryId);
     if (!library) {
       setPs((s) => ({ ...s, error: "Library not found", buffering: false }));

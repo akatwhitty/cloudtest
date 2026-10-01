@@ -289,6 +289,68 @@ pub fn vault_photo_cache_stats(app: AppHandle) -> Result<CacheStats, String> {
     Ok(CacheStats { files, bytes })
 }
 
+#[tauri::command]
+pub async fn generate_screencap(
+    app: AppHandle,
+    input: String,
+    offset_secs: Option<u64>,
+) -> Result<String, String> {
+    if input.is_empty() {
+        return Err("Input path or URL is empty".to_string());
+    }
+
+    let dir = cache_dir(&app)?.join("screencaps");
+    let _ = std::fs::create_dir_all(&dir);
+
+    let name = format!("cap_{}.jpg", cache_name(&input));
+    let out_path = dir.join(&name);
+
+    if out_path.exists() && std::fs::metadata(&out_path).map(|m| m.len() > 1000).unwrap_or(false) {
+        return Ok(out_path.to_string_lossy().to_string());
+    }
+
+    let offset = offset_secs.unwrap_or(10);
+    let mut cmd = tokio_command("ffmpeg");
+    cmd.arg("-ss")
+        .arg(offset.to_string())
+        .arg("-i")
+        .arg(&input)
+        .arg("-vframes")
+        .arg("1")
+        .arg("-q:v")
+        .arg("3")
+        .arg("-vf")
+        .arg("scale=480:-1")
+        .arg("-y")
+        .arg(&out_path);
+
+    let output = cmd.output().await.map_err(|e| format!("Failed to spawn ffmpeg: {}", e))?;
+    if !output.status.success() || !out_path.exists() {
+        // Fallback: try offset 2s in case video is very short
+        let mut retry_cmd = tokio_command("ffmpeg");
+        retry_cmd.arg("-ss")
+            .arg("2")
+            .arg("-i")
+            .arg(&input)
+            .arg("-vframes")
+            .arg("1")
+            .arg("-q:v")
+            .arg("3")
+            .arg("-vf")
+            .arg("scale=480:-1")
+            .arg("-y")
+            .arg(&out_path);
+
+        let _ = retry_cmd.output().await;
+    }
+
+    if out_path.exists() && std::fs::metadata(&out_path).map(|m| m.len() > 1000).unwrap_or(false) {
+        Ok(out_path.to_string_lossy().to_string())
+    } else {
+        Err("Failed to generate screencap thumbnail with ffmpeg".to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::cache_name;

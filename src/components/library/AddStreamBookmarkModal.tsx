@@ -146,6 +146,26 @@ export function AddStreamBookmarkModal({
         });
         setEditableTitle(sportsTitle);
         setFixMatchQuery(sportsTitle);
+      } else if (
+        targetType === "books" ||
+        targetType === "photos" ||
+        targetType === "music" ||
+        targetType === "audiobooks" ||
+        info.media_type === "archive" ||
+        info.media_type === "document" ||
+        info.media_type === "photo" ||
+        info.media_type === "audio"
+      ) {
+        // Do not query Cinemeta / TMDB for non-video media types
+        const directTitle = info.clean_title || info.raw_title || "Media Stream";
+        setMatchedMeta({
+          title: directTitle,
+          metadataSource: "manual",
+          posterUrl: info.poster_url || undefined,
+          overview: info.description || undefined,
+        });
+        setEditableTitle(directTitle);
+        setFixMatchQuery(directTitle);
       } else {
         // Query Cinemeta / TMDB for rich metadata
         const meta = await matchMetadataForStream(

@@ -164,7 +164,7 @@ impl VlcManager {
         }
         cmd.args([
             "--addr",
-            &format!("0.0.0.0:{}", port),
+            &format!("127.0.0.1:{}", port),
             "--read-only",
             "--no-checksum",
             "--copy-links",
@@ -182,6 +182,7 @@ impl VlcManager {
             &tps_burst_str,
             clean_remote_root,
         ]);
+        cmd.stderr(std::process::Stdio::piped());
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("Failed to start rclone serve: {}", e))?;
@@ -615,10 +616,20 @@ pub async fn wait_for_port_with_child(port: u16, child: &mut Child) -> Result<()
             return Ok(());
         }
         if let Ok(Some(status)) = child.try_wait() {
-            return Err(format!(
-                "rclone serve process exited prematurely with status: {:?}",
-                status
-            ));
+            let mut err_msg = String::new();
+            if let Some(mut err_reader) = child.stderr.take() {
+                use std::io::Read;
+                let _ = err_reader.read_to_string(&mut err_msg);
+            }
+            let trimmed_err = err_msg.trim();
+            return Err(if trimmed_err.is_empty() {
+                format!(
+                    "rclone serve process exited prematurely with status: {:?}",
+                    status
+                )
+            } else {
+                format!("rclone serve error: {}", trimmed_err)
+            });
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }

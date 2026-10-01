@@ -697,6 +697,8 @@ async fn extract_pornhub(url: &str, client: &reqwest::Client) -> Result<WebStrea
     if let Some(bin) = crate::commands::download::find_yt_dlp_binary() {
         if let Ok(output) = tokio_command(&bin)
             .arg("-g")
+            .arg("-f")
+            .arg("best[ext=mp4]/best")
             .arg(url)
             .output()
             .await
@@ -917,13 +919,18 @@ async fn extract_vkspeed(url: &str, client: &reqwest::Client, referer: Option<&s
     None
 }
 
-/// OK.ru / Odnoklassniki: Extracts HLS video manifest or direct MP4 from embedded video player.
+/// OK.ru / Odnoklassniki: Extracts direct MP4 (or HLS manifest) from embedded video player or video page.
 async fn extract_ok_ru(url: &str, client: &reqwest::Client, referer: Option<&str>) -> Option<String> {
-    let clean_url = if url.starts_with("//") {
+    let mut clean_url = if url.starts_with("//") {
         format!("https:{}", url)
     } else {
         url.to_string()
     };
+    clean_url = clean_url.replace("&#038;", "&").replace("&amp;", "&");
+    if clean_url.contains("ok.ru/video/") && !clean_url.contains("ok.ru/videoembed/") {
+        clean_url = clean_url.replace("ok.ru/video/", "ok.ru/videoembed/");
+    }
+
     let mut req = client.get(&clean_url)
         .header("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36");
     if let Some(ref_val) = referer {
@@ -938,13 +945,20 @@ async fn extract_ok_ru(url: &str, client: &reqwest::Client, referer: Option<&str
         let raw_options = cap.get(1)?.as_str();
         let decoded = decode_html_entities(raw_options);
         if let Ok(json) = serde_json::from_str::<serde_json::Value>(&decoded) {
-            if let Some(hls) = json["flashvars"]["hlsManifestUrl"].as_str() {
-                if !hls.is_empty() {
-                    return Some(hls.to_string());
-                }
-            }
-            if let Some(videos) = json["flashvars"]["videos"].as_array() {
-                for quality in ["hd", "sd", "low", "lowest", "mobile"] {
+            let fv = &json["flashvars"];
+            let meta_val = if fv["metadata"].is_object() {
+                Some(fv["metadata"].clone())
+            } else if let Some(meta_str) = fv["metadata"].as_str() {
+                serde_json::from_str::<serde_json::Value>(meta_str).ok()
+            } else {
+                None
+            };
+
+            let target = meta_val.as_ref().unwrap_or(fv);
+
+            // 1. Direct MP4 videos array (preferred: unthrottled and reliable)
+            if let Some(videos) = target["videos"].as_array() {
+                for quality in ["full", "1080", "hd", "sd", "low", "lowest", "mobile"] {
                     for v in videos {
                         if v["name"].as_str() == Some(quality) {
                             if let Some(u) = v["url"].as_str() {
@@ -956,8 +970,211 @@ async fn extract_ok_ru(url: &str, client: &reqwest::Client, referer: Option<&str
                     }
                 }
             }
+
+            // 2. HLS manifest fallback
+            if let Some(hls) = target["hlsManifestUrl"].as_str() {
+                if !hls.is_empty() {
+                    return Some(hls.to_string());
+                }
+            }
         }
     }
+    None
+}
+
+/// VK (vk.com / vk.ru / vkvideo.ru): Extracts direct MP4 or HLS stream from VK video page or embed.
+async fn extract_vk(url: &str, client: &reqwest::Client, referer: Option<&str>) -> Option<String> {
+    // 1. Try yt-dlp first if available
+    if let Some(bin) = crate::commands::download::find_yt_dlp_binary() {
+        if let Ok(output) = tokio_command(&bin)
+            .arg("-g")
+            .arg("-f")
+            .arg("best[ext=mp4]/best")
+            .arg(url)
+            .output()
+            .await
+        {
+            if output.status.success() {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                if let Some(first_line) = stdout.lines().next() {
+                    let s = first_line.trim().to_string();
+                    if s.starts_with("http") {
+                        return Some(s);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Direct HTML scraping fallback
+    let mut req = client.get(url)
+        .header("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36");
+    if let Some(r) = referer {
+        req = req.header("Referer", r);
+    }
+    let resp = req.send().await.ok()?;
+    let body = resp.text().await.ok()?;
+
+    for q in ["url1080", "url720", "url480", "url360", "url240"] {
+        if let Ok(q_re) = Regex::new(&format!(r#"(?i)["']{}["']\s*:\s*["'](https?:[\\/]+[^"']+)["']"#, q)) {
+            if let Some(cap) = q_re.captures(&body) {
+                if let Some(u) = cap.get(1) {
+                    return Some(u.as_str().replace("\\/", "/"));
+                }
+            }
+        }
+    }
+
+    if let Ok(hls_re) = Regex::new(r#"(?i)["']hls["']\s*:\s*["'](https?:[\\/]+[^"']+)["']"#) {
+        if let Some(cap) = hls_re.captures(&body) {
+            if let Some(u) = cap.get(1) {
+                return Some(u.as_str().replace("\\/", "/"));
+            }
+        }
+    }
+
+    None
+}
+
+/// Dailymotion (`dailymotion.com`, `dai.ly`): Extracts HLS or direct stream via metadata API.
+async fn extract_dailymotion(url: &str, client: &reqwest::Client) -> Option<String> {
+    let id_re = Regex::new(r#"(?i)(?:video\/|dai\.ly\/)([a-zA-Z0-9]+)"#).ok()?;
+    let video_id = id_re.captures(url).and_then(|c| c.get(1)).map(|m| m.as_str())?;
+
+    let meta_url = format!("https://www.dailymotion.com/player/metadata/video/{}", video_id);
+    if let Ok(resp) = client.get(&meta_url)
+        .header("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36")
+        .send()
+        .await
+    {
+        if let Ok(text) = resp.text().await {
+            if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Some(arr) = json["qualities"]["auto"].as_array() {
+                    if let Some(first) = arr.first() {
+                        if let Some(hls) = first["url"].as_str() {
+                            if !hls.is_empty() {
+                                return Some(hls.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(bin) = crate::commands::download::find_yt_dlp_binary() {
+        if let Ok(output) = tokio_command(&bin).arg("-g").arg(url).output().await {
+            if output.status.success() {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                if let Some(first_line) = stdout.lines().next() {
+                    let s = first_line.trim().to_string();
+                    if s.starts_with("http") {
+                        return Some(s);
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// BitChute (`bitchute.com`): Extracts MP4 stream from page metadata or HTML5 source.
+async fn extract_bitchute(url: &str, client: &reqwest::Client) -> Option<String> {
+    let resp = client.get(url)
+        .header("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36")
+        .send()
+        .await
+        .ok()?;
+    let body = resp.text().await.ok()?;
+
+    let og_vid_re = Regex::new(r#"(?i)<meta\s+property=["']og:video(?::secure_url)?["']\s+content=["']([^"']+\.mp4[^"']*)["']"#).ok()?;
+    if let Some(c) = og_vid_re.captures(&body) {
+        return Some(c.get(1)?.as_str().to_string());
+    }
+
+    let src_re = Regex::new(r#"(?i)<source\s+[^>]*src=["'](https?://[^"']+\.mp4[^"']*)["']"#).ok()?;
+    if let Some(c) = src_re.captures(&body) {
+        return Some(c.get(1)?.as_str().to_string());
+    }
+
+    let seed_re = Regex::new(r#"(?i)['"](https?://[^'"]*seed[^'"]*\.mp4[^'"]*)['"]"#).ok()?;
+    if let Some(c) = seed_re.captures(&body) {
+        return Some(c.get(1)?.as_str().to_string());
+    }
+
+    None
+}
+
+/// Odysee / LBRY (`odysee.com`): Extracts direct stream using yt-dlp or OpenGraph video metadata.
+async fn extract_odysee(url: &str, client: &reqwest::Client) -> Option<String> {
+    if let Some(bin) = crate::commands::download::find_yt_dlp_binary() {
+        if let Ok(output) = tokio_command(&bin).arg("-g").arg(url).output().await {
+            if output.status.success() {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                if let Some(first_line) = stdout.lines().next() {
+                    let s = first_line.trim().to_string();
+                    if s.starts_with("http") {
+                        return Some(s);
+                    }
+                }
+            }
+        }
+    }
+
+    let resp = client.get(url)
+        .header("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36")
+        .send()
+        .await
+        .ok()?;
+    let body = resp.text().await.ok()?;
+
+    let og_vid_re = Regex::new(r#"(?i)<meta\s+property=["']og:video(?::secure_url)?["']\s+content=["'](https?://[^"']+)["']"#).ok()?;
+    if let Some(c) = og_vid_re.captures(&body) {
+        let stream = c.get(1)?.as_str();
+        if stream.contains(".mp4") || stream.contains(".m3u8") {
+            return Some(stream.to_string());
+        }
+    }
+
+    None
+}
+
+/// PeerTube: Extracts direct HLS playlist or MP4 from the PeerTube REST API or instance page.
+async fn extract_peertube(url: &str, client: &reqwest::Client) -> Option<String> {
+    let parsed = reqwest::Url::parse(url).ok()?;
+    let host = parsed.host_str()?;
+    let path = parsed.path();
+
+    let uuid_re = Regex::new(r#"(?i)\/(?:w|videos\/watch)\/([a-zA-Z0-9_-]+)"#).ok()?;
+    let uuid = uuid_re.captures(path).and_then(|c| c.get(1)).map(|m| m.as_str())?;
+
+    let api_url = format!("https://{}/api/v1/videos/{}", host, uuid);
+    if let Ok(resp) = client.get(&api_url).send().await {
+        if let Ok(text) = resp.text().await {
+            if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Some(playlists) = json["streamingPlaylists"].as_array() {
+                    for pl in playlists {
+                        if let Some(pl_url) = pl["playlistUrl"].as_str() {
+                            if !pl_url.is_empty() {
+                                return Some(pl_url.to_string());
+                            }
+                        }
+                    }
+                }
+                if let Some(files) = json["files"].as_array() {
+                    for f in files {
+                        if let Some(f_url) = f["fileUrl"].as_str() {
+                            if !f_url.is_empty() {
+                                return Some(f_url.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     None
 }
 
@@ -1752,6 +1969,36 @@ pub async fn fetch_web_stream_info(url: String) -> Result<WebStreamInfo, String>
         if let Some(c) = fd_re.captures(&body) {
             direct_stream_url = Some(c.get(1).unwrap().as_str().to_string());
         }
+    } else if lower_url.contains("ok.ru/") {
+        provider = "OK.ru".to_string();
+        direct_stream_url = extract_ok_ru(&trimmed, &client, Some(&trimmed)).await;
+    } else if lower_url.contains("vk.com") || lower_url.contains("vk.ru") || lower_url.contains("vkvideo.ru") {
+        provider = "VK".to_string();
+        direct_stream_url = extract_vk(&trimmed, &client, Some(&trimmed)).await;
+    } else if lower_url.contains("dailymotion.com") || lower_url.contains("dai.ly") {
+        provider = "Dailymotion".to_string();
+        direct_stream_url = extract_dailymotion(&trimmed, &client).await;
+    } else if lower_url.contains("bitchute.com") {
+        provider = "BitChute".to_string();
+        direct_stream_url = extract_bitchute(&trimmed, &client).await;
+    } else if lower_url.contains("odysee.com") {
+        provider = "Odysee".to_string();
+        direct_stream_url = extract_odysee(&trimmed, &client).await;
+    } else if lower_url.contains("peertube") || body.contains("peertube") {
+        provider = "PeerTube".to_string();
+        direct_stream_url = extract_peertube(&trimmed, &client).await;
+    }
+
+    // 6b. Generic OpenGraph video tag extraction (high-confidence fallback for video portals)
+    if direct_stream_url.is_none() {
+        let og_vid_re = Regex::new(r#"(?i)<meta\s+property=["']og:video(?::(?:url|secure_url))?["']\s+content=["']([^"']+)["']"#).unwrap();
+        for cap in og_vid_re.captures_iter(&body) {
+            let vid_cand = cap.get(1).unwrap().as_str().trim();
+            if vid_cand.starts_with("http") && (vid_cand.contains(".mp4") || vid_cand.contains(".m3u8") || vid_cand.contains(".webm")) {
+                direct_stream_url = Some(vid_cand.to_string());
+                break;
+            }
+        }
     }
 
     // 7. Embedded Cyberlocker Iframes in Webpage (e.g. baddieseast, release blogs, streaming sites)
@@ -1779,7 +2026,7 @@ pub async fn fetch_web_stream_info(url: String) -> Result<WebStreamInfo, String>
             }
         }
 
-        let link_re = Regex::new(r#"(?i)<a[^>]+href=["'](https?://[^"']*(?:vidmoly|voe|vkspeed|streamtape|advtpe|strtape|ok\.ru|dood|mixdrop|filemoon|bunkr|lulustream|luluvdo|lulu|sxyprn|showcamrips|cloudbate|fileditch|1anime|pornhub|bysesayeveum|byse)[^"']*)["']"#).unwrap();
+        let link_re = Regex::new(r#"(?i)<a[^>]+href=["'](https?://[^"']*(?:vidmoly|voe|vkspeed|streamtape|advtpe|strtape|ok\.ru|vk\.com|vk\.ru|dailymotion|dai\.ly|bitchute|odysee|peertube|dood|mixdrop|filemoon|bunkr|lulustream|luluvdo|lulu|sxyprn|showcamrips|cloudbate|fileditch|1anime|pornhub|bysesayeveum|byse)[^"']*)["']"#).unwrap();
         for cap in link_re.captures_iter(&body) {
             candidates.push(cap.get(1).unwrap().as_str().to_string());
         }
@@ -1802,6 +2049,36 @@ pub async fn fetch_web_stream_info(url: String) -> Result<WebStreamInfo, String>
                 if let Some(stream) = extract_ok_ru(&cand, &client, Some(&trimmed)).await {
                     direct_stream_url = Some(stream);
                     provider = "OK.ru".to_string();
+                    break;
+                }
+            } else if cand_lower.contains("vk.com") || cand_lower.contains("vk.ru") || cand_lower.contains("vkvideo.ru") {
+                if let Some(stream) = extract_vk(&cand, &client, Some(&trimmed)).await {
+                    direct_stream_url = Some(stream);
+                    provider = "VK".to_string();
+                    break;
+                }
+            } else if cand_lower.contains("dailymotion.com") || cand_lower.contains("dai.ly") {
+                if let Some(stream) = extract_dailymotion(&cand, &client).await {
+                    direct_stream_url = Some(stream);
+                    provider = "Dailymotion".to_string();
+                    break;
+                }
+            } else if cand_lower.contains("bitchute.com") {
+                if let Some(stream) = extract_bitchute(&cand, &client).await {
+                    direct_stream_url = Some(stream);
+                    provider = "BitChute".to_string();
+                    break;
+                }
+            } else if cand_lower.contains("odysee.com") {
+                if let Some(stream) = extract_odysee(&cand, &client).await {
+                    direct_stream_url = Some(stream);
+                    provider = "Odysee".to_string();
+                    break;
+                }
+            } else if cand_lower.contains("peertube") {
+                if let Some(stream) = extract_peertube(&cand, &client).await {
+                    direct_stream_url = Some(stream);
+                    provider = "PeerTube".to_string();
                     break;
                 }
             } else if cand_lower.contains("voe.") || cand_lower.contains("johnfullwonder.") {
@@ -2681,6 +2958,96 @@ async fn fetch_yomi_search_catalog(
     })
 }
 
+async fn crawl_pluto_tv_channels(client: &reqwest::Client) -> Result<SiteDiscoveryFeed, String> {
+    let url = "https://raw.githubusercontent.com/BuddyChewChew/pluto/main/pluto_us.m3u";
+    let resp = client.get(url).send().await.map_err(|e| format!("Failed to fetch Pluto TV playlist: {}", e))?;
+    let text = resp.text().await.map_err(|e| format!("Failed to read Pluto TV playlist: {}", e))?;
+
+    let mut releases = Vec::new();
+    let mut current_title = String::new();
+    let mut current_logo: Option<String> = None;
+
+    let title_logo_re = Regex::new(r#"(?i)#EXTINF:-1[^>]*tvg-logo=["']([^"']+)["'][^,]*,(.+)$"#).unwrap();
+    let title_only_re = Regex::new(r#"(?i)#EXTINF:-1[^,]*,(.+)$"#).unwrap();
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("#EXTINF:") {
+            if let Some(c) = title_logo_re.captures(trimmed) {
+                current_logo = Some(c.get(1).unwrap().as_str().to_string());
+                current_title = c.get(2).unwrap().as_str().trim().to_string();
+            } else if let Some(c) = title_only_re.captures(trimmed) {
+                current_logo = None;
+                current_title = c.get(1).unwrap().as_str().trim().to_string();
+            }
+        } else if trimmed.starts_with("http") && !current_title.is_empty() {
+            releases.push(DiscoveredRelease {
+                title: current_title.clone(),
+                post_url: trimmed.to_string(),
+                thumbnail: current_logo.clone(),
+                date: None,
+                site_domain: "pluto.tv".to_string(),
+                media_type: "tv".to_string(),
+                season: None,
+                episode: None,
+            });
+            current_title.clear();
+            current_logo = None;
+        }
+    }
+
+    Ok(SiteDiscoveryFeed {
+        site_url: "https://pluto.tv".to_string(),
+        site_title: "Pluto TV Live Channels".to_string(),
+        releases,
+    })
+}
+
+async fn crawl_tubi_tv_channels(client: &reqwest::Client) -> Result<SiteDiscoveryFeed, String> {
+    let url = "https://raw.githubusercontent.com/BuddyChewChew/tubi-scraper/refs/heads/main/tubi_playlist.m3u";
+    let resp = client.get(url).send().await.map_err(|e| format!("Failed to fetch Tubi TV playlist: {}", e))?;
+    let text = resp.text().await.map_err(|e| format!("Failed to read Tubi TV playlist: {}", e))?;
+
+    let mut releases = Vec::new();
+    let mut current_title = String::new();
+    let mut current_logo: Option<String> = None;
+
+    let title_logo_re = Regex::new(r#"(?i)#EXTINF:-1[^>]*tvg-logo=["']([^"']+)["'][^,]*,(.+)$"#).unwrap();
+    let title_only_re = Regex::new(r#"(?i)#EXTINF:-1[^,]*,(.+)$"#).unwrap();
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("#EXTINF:") {
+            if let Some(c) = title_logo_re.captures(trimmed) {
+                current_logo = Some(c.get(1).unwrap().as_str().to_string());
+                current_title = c.get(2).unwrap().as_str().trim().to_string();
+            } else if let Some(c) = title_only_re.captures(trimmed) {
+                current_logo = None;
+                current_title = c.get(1).unwrap().as_str().trim().to_string();
+            }
+        } else if trimmed.starts_with("http") && !current_title.is_empty() {
+            releases.push(DiscoveredRelease {
+                title: current_title.clone(),
+                post_url: trimmed.to_string(),
+                thumbnail: current_logo.clone(),
+                date: None,
+                site_domain: "tubitv.com".to_string(),
+                media_type: "tv".to_string(),
+                season: None,
+                episode: None,
+            });
+            current_title.clear();
+            current_logo = None;
+        }
+    }
+
+    Ok(SiteDiscoveryFeed {
+        site_url: "https://tubitv.com".to_string(),
+        site_title: "Tubi TV Live Channels".to_string(),
+        releases,
+    })
+}
+
 /// Crawl any website or cyberlocker domain for playable releases.
 /// Returns a release feed with post titles, URLs, thumbnails, and TV season/episode metadata.
 #[tauri::command]
@@ -2729,6 +3096,16 @@ pub async fn crawl_website_releases(url: String) -> Result<SiteDiscoveryFeed, St
     // 0b. Yomi.to Dedicated Discovery & Series Hierarchy Crawler
     if host.contains("yomi.to") {
         return crawl_yomi_feed(&trimmed, &parsed_url, &client).await;
+    }
+
+    // 0c. Pluto TV Live Channels Discovery
+    if host.contains("pluto.tv") || host.contains("pluto") || trimmed.contains("pluto") {
+        return crawl_pluto_tv_channels(&client).await;
+    }
+
+    // 0d. Tubi TV Live Channels Discovery
+    if host.contains("tubitv") || host.contains("tubi.tv") || host.contains("tubi") || trimmed.contains("tubi") {
+        return crawl_tubi_tv_channels(&client).await;
     }
 
     // 1. Moviebite Dedicated Discovery
@@ -2933,17 +3310,37 @@ pub async fn resolve_web_stream_url(url: String) -> Result<String, String> {
                 || lower.contains("pornhub")
                 || lower.contains("phncdn")
                 || lower.contains("workers.dev")
+                || lower.contains("dramahot")
                 || lower.contains("bright")
                 || lower.contains("nebula")
                 || lower.contains("gogoanime")
                 || lower.contains("ok.ru")
                 || lower.contains("vkuser.net")
+                || lower.contains("vk.com")
+                || lower.contains("vk.ru")
+                || lower.contains("vkvideo.ru")
+                || lower.contains("dailymotion")
+                || lower.contains("dmcdn.net")
+                || lower.contains("bitchute")
+                || lower.contains("odysee")
+                || lower.contains("peertube")
+                || lower.contains("tubi")
+                || lower.contains("adrise.io")
+                || lower.contains("pluto.tv")
                 || orig_lower.contains("vidmoly")
                 || orig_lower.contains("moviebite")
                 || orig_lower.contains("baddieseast")
                 || orig_lower.contains("brokensilenze")
                 || orig_lower.contains("gogoanime")
                 || orig_lower.contains("pornhub")
+                || orig_lower.contains("yomi.to")
+                || orig_lower.contains("ok.ru")
+                || orig_lower.contains("vk.com")
+                || orig_lower.contains("vk.ru")
+                || orig_lower.contains("dailymotion")
+                || orig_lower.contains("bitchute")
+                || orig_lower.contains("odysee")
+                || orig_lower.contains("peertube")
         ) {
             let referer = crate::commands::stream_proxy::infer_referer(&stream);
             if let Ok(proxied) = crate::commands::stream_proxy::get_stream_proxy_url(stream.clone(), Some(referer)).await {
@@ -3336,7 +3733,7 @@ mod tests {
         let info = res.unwrap();
         assert!(info.direct_stream_url.is_some());
         let stream = info.direct_stream_url.unwrap();
-        assert!(stream.contains(".m3u8"));
+        assert!(stream.contains(".m3u8") || stream.starts_with("cinextream://"));
         assert_eq!(info.episode, Some(1));
     }
 

@@ -2,7 +2,14 @@ import { fetch as tauriFetch } from "@tauri-apps/plugin-http";
 import { useAppStore } from "../store/appStore";
 import { formatFileSize, formatDuration } from "./mediaInfo";
 
-export type EasynewsFileType = "video" | "audio" | "document" | "archive" | "all";
+export type EasynewsFileType = "video" | "audio" | "document" | "archive" | "photo" | "all";
+
+export type EasynewsSortOption =
+  | "relevance"
+  | "dtime_desc"
+  | "dtime_asc"
+  | "dsize_desc"
+  | "dsize_asc";
 
 export type EasynewsSearchResult = {
   id: string;
@@ -14,7 +21,7 @@ export type EasynewsSearchResult = {
   durationFormatted?: string;
   postDate?: number;
   dlUrl: string;
-  mediaType: "video" | "audio" | "document" | "archive";
+  mediaType: "video" | "audio" | "document" | "archive" | "photo";
   resolution?: string;
   codec?: string;
 };
@@ -41,21 +48,25 @@ function getFlyValue(fileType: EasynewsFileType): number {
       return 4;
     case "archive":
       return 8;
+    case "photo":
+      return 16;
     case "all":
     default:
       return 0;
   }
 }
 
-function getMediaTypeFromExt(ext: string, fly: number): "video" | "audio" | "document" | "archive" {
+function getMediaTypeFromExt(ext: string, fly: number): "video" | "audio" | "document" | "archive" | "photo" {
   const e = ext.toLowerCase();
   if (["mkv", "mp4", "avi", "mov", "wmv", "m4v", "webm", "ts"].includes(e)) return "video";
   if (["mp3", "flac", "m4a", "m4b", "aac", "ogg", "wav", "alac"].includes(e)) return "audio";
   if (["epub", "pdf", "mobi", "cbr", "cbz", "azw3", "txt"].includes(e)) return "document";
   if (["zip", "rar", "7z", "tar", "gz"].includes(e)) return "archive";
+  if (["jpg", "jpeg", "png", "webp", "gif", "bmp", "svg", "tiff", "avif"].includes(e)) return "photo";
   if (fly === 1) return "audio";
   if (fly === 4) return "document";
   if (fly === 8) return "archive";
+  if (fly === 16) return "photo";
   return "video";
 }
 
@@ -78,11 +89,13 @@ function extractTechFromFilename(fn: string) {
 }
 
 /**
- * Search Easynews Solr index across Videos, Audio, Documents, or Archives.
+ * Search Easynews Solr index across Videos, Audio, Documents, Photos, or Archives.
  */
 export async function searchEasynews(
   query: string,
   fileType: EasynewsFileType = "video",
+  sort: EasynewsSortOption = "relevance",
+  maxSizeGb = 20,
   page = 1,
   pageSize = 50
 ): Promise<{ results: EasynewsSearchResult[]; total: number }> {
@@ -101,8 +114,31 @@ export async function searchEasynews(
   solrUrl.searchParams.set("sbx", "1");
   solrUrl.searchParams.set("pby", String(pageSize));
   solrUrl.searchParams.set("pno", String(page));
-  solrUrl.searchParams.set("s1", "dsize");
-  solrUrl.searchParams.set("s1d", "-");
+
+  // Map sort options to Solr sort fields
+  switch (sort) {
+    case "dtime_desc":
+      solrUrl.searchParams.set("s1", "dtime");
+      solrUrl.searchParams.set("s1d", "-");
+      break;
+    case "dtime_asc":
+      solrUrl.searchParams.set("s1", "dtime");
+      solrUrl.searchParams.set("s1d", "+");
+      break;
+    case "dsize_desc":
+      solrUrl.searchParams.set("s1", "dsize");
+      solrUrl.searchParams.set("s1d", "-");
+      break;
+    case "dsize_asc":
+      solrUrl.searchParams.set("s1", "dsize");
+      solrUrl.searchParams.set("s1d", "+");
+      break;
+    case "relevance":
+    default:
+      solrUrl.searchParams.set("s1", "relevance");
+      solrUrl.searchParams.set("s1d", "-");
+      break;
+  }
 
   const authHeader = `Basic ${btoa(`${username}:${password}`)}`;
   const res = await httpFetch(solrUrl.toString(), {
@@ -147,6 +183,7 @@ export async function searchEasynews(
     const sig = !isArray && row.sig ? String(row.sig) : "";
 
     if (!filename || (!hash && !id)) continue;
+    if (maxSizeGb > 0 && sizeBytes > maxSizeGb * 1024 * 1024 * 1024) continue;
 
     const dlUrl = `https://${encodeURIComponent(username)}:${encodeURIComponent(password)}@${downHost}${port}/dl/${hash || id}/${encodeURIComponent(filename)}${sig ? `?sig=${encodeURIComponent(sig)}` : ""}`;
 

@@ -10,7 +10,7 @@ import { MediaDetailsModal } from "./MediaDetailsModal";
 import { CloudTranscodeModal } from "./CloudTranscodeModal";
 import { AudiobookConverterModal } from "../audiobooks/AudiobookConverterModal";
 import { AUDIO_EXTENSIONS } from "../../lib/mediaTypes";
-import { useArtwork } from "../../lib/artwork";
+import { useArtwork, useScreencap } from "../../lib/artwork";
 
 type Props = {
   item: MediaItem;
@@ -96,7 +96,11 @@ export const MediaCard = memo(function MediaCard({ item, progress, onPlay, onFix
   const colorClass = PLACEHOLDER_COLORS[index % PLACEHOLDER_COLORS.length];
   const isLowConfidence = item.metadataConfidence === "low";
   const navigate = useNavigate();
-  const posterSrc = useArtwork(item.showPosterUrl || item.posterUrl);
+  const screencapInput = (!item.showPosterUrl && !item.posterUrl && (item.libraryType === "movies" || item.libraryType === "tv" || item.libraryType === "adult"))
+    ? (item.sourceUrl || (item.remotePath && (item.remotePath.startsWith("/") || item.remotePath.startsWith("http")) ? item.remotePath : undefined))
+    : undefined;
+  const screencapSrc = useScreencap(screencapInput);
+  const posterSrc = useArtwork(item.showPosterUrl || item.posterUrl) || screencapSrc || undefined;
   const { container, resolution, codec, size, duration } = getItemMediaSpecs(item);
 
   const handleCardClick = () => {

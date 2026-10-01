@@ -227,9 +227,19 @@ export async function resolveWebStreamUrl(url: string): Promise<string> {
         return await getStreamProxyUrl(decrypted);
       }
     }
-    // If on Windows and resolved stream is a remote HTTP(S) m3u8 or video not yet proxied, wrap it with getStreamProxyUrl to guarantee zero CORS/Origin errors
-    const isWin = typeof navigator !== "undefined" && /win/i.test(navigator.platform || navigator.userAgent);
-    if (isWin && resolved.startsWith("http") && !resolved.includes("127.0.0.1") && (resolved.includes(".m3u8") || resolved.includes("workers.dev") || resolved.includes("moviebite") || resolved.includes("vidmoly") || resolved.includes("bright") || resolved.includes("nebula"))) {
+    // If resolved stream is a remote HTTP(S) m3u8 or video not yet proxied, wrap it with getStreamProxyUrl to guarantee zero CORS/Origin errors
+    if (resolved.startsWith("http") && !resolved.includes("127.0.0.1") && (
+      resolved.includes(".m3u8") ||
+      resolved.includes("workers.dev") ||
+      resolved.includes("moviebite") ||
+      resolved.includes("vidmoly") ||
+      resolved.includes("bright") ||
+      resolved.includes("nebula") ||
+      resolved.includes("cinextream") ||
+      resolved.includes("yomi") ||
+      resolved.includes("vkuser") ||
+      resolved.includes("ok.ru")
+    )) {
       try {
         return await getStreamProxyUrl(resolved);
       } catch {
@@ -379,6 +389,9 @@ export async function matchMetadataForStream(
 export function isSpecificStreamOrFile(url: string): boolean {
   const trimmed = url.trim();
   if (!trimmed) return false;
+  if (trimmed.startsWith("magnet:?")) return true;
+  if (isDebridResolvableUrl(trimmed)) return true;
+
   const clean = trimmed.split("?")[0].split("#")[0].toLowerCase();
 
   // Direct media extensions
@@ -402,7 +415,17 @@ export function isSpecificStreamOrFile(url: string): boolean {
     clean.endsWith(".opus") ||
     clean.endsWith(".epub") ||
     clean.endsWith(".pdf") ||
-    clean.endsWith(".mobi")
+    clean.endsWith(".mobi") ||
+    clean.endsWith(".zip") ||
+    clean.endsWith(".rar") ||
+    clean.endsWith(".7z") ||
+    clean.endsWith(".tar") ||
+    clean.endsWith(".gz") ||
+    clean.endsWith(".jpg") ||
+    clean.endsWith(".jpeg") ||
+    clean.endsWith(".png") ||
+    clean.endsWith(".webp") ||
+    clean.endsWith(".gif")
   ) {
     return true;
   }
@@ -417,7 +440,8 @@ export function isSpecificStreamOrFile(url: string): boolean {
     trimmed.includes("/post/") ||
     trimmed.includes("/video/") ||
     trimmed.includes("/e/") ||
-    trimmed.includes("/v/")
+    trimmed.includes("/v/") ||
+    trimmed.includes("pixeldrain.com/u/")
   );
 }
 

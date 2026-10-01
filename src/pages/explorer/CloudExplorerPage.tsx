@@ -6,7 +6,8 @@ import {
   Film, Music, FileArchive, FileImage, File, ArrowLeft, ChevronRight,
   ExternalLink, CheckCircle2, Loader2, RefreshCw, FolderOpen,
   CloudDownload, AlertCircle, Zap, BookOpen, ArrowRightLeft,
-  Pencil, Trash2, Plus, Info, Copy, Check, Eye, Play, X, Wrench
+  Pencil, Trash2, Plus, Info, Copy, Check, Eye, Play, X, Wrench,
+  ArrowUpDown, ArrowUp, ArrowDown
 } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -67,6 +68,8 @@ export function CloudExplorerPage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
+  const [sortField, setSortField] = useState<"name" | "size">("name");
+  const [sortDirection, setSortDirection] = useState<"asc" | "desc">("asc");
   const [activeDownloads, setActiveDownloads] = useState<Record<string, DownloadProgress>>({});
   const [transcodeTarget, setTranscodeTarget] = useState<{ sourceInput: string; title: string } | null>(null);
   const [showAudiobookConverter, setShowAudiobookConverter] = useState(false);
@@ -93,6 +96,7 @@ export function CloudExplorerPage() {
   const [copiedPath, setCopiedPath] = useState(false);
 
   const [imagePreview, setImagePreview] = useState<{ url: string; title: string; size: number } | null>(null);
+  const [imageBlobUrl, setImageBlobUrl] = useState<string | null>(null);
   const [textPreview, setTextPreview] = useState<{ content: string; title: string; loading: boolean } | null>(null);
   const [folderMatchTarget, setFolderMatchTarget] = useState<{ folderPath: string; folderName: string } | null>(null);
 
@@ -302,12 +306,28 @@ export function CloudExplorerPage() {
     setShowAudiobookConverter(true);
   };
 
-  // Filter items by search query
+  // Filter and sort items by query, sortField, and sortDirection
   const filteredItems = useMemo(() => {
-    if (!searchQuery.trim()) return items;
-    const q = searchQuery.toLowerCase();
-    return items.filter((item) => item.name.toLowerCase().includes(q));
-  }, [items, searchQuery]);
+    let list = items;
+    if (searchQuery.trim()) {
+      const q = searchQuery.toLowerCase();
+      list = list.filter((item) => item.name.toLowerCase().includes(q));
+    }
+    return [...list].sort((a, b) => {
+      // Keep directories together at the top
+      if (a.is_dir && !b.is_dir) return -1;
+      if (!a.is_dir && b.is_dir) return 1;
+
+      let cmp = 0;
+      if (sortField === "size") {
+        cmp = (a.size || 0) - (b.size || 0);
+      } else {
+        cmp = a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" });
+      }
+
+      return sortDirection === "asc" ? cmp : -cmp;
+    });
+  }, [items, searchQuery, sortField, sortDirection]);
 
   const handleDownloadFile = async (item: RcloneListItem) => {
     if (!rcloneConfigPath) return;
@@ -771,6 +791,50 @@ export function CloudExplorerPage() {
             />
           </div>
 
+          {/* Sort Controls */}
+          <div className="flex items-center gap-1 bg-panel border border-border rounded-xl p-0.5 text-xs text-subtle">
+            <button
+              type="button"
+              onClick={() => {
+                if (sortField === "name") {
+                  setSortDirection((d) => (d === "asc" ? "desc" : "asc"));
+                } else {
+                  setSortField("name");
+                  setSortDirection("asc");
+                }
+              }}
+              className={`px-2 py-1 rounded-lg transition-colors flex items-center gap-1 ${
+                sortField === "name" ? "bg-accent/15 text-accent font-semibold" : "hover:text-bright"
+              }`}
+              title="Sort by Name"
+            >
+              <span>Name</span>
+              {sortField === "name" && (
+                <span>{sortDirection === "asc" ? "↑" : "↓"}</span>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (sortField === "size") {
+                  setSortDirection((d) => (d === "asc" ? "desc" : "asc"));
+                } else {
+                  setSortField("size");
+                  setSortDirection("desc");
+                }
+              }}
+              className={`px-2 py-1 rounded-lg transition-colors flex items-center gap-1 ${
+                sortField === "size" ? "bg-accent/15 text-accent font-semibold" : "hover:text-bright"
+              }`}
+              title="Sort by Size"
+            >
+              <span>Size</span>
+              {sortField === "size" && (
+                <span>{sortDirection === "asc" ? "↑" : "↓"}</span>
+              )}
+            </button>
+          </div>
+
           {currentFolderAudioFiles.length > 0 && (
             <button
               onClick={handleConvertCurrentFolder}
@@ -846,7 +910,7 @@ export function CloudExplorerPage() {
         ) : (
           <div className="border border-border/80 rounded-2xl overflow-hidden bg-surface/30">
             {/* Table Header */}
-            <div className="grid grid-cols-12 px-5 py-3 border-b border-border/60 bg-panel/60 text-subtle font-mono text-[11px] uppercase tracking-wider items-center">
+            <div className="grid grid-cols-12 px-5 py-3 border-b border-border/60 bg-panel/60 text-subtle font-mono text-[11px] uppercase tracking-wider items-center select-none">
               <div className="col-span-7 sm:col-span-8 flex items-center gap-3">
                 <input
                   type="checkbox"
@@ -861,9 +925,43 @@ export function CloudExplorerPage() {
                   className="w-3.5 h-3.5 rounded accent-accent cursor-pointer"
                   title="Select all items in folder"
                 />
-                <span>Name</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (sortField === "name") {
+                      setSortDirection((d) => (d === "asc" ? "desc" : "asc"));
+                    } else {
+                      setSortField("name");
+                      setSortDirection("asc");
+                    }
+                  }}
+                  className="flex items-center gap-1.5 hover:text-bright transition-colors uppercase tracking-wider font-mono text-[11px]"
+                >
+                  <span>Name</span>
+                  {sortField === "name" && (
+                    <span className="text-accent">{sortDirection === "asc" ? "↑" : "↓"}</span>
+                  )}
+                </button>
               </div>
-              <div className="col-span-3 sm:col-span-2 text-right">Size</div>
+              <div className="col-span-3 sm:col-span-2 text-right">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (sortField === "size") {
+                      setSortDirection((d) => (d === "asc" ? "desc" : "asc"));
+                    } else {
+                      setSortField("size");
+                      setSortDirection("desc");
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 hover:text-bright transition-colors uppercase tracking-wider font-mono text-[11px]"
+                >
+                  <span>Size</span>
+                  {sortField === "size" && (
+                    <span className="text-accent">{sortDirection === "asc" ? "↑" : "↓"}</span>
+                  )}
+                </button>
+              </div>
               <div className="col-span-2 text-right">Actions</div>
             </div>
 
@@ -1017,10 +1115,10 @@ export function CloudExplorerPage() {
                               handlePreviewFile(item);
                             }}
                             className="p-1.5 rounded-lg bg-accent/15 hover:bg-accent text-accent hover:text-void border border-accent/30 hover:border-accent transition-all flex items-center gap-1 text-[11px] font-mono px-2"
-                            title={`Preview / Play "${item.name}"`}
+                            title={`Preview "${item.name}"`}
                           >
-                            <Play size={12} fill="currentColor" />
-                            <span className="hidden sm:inline">Play</span>
+                            <Eye size={12} />
+                            <span className="hidden sm:inline">Preview</span>
                           </button>
                           <button
                             onClick={() => handleOpenTransferSingle(item)}
@@ -1427,7 +1525,7 @@ export function CloudExplorerPage() {
                   }}
                   className="btn-primary text-xs py-2 px-4 flex items-center gap-1.5"
                 >
-                  <Play size={13} fill="currentColor" />
+                  <Eye size={13} />
                   <span>Open Preview</span>
                 </button>
               )}
@@ -1440,18 +1538,49 @@ export function CloudExplorerPage() {
       {imagePreview && (
         <div
           className="fixed inset-0 z-50 bg-black/90 backdrop-blur-md flex flex-col items-center justify-center p-4 cursor-pointer"
-          onClick={() => setImagePreview(null)}
+          onClick={() => {
+            if (imageBlobUrl) {
+              URL.revokeObjectURL(imageBlobUrl);
+              setImageBlobUrl(null);
+            }
+            setImagePreview(null);
+          }}
         >
           <div className="relative max-w-4xl max-h-[85vh] flex flex-col items-center" onClick={(e) => e.stopPropagation()}>
             <div className="w-full flex items-center justify-between pb-3 text-white">
               <div className="font-body text-sm font-medium truncate max-w-md">{imagePreview.title}</div>
-              <button onClick={() => setImagePreview(null)} className="p-1 rounded-lg bg-white/10 hover:bg-white/20 text-white">
+              <button
+                onClick={() => {
+                  if (imageBlobUrl) {
+                    URL.revokeObjectURL(imageBlobUrl);
+                    setImageBlobUrl(null);
+                  }
+                  setImagePreview(null);
+                }}
+                className="p-1 rounded-lg bg-white/10 hover:bg-white/20 text-white"
+              >
                 <X size={18} />
               </button>
             </div>
             <img
-              src={imagePreview.url}
+              src={imageBlobUrl || imagePreview.url}
               alt={imagePreview.title}
+              onError={async () => {
+                if (!imageBlobUrl) {
+                  try {
+                    const r = await fetch(imagePreview.url);
+                    const b = await r.blob();
+                    const objectUrl = URL.createObjectURL(
+                      new Blob([await b.arrayBuffer()], {
+                        type: imagePreview.title.toLowerCase().endsWith(".webp") ? "image/webp" : "image/jpeg",
+                      })
+                    );
+                    setImageBlobUrl(objectUrl);
+                  } catch (e) {
+                    console.warn("Failed loading image preview blob fallback:", e);
+                  }
+                }
+              }}
               className="max-w-full max-h-[75vh] rounded-xl object-contain shadow-2xl border border-white/10"
             />
           </div>

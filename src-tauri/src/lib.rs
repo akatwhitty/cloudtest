@@ -112,6 +112,7 @@ pub fn run() {
             commands::artwork::save_cached_vault_photo,
             commands::artwork::clear_vault_photo_cache,
             commands::artwork::vault_photo_cache_stats,
+            commands::artwork::generate_screencap,
             commands::vault_crypto::prepare_vault_photo,
             commands::vault_crypto::batch_prepare_vault_photos,
             commands::library_db::library_load_all,
