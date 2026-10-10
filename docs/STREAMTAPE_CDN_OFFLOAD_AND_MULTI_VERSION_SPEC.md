@@ -76,3 +76,15 @@ $$\text{Priority 1: True Local Disk} \;\longrightarrow\; \text{Priority 2: Strea
 * **Safety Caps:**
   * **Time-Capped:** The job runs for a maximum of **1 hour** per execution cycle to prevent prolonged transfer sessions.
   * **Transfer Throttling:** Strict concurrency limit (`--transfers 1` or `--transfers 2`) to protect primary cloud storage from rate-limiting triggers.
+
+---
+
+## 5. Technical Implementation Reference
+For detailed configuration on:
+- Bundling AList v3.64.0+ binaries for Linux, Flatpak, and Windows
+- Setting up the universal admin password (`rcloneflix`)
+- SQLite `x_storages` table settings (`native_proxy`, `down_proxy_sign = 0`, `extract_folder = 'front'`, `enable_sign = 0`)
+- Rclone remote block injection (`url = http://127.0.0.1:5244/dav/streamtape`)
+
+See the comprehensive guide in [`docs/ALIST_STREAMTAPE_SETUP_GUIDE.md`](ALIST_STREAMTAPE_SETUP_GUIDE.md).
+

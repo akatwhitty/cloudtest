@@ -19,6 +19,7 @@ type Props = {
   onReScan: () => void;
   isScanning: boolean;
   onJumpToChapter?: (chapter: AlignedChapter) => void;
+  onOpenKaggleAlign?: () => void;
 };
 
 function formatTime(seconds: number): string {
@@ -41,6 +42,7 @@ export function ChapterAlignmentModal({
   onReScan,
   isScanning,
   onJumpToChapter,
+  onOpenKaggleAlign,
 }: Props) {
   if (!isOpen) return null;
 
@@ -76,15 +78,27 @@ export function ChapterAlignmentModal({
                 <strong>{chapters.length} Chapters Aligned:</strong> Audio chapters from ffprobe metadata are mapped directly to EPUB Table of Contents landmarks.
               </p>
             </div>
-            <button
-              onClick={onReScan}
-              disabled={isScanning}
-              title="Re-scan and realign chapters"
-              className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-accent text-void text-[11px] font-semibold hover:bg-accent/80 transition-all flex-shrink-0 disabled:opacity-50"
-            >
-              <RefreshCw size={12} className={isScanning ? "animate-spin" : ""} />
-              <span>{isScanning ? "Scanning…" : "Re-Scan"}</span>
-            </button>
+            <div className="flex items-center gap-2 flex-shrink-0">
+              {onOpenKaggleAlign && (
+                <button
+                  onClick={onOpenKaggleAlign}
+                  title="Generate exact SMIL overlays with free Kaggle T4 GPU"
+                  className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500/20 border border-amber-500/40 text-amber-300 text-[11px] font-semibold hover:bg-amber-500/30 transition-all"
+                >
+                  <Sparkles size={12} />
+                  <span>Kaggle T4 GPU</span>
+                </button>
+              )}
+              <button
+                onClick={onReScan}
+                disabled={isScanning}
+                title="Re-scan and realign chapters"
+                className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-accent text-void text-[11px] font-semibold hover:bg-accent/80 transition-all flex-shrink-0 disabled:opacity-50"
+              >
+                <RefreshCw size={12} className={isScanning ? "animate-spin" : ""} />
+                <span>{isScanning ? "Scanning…" : "Re-Scan"}</span>
+              </button>
+            </div>
           </div>
 
           {/* Chapter Alignment List */}

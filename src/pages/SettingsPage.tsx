@@ -1,10 +1,13 @@
 import { useState, useEffect, useMemo, useRef } from "react";
 import {
   Folder, Lock, RefreshCw, Key, Shield, AlertCircle, Play,
-  Trash2, Plus, Edit2, X, Cloud, EyeOff, Save, Check, HardDrive, Share2, Compass,
-  Zap, ExternalLink, Loader2, Radio, Tv, Wifi, Copy, Cast, Globe,
+  Trash2, Plus, Edit2, X, Cloud, Eye, EyeOff, Save, Check, HardDrive, Share2, Compass,
+  Zap, ExternalLink, Loader2, Radio, Tv, Wifi, Copy, Cast, Globe, Film, Server, CloudUpload, Send,
+  BookOpen, Sparkles, Cpu,
 } from "lucide-react";
+import { invoke } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
+import { runAutoStreamtapeOffload } from "../lib/streamtapeOffload";
 import {
   startDlnaServer,
   stopDlnaServer,
@@ -50,8 +53,15 @@ import {
   importKaggleJson,
   useCloudTranscodeStore,
 } from "../lib/kaggleTranscode";
+import {
+  testStorytellerConnection,
+  fetchStorytellerBooks,
+  type StorytellerBook,
+} from "../lib/storyteller";
+import { useCloudAlignStore } from "../lib/kaggleAligner";
+import { testGitHubActionsConnection } from "../lib/cloudWorkerRouter";
 
-type SettingsSection = "libraries" | "passes" | "apikeys" | "playback" | "rclone" | "adult" | "sync" | "diagnostics" | "trakt" | "transcoder" | "dlna" | "debrid";
+type SettingsSection = "libraries" | "passes" | "apikeys" | "playback" | "rclone" | "adult" | "sync" | "diagnostics" | "trakt" | "transcoder" | "dlna" | "debrid" | "streamtape" | "telegram" | "storyteller";
 
 const LIBRARY_TYPES: { value: LibraryType; label: string }[] = [
   { value: "movies", label: "Movies" },
@@ -91,6 +101,8 @@ export function SettingsPage() {
     clearAdultPin,
     issuedPasses,
     removeIssuedPass,
+    simklSettings,
+    setSimklSettings,
     traktSettings,
     setTraktSettings,
     kaggleUsername,
@@ -106,6 +118,10 @@ export function SettingsPage() {
     setDebridConfig,
     rcloneSettings,
     setRcloneSettings,
+    storytellerConfig,
+    setStorytellerConfig,
+    ghaConfig,
+    setGhaConfig,
   } = useAppStore();
 
   const [section, setSection] = useState<SettingsSection>("libraries");
@@ -148,6 +164,24 @@ export function SettingsPage() {
   const [kaggleTestResult, setKaggleTestResult] = useState<{ ok: boolean; message: string } | null>(null);
   const [syncingPasses, setSyncingPasses] = useState(false);
 
+  // GitHub Actions Worker Rotation states
+  const [ghaEnabled, setGhaEnabled] = useState(ghaConfig?.enabled ?? false);
+  const [ghaTokenInput, setGhaTokenInput] = useState(ghaConfig?.token ?? "");
+  const [ghaOwnerInput, setGhaOwnerInput] = useState(ghaConfig?.owner ?? "");
+  const [ghaRepoInput, setGhaRepoInput] = useState(ghaConfig?.repo ?? "");
+  const [testingGha, setTestingGha] = useState(false);
+  const [ghaTestResult, setGhaTestResult] = useState<{ ok: boolean; message: string } | null>(null);
+  const [savedGha, setSavedGha] = useState(false);
+
+  useEffect(() => {
+    if (ghaConfig) {
+      setGhaEnabled(ghaConfig.enabled);
+      setGhaTokenInput(ghaConfig.token);
+      setGhaOwnerInput(ghaConfig.owner);
+      setGhaRepoInput(ghaConfig.repo);
+    }
+  }, [ghaConfig]);
+
   useEffect(() => {
     if (section === "passes") {
       syncIssuedPasses().catch(() => {});
@@ -181,6 +215,16 @@ export function SettingsPage() {
   const [testingDebrid, setTestingDebrid] = useState<string | null>(null);
   const [debridTestResult, setDebridTestResult] = useState<{ provider: string; ok: boolean; message: string } | null>(null);
   const [savedDebrid, setSavedDebrid] = useState(false);
+
+  // Storyteller states
+  const [storytellerUrl, setStorytellerUrl] = useState(storytellerConfig?.serverUrl || "");
+  const [storytellerApiKey, setStorytellerApiKey] = useState(storytellerConfig?.apiKey || "");
+  const [storytellerAutoSync, setStorytellerAutoSync] = useState(storytellerConfig?.autoSync ?? false);
+  const [testingStoryteller, setTestingStoryteller] = useState(false);
+  const [storytellerTestResult, setStorytellerTestResult] = useState<{ ok: boolean; message: string; bookCount?: number } | null>(null);
+  const [fetchingStorytellerBooks, setFetchingStorytellerBooks] = useState(false);
+  const [storytellerBooks, setStorytellerBooks] = useState<StorytellerBook[]>([]);
+  const [savedStoryteller, setSavedStoryteller] = useState(false);
 
   useEffect(() => {
     return () => {
@@ -378,6 +422,42 @@ export function SettingsPage() {
     }
   };
 
+  const handleSaveGha = () => {
+    setGhaConfig({
+      enabled: ghaEnabled,
+      token: ghaTokenInput.trim(),
+      owner: ghaOwnerInput.trim(),
+      repo: ghaRepoInput.trim(),
+    });
+    setSavedGha(true);
+    useToastStore.getState().addToast("Saved GitHub Actions runner configuration", "success");
+    setTimeout(() => setSavedGha(false), 2000);
+  };
+
+  const handleTestGha = async () => {
+    setTestingGha(true);
+    setGhaTestResult(null);
+    try {
+      const res = await testGitHubActionsConnection(
+        ghaTokenInput.trim(),
+        ghaOwnerInput.trim(),
+        ghaRepoInput.trim()
+      );
+      setGhaTestResult(res);
+      if (res.ok) {
+        useToastStore.getState().addToast(res.message, "success");
+      } else {
+        useToastStore.getState().addToast(res.message, "error");
+      }
+    } catch (err: any) {
+      const msg = err?.message || "Failed to test GitHub Actions connection";
+      setGhaTestResult({ ok: false, message: msg });
+      useToastStore.getState().addToast(msg, "error");
+    } finally {
+      setTestingGha(false);
+    }
+  };
+
   useEffect(() => {
     if (section === "transcoder" && (!kaggleUserInput || !kaggleKeyInput)) {
       loadKaggleCredentials().then((creds) => {
@@ -394,52 +474,62 @@ export function SettingsPage() {
   const handleSaveTraktCredentials = async () => {
     const cid = traktClientIdInput.trim();
     setTraktSettings({
-      enabled: true,
       clientId: cid,
       accessToken: traktTokenInput.trim(),
       discoveryShelvesEnabled: true,
+      enabled: true,
     });
     setSavedTrakt(true);
-    useToastStore.getState().addToast("Credentials saved! Updating discovery shelves...", "success");
+    useToastStore.getState().addToast("Simkl credentials saved! Updating discovery shelves...", "success");
     setTimeout(() => setSavedTrakt(false), 2000);
-    if (cid) {
-      setRefreshingTrakt(true);
-      let ok = await refreshSimklDiscovery(true);
-      if (!ok) {
-        ok = await refreshTraktDiscovery(true);
-      }
-      setRefreshingTrakt(false);
-      if (ok) {
-        useToastStore.getState().addToast("Discovery shelves updated!", "success");
-      }
+    setRefreshingTrakt(true);
+    const ok = await refreshSimklDiscovery(true);
+    setRefreshingTrakt(false);
+    if (ok) {
+      useToastStore.getState().addToast("Discovery shelves updated!", "success");
     }
+  };
+
+  const handleDisconnectSimkl = () => {
+    const store = useAppStore.getState();
+    store.setSimklSettings({
+      accessToken: "",
+      scrobbleEnabled: false,
+    });
+    setTraktTokenInput("");
+    useToastStore.getState().addToast("Simkl account disconnected.", "info");
   };
 
   const handleRefreshTraktDiscoveryNow = async () => {
     setRefreshingTrakt(true);
-    let ok = await refreshSimklDiscovery(true);
-    if (!ok) {
-      ok = await refreshTraktDiscovery(true);
-    }
+    const ok = await refreshSimklDiscovery(true);
     setRefreshingTrakt(false);
     if (ok) {
       useToastStore.getState().addToast("Discovery shelves updated!", "success");
     } else {
-      useToastStore.getState().addToast("Failed to refresh discovery shelves. Check your API Client ID.", "error");
+      useToastStore.getState().addToast("Failed to refresh discovery shelves.", "error");
     }
   };
 
   const handleStartSimklPin = async () => {
+    const cid = traktClientIdInput.trim() || simklSettings?.clientId?.trim();
+    if (!cid) {
+      useToastStore.getState().addToast(
+        "Please enter your Simkl Client ID first. Click the link to create a free app in 10 seconds.",
+        "error"
+      );
+      return;
+    }
     setIsPinRequesting(true);
     try {
-      const pin = await getSimklPin(traktClientIdInput);
+      const pin = await getSimklPin(cid);
       setSimklPinState(pin);
       if (pinPollIntervalRef.current) clearInterval(pinPollIntervalRef.current);
 
       const pollInterval = Math.max(pin.interval || 5, 3) * 1000;
       pinPollIntervalRef.current = setInterval(async () => {
         try {
-          const res = await pollSimklPin(pin.user_code, traktClientIdInput);
+          const res = await pollSimklPin(pin.user_code, cid);
           if (res.result === "OK" && res.access_token) {
             if (pinPollIntervalRef.current) {
               clearInterval(pinPollIntervalRef.current);
@@ -447,9 +537,9 @@ export function SettingsPage() {
             }
             setSimklPinState(null);
             setTraktTokenInput(res.access_token);
-            const cid = traktClientIdInput.trim() || DEFAULT_SIMKL_CLIENT_ID;
             setTraktClientIdInput(cid);
-            setTraktSettings({
+            const store = useAppStore.getState();
+            store.setSimklSettings({
               clientId: cid,
               accessToken: res.access_token,
               enabled: true,
@@ -546,6 +636,46 @@ export function SettingsPage() {
     }
   };
 
+  const handleSaveStoryteller = () => {
+    setStorytellerConfig({
+      serverUrl: storytellerUrl.trim(),
+      apiKey: storytellerApiKey.trim(),
+      autoSync: storytellerAutoSync,
+    });
+    setSavedStoryteller(true);
+    setTimeout(() => setSavedStoryteller(false), 2000);
+    useToastStore.getState().addToast("Storyteller settings saved", "success");
+  };
+
+  const handleTestStoryteller = async () => {
+    setTestingStoryteller(true);
+    setStorytellerTestResult(null);
+    try {
+      const res = await testStorytellerConnection(storytellerUrl.trim(), storytellerApiKey.trim());
+      setStorytellerTestResult(res);
+      if (res.ok) {
+        handleSaveStoryteller();
+      }
+    } catch (e: any) {
+      setStorytellerTestResult({ ok: false, message: e?.message || "Failed to reach server." });
+    } finally {
+      setTestingStoryteller(false);
+    }
+  };
+
+  const handleFetchStorytellerBooks = async () => {
+    setFetchingStorytellerBooks(true);
+    try {
+      const books = await fetchStorytellerBooks(storytellerUrl.trim(), storytellerApiKey.trim());
+      setStorytellerBooks(books);
+      useToastStore.getState().addToast(`Loaded ${books.length} synced books from Storyteller!`, "success");
+    } catch (e: any) {
+      useToastStore.getState().addToast("Failed to fetch books from Storyteller", "error");
+    } finally {
+      setFetchingStorytellerBooks(false);
+    }
+  };
+
   const handleBrowseRcloneConfig = async () => {
     try {
       const selected = await pickRcloneConfig();
@@ -609,6 +739,8 @@ export function SettingsPage() {
   const [backupFolder, setBackupFolder] = useState(
     () => localStorage.getItem("rcloneflix-backup-folder") ?? ""
   );
+  const [backupPassphrase, setBackupPassphrase] = useState("");
+  const [showPassphrase, setShowPassphrase] = useState(false);
   const [showBackupBrowser, setShowBackupBrowser] = useState<"folder" | "file" | null>(null);
   const [artStats, setArtStats] = useState<{ files: number; bytes: number } | null>(null);
   const [photoStats, setPhotoStats] = useState<{ files: number; bytes: number } | null>(null);
@@ -627,9 +759,17 @@ export function SettingsPage() {
   const handleRemoteBackup = async () => {
     setSyncMsg("Backing up…");
     try {
-      const bytes = await backupToRemote(backupFolder.trim());
-      setSyncMsg(`✓ Backed up (${(bytes / 1024).toFixed(0)} KB)`);
-      useToastStore.getState().addToast("Backup written to remote", "success");
+      const isEncrypted = Boolean(backupPassphrase.trim());
+      const bytes = await backupToRemote(backupFolder.trim(), backupPassphrase.trim() || undefined);
+      setSyncMsg(`✓ Backed up (${(bytes / 1024).toFixed(0)} KB)${isEncrypted ? " [AES-256]" : ""}`);
+      useToastStore
+        .getState()
+        .addToast(
+          isEncrypted
+            ? "Encrypted backup (AES-256-GCM) written to remote"
+            : "Backup written to remote",
+          "success"
+        );
     } catch (e) {
       setSyncMsg("");
       useToastStore.getState().addToast(`Backup failed: ${e}`, "error", 8000);
@@ -640,7 +780,9 @@ export function SettingsPage() {
   const handleRemoteRestore = async (remotePath: string) => {
     setSyncMsg("Restoring…");
     try {
-      const r = await restoreFromRemote(remotePath);
+      const r = await restoreFromRemote(remotePath, {
+        passphrase: backupPassphrase.trim() || undefined,
+      });
       setSyncMsg("");
       useToastStore
         .getState()
@@ -651,7 +793,18 @@ export function SettingsPage() {
         );
     } catch (e) {
       setSyncMsg("");
-      useToastStore.getState().addToast(`Restore failed: ${e}`, "error", 8000);
+      const msg = e instanceof Error ? e.message : String(e);
+      if (msg.includes("ENCRYPTED_BACKUP")) {
+        useToastStore
+          .getState()
+          .addToast(
+            "Encrypted backup detected! Please enter the Backup Passphrase below and click restore again.",
+            "error",
+            10000
+          );
+      } else {
+        useToastStore.getState().addToast(`Restore failed: ${msg}`, "error", 8000);
+      }
     }
   };
 
@@ -677,7 +830,15 @@ export function SettingsPage() {
 
   const handleAddLibrary = () => {
     if (!newLib) return;
-    const cleanPaths = newLib.remotePaths.map((p) => p.trim()).filter(Boolean);
+    const cleanPaths = newLib.remotePaths
+      .map((p) => {
+        const trimmed = p.trim();
+        if (trimmed && !trimmed.includes(":") && !trimmed.startsWith("/") && !trimmed.startsWith(".") && !trimmed.startsWith("\\")) {
+          return `${trimmed}:`;
+        }
+        return trimmed;
+      })
+      .filter(Boolean);
     if (!newLib.name.trim() || cleanPaths.length === 0) {
       useToastStore.getState().addToast("Please provide a name and at least one folder path (remote or local)", "error");
       return;
@@ -712,7 +873,15 @@ export function SettingsPage() {
 
   const handleSaveLibEdit = () => {
     if (!editingLib) return;
-    const cleanPaths = editingLib.remotePaths.map((p) => p.trim()).filter(Boolean);
+    const cleanPaths = editingLib.remotePaths
+      .map((p) => {
+        const trimmed = p.trim();
+        if (trimmed && !trimmed.includes(":") && !trimmed.startsWith("/") && !trimmed.startsWith(".") && !trimmed.startsWith("\\")) {
+          return `${trimmed}:`;
+        }
+        return trimmed;
+      })
+      .filter(Boolean);
     if (cleanPaths.length === 0) {
       useToastStore.getState().addToast("Please provide at least one valid folder path (remote or local)", "error");
       return;
@@ -864,6 +1033,30 @@ export function SettingsPage() {
             }`}
           >
             <Globe size={16} /> Easynews &amp; Debrid
+          </button>
+          <button
+            onClick={() => setSection("streamtape")}
+            className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg font-body text-sm transition-colors ${
+              section === "streamtape" ? "bg-panel text-accent font-semibold" : "text-subtle hover:text-text"
+            }`}
+          >
+            <Film size={16} /> Streamtape &amp; AList
+          </button>
+          <button
+            onClick={() => setSection("telegram")}
+            className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg font-body text-sm transition-colors ${
+              section === "telegram" ? "bg-panel text-accent font-semibold" : "text-subtle hover:text-text"
+            }`}
+          >
+            <Send size={16} /> Telegram Uploader
+          </button>
+          <button
+            onClick={() => setSection("storyteller")}
+            className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg font-body text-sm transition-colors ${
+              section === "storyteller" ? "bg-panel text-accent font-semibold" : "text-subtle hover:text-text"
+            }`}
+          >
+            <BookOpen size={16} /> Storyteller &amp; Alignment
           </button>
         </nav>
 
@@ -1748,6 +1941,32 @@ export function SettingsPage() {
               </p>
             </div>
 
+            <div>
+              <label className="text-sm font-heading font-medium text-white mb-1.5 flex items-center justify-between">
+                <span>Backup Passphrase (Optional AES-256-GCM Encryption)</span>
+                <span className="text-[10px] font-mono text-accent">Zero-Knowledge</span>
+              </label>
+              <div className="relative">
+                <input
+                  type={showPassphrase ? "text" : "password"}
+                  value={backupPassphrase}
+                  onChange={(e) => setBackupPassphrase(e.target.value)}
+                  placeholder="Enter passphrase to encrypt on backup or decrypt on restore"
+                  className="input-field text-sm font-mono w-full pr-10"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassphrase(!showPassphrase)}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 text-white/50 hover:text-white"
+                >
+                  {showPassphrase ? <EyeOff size={16} /> : <Eye size={16} />}
+                </button>
+              </div>
+              <p className="text-xs text-subtle mt-1">
+                If specified, sensitive API tokens, rclone configs, and library paths are encrypted with PBKDF2 + AES-256-GCM before writing to the cloud.
+              </p>
+            </div>
+
             {syncMsg && <p className="text-xs font-mono text-accent">{syncMsg}</p>}
             {syncState.error && (
               <p className="text-xs font-mono text-danger bg-danger/10 p-3 rounded-lg break-all">
@@ -2173,9 +2392,9 @@ export function SettingsPage() {
         {section === "trakt" && (
           <div className="max-w-2xl space-y-8">
             <div>
-              <h3 className="font-display text-2xl text-bright mb-1">SCROBBLING & DISCOVERY</h3>
+              <h3 className="font-display text-2xl text-bright mb-1">SIMKL SCROBBLER & DISCOVERY</h3>
               <p className="text-subtle font-body text-sm">
-                Optional playback scrobbling and curated discovery shelves powered by Simkl (100% Free) or Trakt.tv.
+                100% free playback scrobbling and curated discovery shelves powered by Simkl. No VIP subscription or Plex Pass required.
               </p>
             </div>
 
@@ -2194,29 +2413,35 @@ export function SettingsPage() {
             {/* Master Toggle */}
             <div className="p-5 rounded-xl bg-panel border border-border flex items-center justify-between">
               <div>
-                <p className="text-sm font-body font-semibold text-bright">Enable Scrobbler & Discovery</p>
+                <p className="text-sm font-body font-semibold text-bright">Enable Simkl Scrobbler & Discovery</p>
                 <p className="text-xs text-subtle font-body mt-0.5">
                   Allows scrobbling watch progress and enabling 48-hour discovery shelves.
                 </p>
               </div>
               <button
                 type="button"
-                onClick={() => setTraktSettings({ enabled: !traktSettings?.enabled })}
+                onClick={() => {
+                  const curr = simklSettings?.enabled;
+                  setSimklSettings({ enabled: !curr });
+                  if (!curr) {
+                    setTimeout(() => refreshSimklDiscovery(true), 50);
+                  }
+                }}
                 className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
-                  traktSettings?.enabled ? "bg-accent" : "bg-white/10"
+                  simklSettings?.enabled ? "bg-accent" : "bg-white/10"
                 }`}
               >
                 <span
                   className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
-                    traktSettings?.enabled ? "translate-x-5 bg-void" : "translate-x-0"
+                    simklSettings?.enabled ? "translate-x-5 bg-void" : "translate-x-0"
                   }`}
                 />
               </button>
             </div>
 
-            {traktSettings?.enabled && (
+            {simklSettings?.enabled && (
               <div className="space-y-6">
-                {/* Simkl Fast Connect Box */}
+                {/* Simkl Connection Box */}
                 <div className="p-5 rounded-xl bg-panel border border-border space-y-4">
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <div>
@@ -2225,55 +2450,73 @@ export function SettingsPage() {
                         <span className="text-[10px] px-1.5 py-0.5 rounded bg-accent/20 text-accent font-mono font-medium">1-Click PIN Auth</span>
                       </div>
                       <p className="text-xs text-subtle font-body mt-0.5">
-                        Authorize scrobbling and cloud discovery in seconds. Requires a free Simkl App Client ID from{" "}
-                        <a
-                          href="https://simkl.com/apps/"
-                          target="_blank"
-                          rel="noreferrer"
-                          className="text-accent hover:underline font-medium"
-                        >
-                          simkl.com/apps
-                        </a>.
+                        {simklSettings?.accessToken
+                          ? "Connected to Simkl. Watch progress scrobbling is active."
+                          : "Pair your Simkl account to automatically scrobble watched movies and TV episodes."}
                       </p>
                     </div>
 
-                    {!simklPinState && (
-                      <button
-                        type="button"
-                        onClick={handleStartSimklPin}
-                        disabled={isPinRequesting}
-                        className="btn-accent text-xs py-1.5 px-3 flex items-center gap-1.5 shrink-0"
-                      >
-                        {isPinRequesting ? <Loader2 size={13} className="animate-spin" /> : <Key size={13} />}
-                        <span>{isPinRequesting ? "Connecting…" : "Get Simkl PIN"}</span>
-                      </button>
-                    )}
-                  </div>
-
-                  {!traktClientIdInput.trim() && !simklPinState && (
-                    <div className="p-3 rounded-lg bg-surface/60 border border-accent/20 space-y-2">
-                      <label className="block text-[11px] font-medium text-text">
-                        Enter your Simkl App Client ID to begin PIN authorization:
-                      </label>
+                    {simklSettings?.accessToken ? (
                       <div className="flex items-center gap-2">
-                        <input
-                          type="text"
-                          value={traktClientIdInput}
-                          onChange={(e) => setTraktClientIdInput(e.target.value)}
-                          placeholder="Paste Client ID from simkl.com/apps..."
-                          className="input-field flex-1 text-xs font-mono"
-                        />
+                        <span className="text-xs px-2.5 py-1 rounded bg-green-500/20 text-green-400 font-medium flex items-center gap-1.5">
+                          <Check size={13} /> Connected
+                        </span>
+                        <button
+                          type="button"
+                          onClick={handleDisconnectSimkl}
+                          className="btn-secondary text-xs py-1 px-2.5 text-subtle hover:text-red-400"
+                        >
+                          Disconnect
+                        </button>
+                      </div>
+                    ) : (
+                      !simklPinState && (
                         <button
                           type="button"
                           onClick={handleStartSimklPin}
-                          disabled={isPinRequesting || !traktClientIdInput.trim()}
-                          className="btn-primary text-xs py-1.5 px-3 shrink-0 disabled:opacity-50"
+                          disabled={isPinRequesting}
+                          className="btn-accent text-xs py-1.5 px-3 flex items-center gap-1.5 shrink-0"
                         >
-                          Continue
+                          {isPinRequesting ? <Loader2 size={13} className="animate-spin" /> : <Key size={13} />}
+                          <span>{isPinRequesting ? "Connecting…" : "Get Simkl PIN"}</span>
                         </button>
-                      </div>
+                      )
+                    )}
+                  </div>
+
+                  {/* Simkl Client ID Field */}
+                  <div className="p-4 rounded-lg bg-surface/60 border border-border/80 space-y-2">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+                      <label className="text-xs font-semibold text-text font-body">
+                        Simkl App Client ID:
+                      </label>
+                      <a
+                        href="https://simkl.com/settings/developer/app/new/"
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-[11px] text-accent hover:underline flex items-center gap-1 font-medium"
+                      >
+                        <span>Create free Simkl App (10 sec)</span>
+                        <ExternalLink size={10} />
+                      </a>
                     </div>
-                  )}
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        value={traktClientIdInput}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setTraktClientIdInput(val);
+                          setSimklSettings({ clientId: val.trim() });
+                        }}
+                        placeholder="Paste your Simkl Client ID here"
+                        className="input-field text-xs py-1.5 flex-1 font-mono"
+                      />
+                    </div>
+                    <p className="text-[11px] text-subtle font-body leading-relaxed">
+                      To get a Client ID: Open Simkl Developer settings, name your app anything (e.g. "RcloneFlix"), select App Type <span className="text-accent font-medium">"Native / TV / Other"</span>, set Redirect URI to <span className="font-mono text-white/80">urn:ietf:wg:oauth:2.0:oob</span>, copy the Client ID and paste it here.
+                    </p>
+                  </div>
 
                   {simklPinState && (
                     <div className="p-4 rounded-lg bg-black/40 border border-accent/40 space-y-3 font-body">
@@ -2323,66 +2566,35 @@ export function SettingsPage() {
                       </div>
                     </div>
                   )}
-                </div>
 
-                {/* Manual Credentials */}
-                <div className="p-5 rounded-xl bg-panel border border-border space-y-4">
-                  <h4 className="text-sm font-body font-semibold text-bright">Manual API Credentials</h4>
-                  <div>
-                    <label className="block text-xs font-body text-subtle mb-1.5">
-                      Client ID (Simkl or Trakt)
-                    </label>
-                    <input
-                      type="text"
-                      value={traktClientIdInput}
-                      onChange={(e) => setTraktClientIdInput(e.target.value)}
-                      placeholder="e.g. 5f8a2..."
-                      className="input-field w-full text-sm font-mono"
-                    />
-                    <p className="text-[11px] text-subtle mt-1.5 leading-relaxed">
-                      <span className="text-accent font-semibold">Simkl (Recommended — 100% Free, No VIP):</span> Register a free app at{" "}
-                      <a
-                        href="https://simkl.com/apps/"
-                        target="_blank"
-                        rel="noreferrer"
-                        className="text-accent hover:underline"
-                      >
-                        simkl.com/apps
-                      </a>{" "}
-                      to get your Client ID. Or for Trakt:{" "}
-                      <a
-                        href="https://trakt.tv/oauth/applications"
-                        target="_blank"
-                        rel="noreferrer"
-                        className="text-accent hover:underline"
-                      >
-                        trakt.tv/oauth/applications
-                      </a>.
-                    </p>
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-body text-subtle mb-1.5">
-                      Access Token (Required for Scrobbling)
-                    </label>
-                    <input
-                      type="password"
-                      value={traktTokenInput}
-                      onChange={(e) => setTraktTokenInput(e.target.value)}
-                      placeholder="Personal OAuth access token"
-                      className="input-field w-full text-sm font-mono"
-                    />
-                  </div>
-
-                  <div className="pt-2 flex justify-end">
-                    <button
-                      onClick={handleSaveTraktCredentials}
-                      className="btn-accent text-xs py-2 px-4 flex items-center gap-1.5"
-                    >
-                      {savedTrakt ? <Check size={14} /> : <Save size={14} />}
-                      {savedTrakt ? "Saved" : "Save Credentials"}
-                    </button>
-                  </div>
+                  {/* Manual Token Option */}
+                  {!simklSettings?.accessToken && (
+                    <div className="pt-2 border-t border-border/50">
+                      <details className="text-xs font-body group">
+                        <summary className="cursor-pointer text-subtle hover:text-accent font-medium py-1 transition-colors select-none">
+                          Or enter Simkl Access Token manually
+                        </summary>
+                        <div className="pt-3 space-y-2">
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="password"
+                              value={traktTokenInput}
+                              onChange={(e) => setTraktTokenInput(e.target.value)}
+                              placeholder="Paste Simkl Access Token"
+                              className="input-field text-xs py-1.5 flex-1 font-mono"
+                            />
+                            <button
+                              type="button"
+                              onClick={handleSaveTraktCredentials}
+                              className="btn-accent text-xs py-1.5 px-3"
+                            >
+                              Connect Token
+                            </button>
+                          </div>
+                        </div>
+                      </details>
+                    </div>
+                  )}
                 </div>
 
                 {/* Sub-features: Scrobbler & Discovery */}
@@ -2394,21 +2606,21 @@ export function SettingsPage() {
                     <div>
                       <p className="text-sm font-body font-medium text-text">Playback Scrobbler</p>
                       <p className="text-xs text-subtle font-body mt-0.5">
-                        Automatically report movie and TV episode watch states to your Trakt account.
+                        Automatically report movie and TV episode watch states to your Simkl account.
                       </p>
                     </div>
                     <button
                       type="button"
                       onClick={() =>
-                        setTraktSettings({ scrobbleEnabled: !traktSettings?.scrobbleEnabled })
+                        setSimklSettings({ scrobbleEnabled: !simklSettings?.scrobbleEnabled })
                       }
                       className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
-                        traktSettings?.scrobbleEnabled ? "bg-accent" : "bg-white/10"
+                        simklSettings?.scrobbleEnabled ? "bg-accent" : "bg-white/10"
                       }`}
                     >
                       <span
                         className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
-                          traktSettings?.scrobbleEnabled ? "translate-x-5 bg-void" : "translate-x-0"
+                          simklSettings?.scrobbleEnabled ? "translate-x-5 bg-void" : "translate-x-0"
                         }`}
                       />
                     </button>
@@ -2421,29 +2633,29 @@ export function SettingsPage() {
                         48-Hour Discovery Shelves on Home
                       </p>
                       <p className="text-xs text-subtle font-body mt-0.5">
-                        Adds Trending & Anticipated movies and TV shows to your Home page. Strictly refreshed at most once every 48 hours to preserve rate limits.
+                        Adds Trending movies and TV shows from Simkl's public CDN to your Home page without consuming rate limits.
                       </p>
                     </div>
                     <button
                       type="button"
                       onClick={() => {
-                        const nextVal = !traktSettings?.discoveryShelvesEnabled;
-                        setTraktSettings({
+                        const nextVal = !simklSettings?.discoveryShelvesEnabled;
+                        setSimklSettings({
                           discoveryShelvesEnabled: nextVal,
                         });
-                        if (nextVal && traktClientIdInput.trim()) {
+                        if (nextVal) {
                           setTimeout(() => {
                             handleRefreshTraktDiscoveryNow();
                           }, 50);
                         }
                       }}
                       className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
-                        traktSettings?.discoveryShelvesEnabled ? "bg-accent" : "bg-white/10"
+                        simklSettings?.discoveryShelvesEnabled ? "bg-accent" : "bg-white/10"
                       }`}
                     >
                       <span
                         className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
-                          traktSettings?.discoveryShelvesEnabled
+                          simklSettings?.discoveryShelvesEnabled
                             ? "translate-x-5 bg-void"
                             : "translate-x-0"
                         }`}
@@ -2452,17 +2664,17 @@ export function SettingsPage() {
                   </div>
 
                   {/* Manual Refresh Discovery Button */}
-                  {traktSettings?.discoveryShelvesEnabled && (
+                  {simklSettings?.discoveryShelvesEnabled && (
                     <div className="pt-2 flex items-center justify-between border-t border-border">
                       <span className="text-xs text-subtle font-body">
                         Last refreshed:{" "}
-                        {traktSettings.lastDiscoveryFetchAt
-                          ? new Date(traktSettings.lastDiscoveryFetchAt).toLocaleString()
+                        {simklSettings?.lastDiscoveryFetchAt
+                          ? new Date(simklSettings.lastDiscoveryFetchAt).toLocaleString()
                           : "Never"}
                       </span>
                       <button
                         onClick={handleRefreshTraktDiscoveryNow}
-                        disabled={refreshingTrakt || !traktClientIdInput.trim()}
+                        disabled={refreshingTrakt}
                         className="btn-secondary text-xs py-1.5 px-3 flex items-center gap-1.5 disabled:opacity-50"
                       >
                         <RefreshCw size={13} className={refreshingTrakt ? "animate-spin text-accent" : ""} />
@@ -2633,6 +2845,117 @@ export function SettingsPage() {
                   </button>
                 </div>
               </div>
+            </div>
+
+            {/* Multi-Provider Worker Rotation & GitHub Actions Fallback */}
+            <div className="bg-panel border border-border rounded-xl p-5 space-y-4">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h3 className="font-heading font-semibold text-white text-sm flex items-center gap-2">
+                    <CloudUpload size={16} className="text-accent" />
+                    <span>Multi-Provider Cloud Worker Rotation</span>
+                  </h3>
+                  <p className="text-subtle font-body text-xs mt-0.5">
+                    Automatically rotate tasks (transfers, transcodes, Whispersync alignments) to a free GitHub Actions runner when Kaggle has &ge; 2 concurrent jobs or hits rate limits.
+                  </p>
+                </div>
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={ghaEnabled}
+                    onChange={(e) => setGhaEnabled(e.target.checked)}
+                    className="rounded border-border text-accent focus:ring-accent bg-surface"
+                  />
+                  <span className="text-xs font-semibold text-white">Enable Rotation</span>
+                </label>
+              </div>
+
+              {ghaEnabled && (
+                <div className="pt-3 border-t border-border space-y-4">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="text-xs font-heading font-medium text-white mb-1.5 block">
+                        GitHub Repository Owner
+                      </label>
+                      <input
+                        type="text"
+                        value={ghaOwnerInput}
+                        onChange={(e) => setGhaOwnerInput(e.target.value)}
+                        placeholder="e.g. your-github-username"
+                        className="input-field text-xs font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-xs font-heading font-medium text-white mb-1.5 block">
+                        Repository Name
+                      </label>
+                      <input
+                        type="text"
+                        value={ghaRepoInput}
+                        onChange={(e) => setGhaRepoInput(e.target.value)}
+                        placeholder="e.g. rcloneflix-workers"
+                        className="input-field text-xs font-mono"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="text-xs font-heading font-medium text-white mb-1.5 block">
+                      GitHub Personal Access Token (PAT)
+                    </label>
+                    <input
+                      type="password"
+                      value={ghaTokenInput}
+                      onChange={(e) => setGhaTokenInput(e.target.value)}
+                      placeholder="ghp_xxxxxxxxxxxxxxxxxxxx (Requires 'repo' or 'actions:write' scope)"
+                      className="input-field text-xs font-mono"
+                    />
+                    <p className="text-[11px] text-subtle font-body mt-1">
+                      Runs ephemeral Ubuntu runners (2,000 min/mo free). Fast 15s startup for offloading queues.
+                    </p>
+                  </div>
+
+                  {ghaTestResult && (
+                    <div
+                      className={`p-3 rounded-xl border flex items-start gap-2.5 text-xs font-body ${
+                        ghaTestResult.ok
+                          ? "bg-emerald-950/40 border-emerald-800/40 text-emerald-200"
+                          : "bg-red-950/40 border-red-800/40 text-red-200"
+                      }`}
+                    >
+                      {ghaTestResult.ok ? (
+                        <Check size={15} className="text-emerald-400 shrink-0 mt-0.5" />
+                      ) : (
+                        <AlertCircle size={15} className="text-red-400 shrink-0 mt-0.5" />
+                      )}
+                      <span>{ghaTestResult.message}</span>
+                    </div>
+                  )}
+
+                  <div className="flex items-center gap-3 pt-1">
+                    <button
+                      onClick={handleSaveGha}
+                      className="btn-primary text-xs py-2 px-4 flex items-center gap-1.5"
+                    >
+                      {savedGha ? <Check size={14} className="text-emerald-300" /> : <Save size={14} />}
+                      <span>{savedGha ? "Saved" : "Save Runner Settings"}</span>
+                    </button>
+
+                    <button
+                      onClick={handleTestGha}
+                      disabled={testingGha || !ghaTokenInput.trim() || !ghaOwnerInput.trim() || !ghaRepoInput.trim()}
+                      className="btn-secondary text-xs py-2 px-4 flex items-center gap-1.5 disabled:opacity-50"
+                    >
+                      {testingGha ? (
+                        <Loader2 size={14} className="animate-spin text-accent" />
+                      ) : (
+                        <RefreshCw size={14} />
+                      )}
+                      <span>{testingGha ? "Testing..." : "Test GitHub Connection"}</span>
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Cloud Transcode Activity List */}
@@ -3209,6 +3532,168 @@ export function SettingsPage() {
             </div>
           </div>
         )}
+
+        {section === "streamtape" && (
+          <StreamtapeSettingsSection />
+        )}
+
+        {section === "telegram" && (
+          <TelegramSettingsSection />
+        )}
+
+        {section === "storyteller" && (
+          <div className="max-w-2xl space-y-6">
+            <div>
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-lg bg-amber-500/15 border border-amber-500/30 flex items-center justify-center text-amber-400">
+                  <Sparkles size={18} />
+                </div>
+                <h2 className="font-display text-3xl text-bright tracking-wide">STORYTELLER &amp; WHISPER ALIGNMENT</h2>
+              </div>
+              <p className="text-subtle font-body text-sm mt-1">
+                Configure your self-hosted Storyteller server or run 1-click cloud Whisper alignment jobs on Kaggle T4 GPUs to generate exact EPUB 3 Media Overlays (SMIL) for Immersion Reading.
+              </p>
+            </div>
+
+            {/* Storyteller Server Config Card */}
+            <div className="bg-panel border border-border rounded-xl p-5 space-y-5">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h3 className="font-heading font-semibold text-white text-sm flex items-center gap-2">
+                    <BookOpen size={16} className="text-accent" />
+                    <span>Storyteller Server &amp; OPDS Sync</span>
+                  </h3>
+                  <p className="text-xs text-subtle font-body mt-0.5">
+                    Connect to your self-hosted Storyteller instance to sync pre-aligned books with embedded SMIL narration.
+                  </p>
+                </div>
+                <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-accent/15 border border-accent/30 text-accent font-semibold">
+                  OPDS 1.2 / 2.0
+                </span>
+              </div>
+
+              <div className="space-y-3">
+                <div>
+                  <label className="block text-xs font-medium text-white mb-1.5">Server URL</label>
+                  <input
+                    type="text"
+                    value={storytellerUrl}
+                    onChange={(e) => setStorytellerUrl(e.target.value)}
+                    placeholder="e.g. http://192.168.1.10:8001 or https://storyteller.myhome.org"
+                    className="input-field w-full text-xs font-mono"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-white mb-1.5">API Key / Bearer Token (Optional)</label>
+                  <input
+                    type="password"
+                    value={storytellerApiKey}
+                    onChange={(e) => setStorytellerApiKey(e.target.value)}
+                    placeholder="Leave empty if your server has no authentication"
+                    className="input-field w-full text-xs font-mono"
+                  />
+                </div>
+              </div>
+
+              {storytellerTestResult && (
+                <div
+                  className={`p-3 rounded-xl border flex items-start gap-2.5 text-xs font-body ${
+                    storytellerTestResult.ok
+                      ? "bg-emerald-950/40 border-emerald-800/40 text-emerald-200"
+                      : "bg-red-950/40 border-red-800/40 text-red-200"
+                  }`}
+                >
+                  {storytellerTestResult.ok ? (
+                    <Check size={15} className="text-emerald-400 shrink-0 mt-0.5" />
+                  ) : (
+                    <AlertCircle size={15} className="text-red-400 shrink-0 mt-0.5" />
+                  )}
+                  <span>{storytellerTestResult.message}</span>
+                </div>
+              )}
+
+              <div className="flex items-center gap-3 pt-1">
+                <button
+                  type="button"
+                  onClick={handleSaveStoryteller}
+                  className="btn-accent text-xs py-2 px-4 flex items-center gap-1.5"
+                >
+                  {savedStoryteller ? <Check size={14} /> : <Save size={14} />}
+                  <span>{savedStoryteller ? "Saved" : "Save Storyteller Config"}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleTestStoryteller}
+                  disabled={testingStoryteller || !storytellerUrl.trim()}
+                  className="btn-secondary text-xs py-2 px-4 flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  {testingStoryteller ? (
+                    <Loader2 size={13} className="animate-spin text-accent" />
+                  ) : (
+                    <RefreshCw size={13} />
+                  )}
+                  <span>{testingStoryteller ? "Testing…" : "Test Connection"}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleFetchStorytellerBooks}
+                  disabled={fetchingStorytellerBooks || !storytellerUrl.trim()}
+                  className="btn-secondary text-xs py-2 px-4 flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  {fetchingStorytellerBooks ? (
+                    <Loader2 size={13} className="animate-spin text-accent" />
+                  ) : (
+                    <BookOpen size={13} />
+                  )}
+                  <span>Fetch Synced Books</span>
+                </button>
+              </div>
+
+              {storytellerBooks.length > 0 && (
+                <div className="pt-3 border-t border-border space-y-2">
+                  <p className="text-xs font-semibold text-white">
+                    Synced Books Available on Storyteller ({storytellerBooks.length})
+                  </p>
+                  <div className="space-y-1.5 max-h-48 overflow-y-auto">
+                    {storytellerBooks.map((b) => (
+                      <div
+                        key={String(b.id)}
+                        className="p-2.5 rounded-lg bg-surface/40 border border-border flex items-center justify-between text-xs"
+                      >
+                        <div className="min-w-0">
+                          <p className="font-semibold text-white truncate">{b.title}</p>
+                          {b.author && <p className="text-[11px] text-subtle">{b.author}</p>}
+                        </div>
+                        <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-semibold shrink-0">
+                          Whisper Synced
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Cloud Whisper Aligner Info Card */}
+            <div className="bg-panel border border-border rounded-xl p-5 space-y-3">
+              <div className="flex items-center gap-2">
+                <Cpu size={16} className="text-amber-400" />
+                <h3 className="font-heading font-semibold text-white text-sm">
+                  Kaggle Cloud Whisper Aligner
+                </h3>
+              </div>
+              <p className="text-xs text-subtle leading-relaxed font-body">
+                For books not hosted on a Storyteller server, RcloneFlix can dispatch a 1-click Faster-Whisper alignment script to Kaggle using your free 30-hour/week Nvidia T4 GPU quota. A 15-hour audiobook aligns in ~12 minutes and produces an EPUB 3 with exact SMIL Media Overlays.
+              </p>
+              <div className="p-3 rounded-lg bg-white/5 border border-white/10 text-xs text-subtle">
+                <p>
+                  Trigger cloud alignment directly from any book's detail page or reader by clicking <strong className="text-white">"Align Audio"</strong> or <strong className="text-white">"Pair Audiobook"</strong>.
+                </p>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Backup folder / file picker */}
@@ -3452,7 +3937,7 @@ function CloudJobsActivityList() {
                   rel="noreferrer"
                   className="btn-secondary text-[11px] py-1 px-2.5 flex items-center gap-1"
                 >
-                  <span>Kaggle</span>
+                  <span>{job.provider === "github_actions" ? "GitHub Actions" : "Kaggle"}</span>
                   <ExternalLink size={11} />
                 </a>
               )}
@@ -3651,6 +4136,548 @@ function GoogleCastSettingsSection() {
           <span>Add &amp; Connect</span>
         </button>
       </form>
+    </div>
+  );
+}
+
+function StreamtapeSettingsSection() {
+  const {
+    streamtapeConfig,
+    setStreamtapeConfig,
+    libraries,
+    rcloneConfigPath,
+  } = useAppStore();
+  const addToast = useToastStore((s) => s.addToast);
+
+  const [enabled, setEnabled] = useState(streamtapeConfig?.enabled ?? false);
+  const [apiLogin, setApiLogin] = useState(streamtapeConfig?.apiLogin ?? "");
+  const [apiKey, setApiKey] = useState(streamtapeConfig?.apiKey ?? "");
+  const [autoOffload, setAutoOffload] = useState(streamtapeConfig?.autoOffload ?? false);
+  const [selectedLibraries, setSelectedLibraries] = useState<string[]>(
+    streamtapeConfig?.autoOffloadLibraries ?? []
+  );
+  const [saved, setSaved] = useState(false);
+  const [connecting, setConnecting] = useState(false);
+  const [status, setStatus] = useState<{ running: boolean; port: number; streamtape_configured: boolean; error?: string } | null>(null);
+  const [manualOffloading, setManualOffloading] = useState(false);
+
+  const checkStatus = async () => {
+    try {
+      const res = await invoke<{ running: boolean; port: number; streamtape_configured: boolean; error?: string }>("get_alist_status");
+      setStatus(res);
+    } catch {
+      setStatus(null);
+    }
+  };
+
+  useEffect(() => {
+    void checkStatus();
+    const interval = setInterval(checkStatus, 4000);
+    return () => clearInterval(interval);
+  }, []);
+
+  const handleSaveAndConnect = async () => {
+    setConnecting(true);
+    setSaved(false);
+    try {
+      const newConfig = {
+        enabled,
+        apiLogin: apiLogin.trim(),
+        apiKey: apiKey.trim(),
+        autoOffload,
+        autoOffloadLibraries: selectedLibraries,
+      };
+      setStreamtapeConfig(newConfig);
+
+      if (enabled && apiLogin.trim() && apiKey.trim()) {
+        await invoke("start_alist_daemon", {
+          configPath: rcloneConfigPath,
+          apiLogin: apiLogin.trim(),
+          apiKey: apiKey.trim(),
+        });
+        await checkStatus();
+        addToast("AList daemon started & Streamtape WebDAV backend configured!", "success");
+      } else if (!enabled) {
+        await invoke("stop_alist_daemon").catch(() => {});
+        await checkStatus();
+        addToast("Streamtape offloading disabled", "info");
+      }
+      setSaved(true);
+      setTimeout(() => setSaved(false), 3000);
+    } catch (err: any) {
+      console.error("Failed configuring Streamtape / AList:", err);
+      addToast(`Streamtape configuration failed: ${err?.message || err}`, "error");
+    } finally {
+      setConnecting(false);
+    }
+  };
+
+  const handleRunOffloadNow = async () => {
+    setManualOffloading(true);
+    try {
+      addToast("Starting background Streamtape offload session...", "info");
+      await runAutoStreamtapeOffload(60);
+      addToast("Streamtape offload session completed", "success");
+    } catch (err) {
+      addToast(`Streamtape offload error: ${err}`, "error");
+    } finally {
+      setManualOffloading(false);
+    }
+  };
+
+  const toggleLibrary = (libId: string) => {
+    setSelectedLibraries((prev) =>
+      prev.includes(libId) ? prev.filter((id) => id !== libId) : [...prev, libId]
+    );
+  };
+
+  const videoLibraries = libraries.filter(
+    (l) => l.type === "movies" || l.type === "tv"
+  );
+
+  return (
+    <div className="max-w-2xl space-y-6">
+      <div>
+        <div className="flex items-center gap-2.5">
+          <div className="w-8 h-8 rounded-lg bg-accent/15 border border-accent/30 flex items-center justify-center text-accent">
+            <Film size={18} />
+          </div>
+          <h2 className="font-display text-3xl text-bright tracking-wide">STREAMTAPE CDN &amp; ALIST ENGINE</h2>
+        </div>
+        <p className="text-subtle font-body text-sm mt-1">
+          Bundle headless AList to host a high-performance Streamtape WebDAV backend. Offload video playback from paid/rate-limited cloud remotes (like OpenDrive, Google Drive, or OneDrive) directly to Streamtape CDN without duplicating library items.
+        </p>
+      </div>
+
+      {/* AList Daemon Status Banner */}
+      <div className="bg-panel border border-border rounded-xl p-4 flex items-center justify-between">
+        <div className="flex items-center gap-3">
+          <div className={`w-3 h-3 rounded-full ${status?.running ? "bg-emerald-400 animate-pulse" : "bg-neutral-600"}`} />
+          <div>
+            <div className="flex items-center gap-2">
+              <span className="text-sm font-semibold text-white">AList Daemon Engine</span>
+              <span className={`text-[10px] uppercase font-bold px-2 py-0.5 rounded border ${
+                status?.running
+                  ? "bg-emerald-500/20 text-emerald-400 border-emerald-500/30"
+                  : "bg-neutral-800 text-neutral-400 border-neutral-700"
+              }`}>
+                {status?.running ? `Running on port ${status.port}` : "Stopped"}
+              </span>
+            </div>
+            <p className="text-xs text-subtle mt-0.5">
+              {status?.running && status?.streamtape_configured
+                ? "Streamtape WebDAV mounted at /streamtape · rclone [streamtape] ready"
+                : status?.running
+                ? "AList running; waiting for Streamtape API credentials"
+                : "Daemon starts automatically when Streamtape offloading is enabled"}
+            </p>
+          </div>
+        </div>
+
+        {status?.running && (
+          <button
+            type="button"
+            onClick={async () => {
+              await invoke("stop_alist_daemon").catch(() => {});
+              await checkStatus();
+              addToast("AList daemon stopped", "info");
+            }}
+            className="btn-secondary text-xs py-1.5 px-3"
+          >
+            Stop Daemon
+          </button>
+        )}
+      </div>
+
+      {/* Main Settings Card */}
+      <div className="bg-panel border border-border rounded-xl p-5 space-y-5">
+        <div className="flex items-center justify-between pb-3 border-b border-border">
+          <div>
+            <span className="text-sm font-semibold text-white">Enable Streamtape CDN Offloading</span>
+            <p className="text-xs text-subtle mt-0.5">
+              Automatically routes video playback to Streamtape CDN when available, saving your remote storage bandwidth.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setEnabled(!enabled)}
+            className={`w-11 h-6 rounded-full transition-colors relative ${
+              enabled ? "bg-accent" : "bg-white/10"
+            }`}
+          >
+            <div
+              className={`w-4 h-4 rounded-full bg-white absolute top-1 transition-transform ${
+                enabled ? "translate-x-6" : "translate-x-1"
+              }`}
+            />
+          </button>
+        </div>
+
+        <div className="space-y-4">
+          <div>
+            <div className="flex items-center justify-between mb-1.5">
+              <span className="text-xs font-medium text-subtle">API Login / User ID</span>
+              <a
+                href="https://streamtape.com/acc_details"
+                target="_blank"
+                rel="noreferrer"
+                className="text-[11px] text-accent hover:underline flex items-center gap-1"
+              >
+                <span>streamtape.com/acc_details</span>
+                <ExternalLink size={10} />
+              </a>
+            </div>
+            <input
+              type="text"
+              value={apiLogin}
+              onChange={(e) => setApiLogin(e.target.value)}
+              placeholder="e.g. 7c9a419df9b3a763"
+              className="input-field text-xs font-mono w-full"
+            />
+          </div>
+
+          <div>
+            <span className="text-xs font-medium text-subtle block mb-1.5">API Key</span>
+            <input
+              type="password"
+              value={apiKey}
+              onChange={(e) => setApiKey(e.target.value)}
+              placeholder="Paste your Streamtape API key"
+              className="input-field text-xs font-mono w-full"
+            />
+          </div>
+
+          {/* Auto-offload settings */}
+          <div className="pt-3 border-t border-border space-y-3">
+            <div className="flex items-center justify-between">
+              <div>
+                <span className="text-xs font-semibold text-white">Automatic Background Offloader</span>
+                <p className="text-[11px] text-subtle mt-0.5 max-w-md">
+                  Pushes newest video library additions to Streamtape in the background. Runs for up to 1 hour per session with single-transfer throttling to protect cloud API quotas.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAutoOffload(!autoOffload)}
+                className={`w-11 h-6 rounded-full transition-colors relative ${
+                  autoOffload ? "bg-accent" : "bg-white/10"
+                }`}
+              >
+                <div
+                  className={`w-4 h-4 rounded-full bg-white absolute top-1 transition-transform ${
+                    autoOffload ? "translate-x-6" : "translate-x-1"
+                  }`}
+                />
+              </button>
+            </div>
+
+            {autoOffload && videoLibraries.length > 0 && (
+              <div className="bg-surface/50 rounded-lg p-3 space-y-2 border border-border">
+                <span className="text-xs font-medium text-subtle block">Target Libraries for Auto-Offload</span>
+                <div className="grid grid-cols-2 gap-2">
+                  {videoLibraries.map((lib) => {
+                    const isSelected = selectedLibraries.length === 0 || selectedLibraries.includes(lib.id);
+                    return (
+                      <label
+                        key={lib.id}
+                        className="flex items-center gap-2 text-xs text-text cursor-pointer select-none"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          onChange={() => toggleLibrary(lib.id)}
+                          className="rounded border-border bg-panel text-accent focus:ring-0"
+                        />
+                        <span className="truncate">{lib.name} ({lib.type.toUpperCase()})</span>
+                      </label>
+                    );
+                  })}
+                </div>
+                <p className="text-[10px] text-subtle italic">
+                  Leave all checked or specify particular libraries to offload.
+                </p>
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between gap-3 pt-3 border-t border-border">
+          <button
+            type="button"
+            onClick={handleSaveAndConnect}
+            disabled={connecting}
+            className="btn-accent text-xs py-2 px-4 flex items-center gap-1.5"
+          >
+            {connecting ? (
+              <Loader2 size={14} className="animate-spin text-void" />
+            ) : saved ? (
+              <Check size={14} />
+            ) : (
+              <Save size={14} />
+            )}
+            <span>{connecting ? "Connecting..." : saved ? "Saved & Connected" : "Save & Connect"}</span>
+          </button>
+
+          {enabled && apiLogin.trim() && apiKey.trim() && (
+            <button
+              type="button"
+              onClick={handleRunOffloadNow}
+              disabled={manualOffloading}
+              className="btn-secondary text-xs py-2 px-3 flex items-center gap-1.5 text-amber-400 border-amber-500/30 hover:border-amber-400"
+              title="Trigger a 1-hour background offload batch for newest items right now"
+            >
+              {manualOffloading ? (
+                <Loader2 size={14} className="animate-spin text-amber-400" />
+              ) : (
+                <CloudUpload size={14} />
+              )}
+              <span>{manualOffloading ? "Offloading..." : "Run Offload Now"}</span>
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function TelegramSettingsSection() {
+  const telegramConfig = useAppStore((s) => s.telegramConfig);
+  const setTelegramConfig = useAppStore((s) => s.setTelegramConfig);
+  const addToast = useToastStore((s) => s.addToast);
+
+  const [enabled, setEnabled] = useState(telegramConfig?.enabled ?? false);
+  const [botToken, setBotToken] = useState(telegramConfig?.botToken ?? "");
+  const [chatId, setChatId] = useState(telegramConfig?.chatId ?? "");
+  const [apiId, setApiId] = useState(telegramConfig?.apiId ?? "");
+  const [apiHash, setApiHash] = useState(telegramConfig?.apiHash ?? "");
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [saved, setSaved] = useState(false);
+
+  const handleSave = () => {
+    setTelegramConfig({
+      enabled,
+      botToken: botToken.trim(),
+      chatId: chatId.trim(),
+      apiId: apiId.trim(),
+      apiHash: apiHash.trim(),
+    });
+    setSaved(true);
+    addToast("Telegram settings saved", "success");
+    setTimeout(() => setSaved(false), 3000);
+  };
+
+  const handleTestConnection = async () => {
+    const token = botToken.trim();
+    if (!token) {
+      addToast("Please enter a Telegram Bot Token first", "error");
+      return;
+    }
+    setTesting(true);
+    try {
+      const res = await fetch(`https://api.telegram.org/bot${token}/getMe`);
+      const data = await res.json();
+      if (!data.ok) {
+        throw new Error(data.description || "Invalid bot token");
+      }
+      const botUsername = data.result?.username ? `@${data.result.username}` : "Bot";
+
+      if (chatId.trim()) {
+        const msgRes = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            chat_id: chatId.trim(),
+            text: `🔔 RcloneFlix connected successfully!\nBot: ${botUsername}\nCloud offload engine is ready (up to 2 GB per file via Kaggle MTProto).`,
+          }),
+        });
+        const msgData = await msgRes.json();
+        if (!msgData.ok) {
+          addToast(`Bot token valid (${botUsername}), but failed to message Chat ID: ${msgData.description}`, "error");
+          return;
+        }
+        addToast(`Telegram connection verified! Test message sent by ${botUsername}`, "success");
+      } else {
+        addToast(`Telegram bot verified: ${botUsername}. Enter a Chat ID to test message delivery.`, "success");
+      }
+    } catch (err: any) {
+      addToast(`Telegram test failed: ${err.message || err}`, "error");
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const isConfigured = Boolean(botToken.trim() && chatId.trim());
+
+  return (
+    <div className="max-w-2xl space-y-6">
+      <div>
+        <div className="flex items-center gap-2.5">
+          <div className="w-8 h-8 rounded-lg bg-accent/15 border border-accent/30 flex items-center justify-center text-accent">
+            <Send size={18} />
+          </div>
+          <h2 className="font-display text-3xl text-bright tracking-wide">TELEGRAM CLOUD OFFLOAD</h2>
+        </div>
+        <p className="text-subtle font-body text-sm mt-1">
+          Offload media files (up to 2,000 MB per file) and direct Web URLs straight into Telegram chats, channels, or private storage. Transfers execute 100% in the cloud via headless Kaggle workers with 0 MB local bandwidth consumption.
+        </p>
+      </div>
+
+      {/* Status Banner */}
+      <div className="bg-panel border border-border rounded-xl p-4 flex items-center justify-between">
+        <div className="flex items-center gap-3">
+          <div className={`w-3 h-3 rounded-full ${isConfigured ? "bg-emerald-400 animate-pulse" : "bg-neutral-600"}`} />
+          <div>
+            <div className="flex items-center gap-2">
+              <span className="text-sm font-semibold text-white">Telegram Offload Engine</span>
+              <span className={`text-[10px] uppercase font-bold px-2 py-0.5 rounded border ${
+                isConfigured
+                  ? "bg-emerald-500/20 text-emerald-400 border-emerald-500/30"
+                  : "bg-neutral-800 text-neutral-400 border-neutral-700"
+              }`}>
+                {isConfigured ? "Configured & Ready" : "Setup Required"}
+              </span>
+            </div>
+            <p className="text-xs text-subtle mt-0.5">
+              {isConfigured
+                ? `Ready to offload files up to 2 GB directly to ${chatId}`
+                : "Enter Bot Token and Target Chat ID to enable cloud-to-telegram offloading"}
+            </p>
+          </div>
+        </div>
+      </div>
+
+      {/* Main Settings Card */}
+      <div className="bg-panel border border-border rounded-xl p-5 space-y-5">
+        <div className="flex items-center justify-between pb-3 border-b border-border">
+          <div>
+            <span className="text-sm font-semibold text-white">Enable Telegram Offload Engine</span>
+            <p className="text-xs text-subtle mt-0.5">
+              Enables Telegram as a direct cloud transfer destination in Cloud Explorer and URL Offloader.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setEnabled(!enabled)}
+            className={`w-11 h-6 rounded-full transition-colors relative ${
+              enabled ? "bg-accent" : "bg-white/10"
+            }`}
+          >
+            <div
+              className={`w-4 h-4 rounded-full bg-white absolute top-1 transition-transform ${
+                enabled ? "translate-x-6" : "translate-x-1"
+              }`}
+            />
+          </button>
+        </div>
+
+        <div className="space-y-4">
+          <div>
+            <div className="flex items-center justify-between mb-1.5">
+              <span className="text-xs font-medium text-subtle">Bot Token</span>
+              <a
+                href="https://t.me/BotFather"
+                target="_blank"
+                rel="noreferrer"
+                className="text-[11px] text-accent hover:underline flex items-center gap-1"
+              >
+                <span>Get token from @BotFather</span>
+                <ExternalLink size={10} />
+              </a>
+            </div>
+            <input
+              type="password"
+              value={botToken}
+              onChange={(e) => setBotToken(e.target.value)}
+              placeholder="e.g. 123456789:ABCdefGhIJKlmNoPQRsTUVwxyZ"
+              className="input-field text-xs font-mono w-full"
+            />
+            <p className="text-[11px] text-subtle mt-1">
+              Create a free bot on Telegram by sending <code className="text-accent">/newbot</code> to <a href="https://t.me/BotFather" target="_blank" rel="noreferrer" className="underline">@BotFather</a>.
+            </p>
+          </div>
+
+          <div>
+            <span className="text-xs font-medium text-subtle block mb-1.5">Target Chat / Channel ID</span>
+            <input
+              type="text"
+              value={chatId}
+              onChange={(e) => setChatId(e.target.value)}
+              placeholder="e.g. @my_channel or -1001234567890 or your User ID"
+              className="input-field text-xs font-mono w-full"
+            />
+            <p className="text-[11px] text-subtle mt-1">
+              For public channels, enter <code className="text-accent">@channel_username</code> (add the bot as admin). For private channels/groups, enter the ID starting with <code className="text-accent">-100...</code>. For private messages, enter your personal numeric Telegram User ID.
+            </p>
+          </div>
+
+          {/* Advanced Telethon MTProto Options */}
+          <div className="pt-3 border-t border-border">
+            <button
+              type="button"
+              onClick={() => setShowAdvanced(!showAdvanced)}
+              className="flex items-center justify-between w-full text-xs font-medium text-subtle hover:text-white transition-colors"
+            >
+              <span>Advanced MTProto Credentials (2 GB Upload Support)</span>
+              <span>{showAdvanced ? "▲" : "▼"}</span>
+            </button>
+
+            {showAdvanced && (
+              <div className="mt-3 p-3 rounded-lg bg-surface/40 border border-border space-y-3">
+                <p className="text-[11px] text-subtle">
+                  Standard Bot API caps uploads at 50 MB. RcloneFlix cloud workers use <strong>Telethon MTProto</strong> to enable <strong>2,000 MB (2 GB)</strong> uploads. Telegram Desktop open-source credentials are used by default, but you may supply custom credentials from <a href="https://my.telegram.org" target="_blank" rel="noreferrer" className="text-accent hover:underline">my.telegram.org</a>.
+                </p>
+                <div>
+                  <label className="text-[11px] text-subtle block mb-1">Telegram API ID (Optional)</label>
+                  <input
+                    type="text"
+                    value={apiId}
+                    onChange={(e) => setApiId(e.target.value)}
+                    placeholder="Default: 2040 (Telegram Desktop)"
+                    className="input-field text-xs font-mono w-full"
+                  />
+                </div>
+                <div>
+                  <label className="text-[11px] text-subtle block mb-1">Telegram API Hash (Optional)</label>
+                  <input
+                    type="password"
+                    value={apiHash}
+                    onChange={(e) => setApiHash(e.target.value)}
+                    placeholder="Default: Official Desktop Hash"
+                    className="input-field text-xs font-mono w-full"
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between gap-3 pt-3 border-t border-border">
+          <button
+            type="button"
+            onClick={handleSave}
+            className="btn-accent text-xs py-2 px-4 flex items-center gap-1.5"
+          >
+            {saved ? <Check size={14} /> : <Save size={14} />}
+            <span>{saved ? "Saved" : "Save Telegram Settings"}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleTestConnection}
+            disabled={testing || !botToken.trim()}
+            className="btn-secondary text-xs py-2 px-3 flex items-center gap-1.5 text-accent border-accent/30 hover:border-accent disabled:opacity-50"
+            title="Send a verification ping to Telegram"
+          >
+            {testing ? (
+              <Loader2 size={14} className="animate-spin text-accent" />
+            ) : (
+              <Send size={14} />
+            )}
+            <span>{testing ? "Testing..." : "Test Bot Connection"}</span>
+          </button>
+        </div>
+      </div>
     </div>
   );
 }

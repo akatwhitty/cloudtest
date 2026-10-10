@@ -18,14 +18,24 @@ import {
   File,
   ShieldAlert,
   Zap,
+  Globe,
+  Send,
+  Film,
+  Link as LinkIcon,
+  Cpu,
+  GitBranch,
 } from "lucide-react";
 import { useAppStore } from "../../store/appStore";
 import { useToastStore } from "../../store/toastStore";
 import {
-  dispatchKaggleTransfer,
   useCloudTransferStore,
   type TransferOperation,
 } from "../../lib/kaggleTransfer";
+import {
+  dispatchCloudTask,
+  getActiveKaggleJobCount,
+  type ProviderSelection,
+} from "../../lib/cloudWorkerRouter";
 
 type RcloneListItem = {
   name: string;
@@ -41,6 +51,7 @@ type Props = {
   sourcePath: string; // e.g. "odrivecrypt:/Movies"
   items?: RcloneListItem[]; // selected items if batch, or single item
   isSingleItem?: boolean;
+  initialUrlMode?: boolean;
   onDispatched?: () => void;
 };
 
@@ -59,31 +70,53 @@ export function CloudTransferModal({
   sourcePath,
   items = [],
   isSingleItem = false,
+  initialUrlMode = false,
   onDispatched,
 }: Props) {
-  const { remotes, kaggleUsername, kaggleKey, rcloneConfigContent } = useAppStore();
+  const {
+    remotes,
+    kaggleUsername,
+    kaggleKey,
+    rcloneConfigContent,
+    telegramConfig,
+    streamtapeConfig,
+    ghaConfig,
+  } = useAppStore();
   const addToast = useToastStore((s) => s.addToast);
   const addJob = useCloudTransferStore((s) => s.addJob);
+
+  const [workerProvider, setWorkerProvider] = useState<ProviderSelection>("auto");
+  const activeKaggleJobs = getActiveKaggleJobCount();
+  const isGhaConfigured = Boolean(
+    ghaConfig?.enabled && ghaConfig?.token?.trim() && ghaConfig?.owner?.trim() && ghaConfig?.repo?.trim()
+  );
+  const isKaggleConfigured = Boolean(kaggleUsername?.trim() && kaggleKey?.trim());
 
   // Available destination remotes
   const destinationRemotes = useMemo(() => {
     return remotes.map((r) => r.name);
   }, [remotes]);
 
+  // Source Mode: "remote" vs "url"
+  const [sourceType, setSourceType] = useState<"remote" | "url">(initialUrlMode ? "url" : "remote");
+  const [directUrl, setDirectUrl] = useState<string>("");
+
   // Form state
   const [operation, setOperation] = useState<TransferOperation>("copy");
   const [destRemote, setDestRemote] = useState<string>(() => {
+    if (initialUrlMode) {
+      if (telegramConfig?.enabled && telegramConfig?.botToken) return "telegram";
+      if (streamtapeConfig?.enabled && streamtapeConfig?.apiKey) return "streamtape";
+    }
     const other = destinationRemotes.find((r) => r !== sourceRemote);
-    return other || sourceRemote || "";
+    return other || sourceRemote || (telegramConfig?.enabled ? "telegram" : "streamtape");
   });
 
   // Default destination path (e.g. mirror folder name or root)
   const defaultSubfolder = useMemo(() => {
     if (isSingleItem && items.length === 1) {
-      // If single file or single folder
       return "";
     }
-    // Extract subfolder from sourcePath (e.g. "odrivecrypt:/Movies/Action" -> "Movies/Action")
     const match = sourcePath.match(/^[^:]*:\/?(.*)$/);
     return match ? match[1].replace(/^\/+|\/+$/g, "") : "";
   }, [sourcePath, isSingleItem, items]);
@@ -105,13 +138,31 @@ export function CloudTransferModal({
 
   // Destination preview string
   const cleanDestPath = useMemo(() => {
+    if (destRemote === "telegram") {
+      const chat = destFolder.trim() || telegramConfig?.chatId?.trim() || "";
+      return chat ? `telegram:${chat}` : "telegram";
+    }
+    if (destRemote === "streamtape") {
+      const cleanFolder = destFolder.trim().replace(/^\/+/, "");
+      return cleanFolder ? `streamtape:${cleanFolder}` : "streamtape";
+    }
     const cleanFolder = destFolder.trim().replace(/^\/+/, "");
     if (!cleanFolder) return `${destRemote}:`;
     return `${destRemote}:/${cleanFolder}`;
-  }, [destRemote, destFolder]);
+  }, [destRemote, destFolder, telegramConfig?.chatId]);
 
   // Transfer title
   const transferTitle = useMemo(() => {
+    if (sourceType === "url") {
+      if (!directUrl.trim()) return "Web URL Offload";
+      try {
+        const parsed = new URL(directUrl.trim());
+        const filename = parsed.pathname.split("/").filter(Boolean).pop();
+        return filename ? decodeURIComponent(filename) : directUrl.trim();
+      } catch {
+        return directUrl.trim();
+      }
+    }
     if (isSingleItem && items.length === 1) {
       return items[0].name;
     }
@@ -120,7 +171,10 @@ export function CloudTransferModal({
     }
     const cleanSource = sourcePath.split("/").filter(Boolean).pop() || sourceRemote;
     return cleanSource;
-  }, [isSingleItem, items, sourcePath, sourceRemote]);
+  }, [sourceType, directUrl, isSingleItem, items, sourcePath, sourceRemote]);
+
+  const isDirectServiceDest = destRemote === "telegram" || destRemote === "streamtape";
+  const isUrlMode = sourceType === "url";
 
   if (!isOpen) return null;
 
@@ -135,8 +189,35 @@ export function CloudTransferModal({
     }
 
     if (!destRemote) {
-      setErrorMsg("Please select a destination remote.");
+      setErrorMsg("Please select a destination target.");
       return;
+    }
+
+    if (sourceType === "url") {
+      const trimmedUrl = directUrl.trim();
+      if (!trimmedUrl || !/^https?:\/\//i.test(trimmedUrl)) {
+        setErrorMsg("Please enter a valid HTTP or HTTPS Web URL to offload.");
+        return;
+      }
+    }
+
+    if (destRemote === "telegram") {
+      if (!telegramConfig?.botToken?.trim()) {
+        setErrorMsg("Telegram Bot Token is not configured. Please configure it in Settings -> Telegram Uploader.");
+        return;
+      }
+      const targetChat = destFolder.trim() || telegramConfig?.chatId?.trim();
+      if (!targetChat) {
+        setErrorMsg("Telegram Target Chat / Channel ID is required.");
+        return;
+      }
+    }
+
+    if (destRemote === "streamtape") {
+      if (!streamtapeConfig?.apiLogin?.trim() || !streamtapeConfig?.apiKey?.trim()) {
+        setErrorMsg("Streamtape API Login and Key are not configured. Please configure them in Settings -> Streamtape & AList.");
+        return;
+      }
     }
 
     setIsSubmitting(true);
@@ -148,7 +229,10 @@ export function CloudTransferModal({
       let batchItemsArg: string[] | undefined = undefined;
       let effectiveSource = sourcePath;
 
-      if (items.length > 0) {
+      if (sourceType === "url") {
+        effectiveSource = directUrl.trim();
+        batchItemsArg = undefined;
+      } else if (items.length > 0) {
         if (isSingleItem && items.length === 1) {
           // Single item transfer
           const item = items[0];
@@ -163,38 +247,58 @@ export function CloudTransferModal({
         }
       }
 
-      const res = await dispatchKaggleTransfer({
-        job_id: jobId,
-        operation,
-        source: effectiveSource,
-        destination: cleanDestPath,
-        batch_items: batchItemsArg,
-        transfers,
-        checkers,
-        drive_server_side_copy: driveServerSide,
-        dry_run: dryRun,
-        rclone_config_snippet: rcloneConfigContent || undefined,
+      const effectiveOp =
+        destRemote === "telegram" || destRemote === "streamtape" || sourceType === "url"
+          ? "copy"
+          : operation;
+
+      const targetTgChat = destFolder.trim() || telegramConfig?.chatId?.trim() || undefined;
+
+      const dispatchRes = await dispatchCloudTask({
+        jobType: "rclone_transfer",
+        payload: {
+          job_id: jobId,
+          operation: effectiveOp,
+          source: effectiveSource,
+          destination: cleanDestPath,
+          batch_items: batchItemsArg,
+          transfers,
+          checkers,
+          drive_server_side_copy: driveServerSide,
+          dry_run: dryRun,
+          rclone_config_snippet: rcloneConfigContent || undefined,
+          telegram_bot_token: telegramConfig?.botToken?.trim() || undefined,
+          telegram_chat_id: targetTgChat,
+          telegram_api_id: telegramConfig?.apiId?.trim() || undefined,
+          telegram_api_hash: telegramConfig?.apiHash?.trim() || undefined,
+          streamtape_api_login: streamtapeConfig?.apiLogin?.trim() || undefined,
+          streamtape_api_key: streamtapeConfig?.apiKey?.trim() || undefined,
+        },
+        title: transferTitle,
+        providerOverride: workerProvider,
       });
 
       // Add to persistent store
       addJob({
         id: jobId,
         title: transferTitle,
-        operation,
+        operation: effectiveOp,
         source: effectiveSource,
         destination: cleanDestPath,
         batchItems: batchItemsArg,
-        kernelSlug: res.kernel_slug,
-        kernelUrl: res.url,
+        kernelSlug: dispatchRes.kernelSlug || dispatchRes.jobId,
+        kernelUrl: dispatchRes.url,
         status: "queued",
         createdAt: Date.now(),
         transfers,
         checkers,
         dryRun,
+        provider: dispatchRes.provider,
       });
 
+      const workerLabel = dispatchRes.provider === "github_actions" ? "GitHub Actions Runner" : "Kaggle Cloud Worker";
       addToast(
-        `🚀 Dispatched Cloud ${operation.toUpperCase()}: "${transferTitle}" to Kaggle!`,
+        `🚀 Dispatched Cloud Offload: "${transferTitle}" to ${workerLabel}!`,
         "success"
       );
 
@@ -230,7 +334,11 @@ export function CloudTransferModal({
                   CLOUD-TO-CLOUD TRANSFER
                 </h2>
                 <span className="px-2 py-0.5 rounded-full bg-accent/15 border border-accent/30 text-accent font-mono text-[10px] uppercase font-semibold">
-                  Kaggle 1Gbps+
+                  {workerProvider === "github_actions"
+                    ? "GitHub Actions Runner"
+                    : workerProvider === "kaggle"
+                    ? "Kaggle 1Gbps+"
+                    : "Auto Multi-Cloud"}
                 </span>
               </div>
               <p className="text-subtle font-body text-xs mt-0.5">
@@ -248,127 +356,199 @@ export function CloudTransferModal({
 
         {/* Scrollable Body */}
         <div className="flex-1 overflow-y-auto p-6 space-y-5">
+          {/* Source Mode Toggle */}
+          <div className="flex items-center gap-2 border-b border-border/40 pb-3">
+            <button
+              type="button"
+              onClick={() => setSourceType("remote")}
+              className={`flex items-center gap-2 px-3 py-1.5 rounded-xl font-mono text-xs transition-colors ${
+                sourceType === "remote"
+                  ? "bg-accent/15 text-accent font-semibold border border-accent/30"
+                  : "text-subtle hover:text-bright hover:bg-surface/50 border border-transparent"
+              }`}
+            >
+              <HardDrive size={13} />
+              <span>Remote Storage {sourceRemote ? `(${sourceRemote})` : ""}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setSourceType("url")}
+              className={`flex items-center gap-2 px-3 py-1.5 rounded-xl font-mono text-xs transition-colors ${
+                sourceType === "url"
+                  ? "bg-accent/15 text-accent font-semibold border border-accent/30"
+                  : "text-subtle hover:text-bright hover:bg-surface/50 border border-transparent"
+              }`}
+            >
+              <Globe size={13} />
+              <span>Direct Web URL Offload</span>
+            </button>
+          </div>
+
           {/* Source Card */}
-          <div className="p-4 rounded-xl bg-surface/40 border border-border/60 space-y-2">
-            <div className="flex items-center justify-between text-xs font-mono text-subtle uppercase tracking-wider">
-              <span>Source Remote & Path</span>
-              {items.length > 0 && (
-                <span className="text-bright">
-                  {items.length} {items.length === 1 ? "item" : "items"}
-                  {totalSizeBytes > 0 ? ` (${formatBytes(totalSizeBytes)})` : ""}
-                </span>
-              )}
-            </div>
-            <div className="flex items-center gap-2 text-sm font-mono text-bright break-all">
-              <HardDrive size={15} className="text-accent flex-shrink-0" />
-              <span>{sourcePath}</span>
-            </div>
-
-            {/* If Batch items, preview toggle */}
-            {items.length > 0 && !isSingleItem && (
-              <div className="pt-2 border-t border-border/30">
-                <button
-                  type="button"
-                  onClick={() => setShowItemsList(!showItemsList)}
-                  className="flex items-center gap-1.5 text-xs text-accent hover:underline font-mono"
-                >
-                  <span>{showItemsList ? "Hide selected items" : `Preview ${items.length} selected items`}</span>
-                  {showItemsList ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-                </button>
-
-                {showItemsList && (
-                  <div className="mt-2 max-h-36 overflow-y-auto space-y-1 pr-1 font-mono text-xs text-subtle bg-panel/70 p-2.5 rounded-lg border border-border/40">
-                    {items.map((it) => (
-                      <div key={it.name} className="flex items-center justify-between py-0.5">
-                        <div className="flex items-center gap-1.5 truncate">
-                          {it.is_dir ? (
-                            <Folder size={12} className="text-accent flex-shrink-0" />
-                          ) : (
-                            <File size={12} className="text-subtle flex-shrink-0" />
-                          )}
-                          <span className="truncate text-bright/90">{it.name}</span>
-                        </div>
-                        <span className="text-[11px] text-subtle/80 flex-shrink-0 ml-2">
-                          {it.is_dir ? "folder" : formatBytes(it.size)}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
+          {sourceType === "remote" ? (
+            <div className="p-4 rounded-xl bg-surface/40 border border-border/60 space-y-2">
+              <div className="flex items-center justify-between text-xs font-mono text-subtle uppercase tracking-wider">
+                <span>Source Remote & Path</span>
+                {items.length > 0 && (
+                  <span className="text-bright">
+                    {items.length} {items.length === 1 ? "item" : "items"}
+                    {totalSizeBytes > 0 ? ` (${formatBytes(totalSizeBytes)})` : ""}
+                  </span>
                 )}
               </div>
-            )}
-          </div>
+              <div className="flex items-center gap-2 text-sm font-mono text-bright break-all">
+                <HardDrive size={15} className="text-accent flex-shrink-0" />
+                <span>{sourcePath}</span>
+              </div>
+
+              {/* If Batch items, preview toggle */}
+              {items.length > 0 && !isSingleItem && (
+                <div className="pt-2 border-t border-border/30">
+                  <button
+                    type="button"
+                    onClick={() => setShowItemsList(!showItemsList)}
+                    className="flex items-center gap-1.5 text-xs text-accent hover:underline font-mono"
+                  >
+                    <span>{showItemsList ? "Hide selected items" : `Preview ${items.length} selected items`}</span>
+                    {showItemsList ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                  </button>
+
+                  {showItemsList && (
+                    <div className="mt-2 max-h-36 overflow-y-auto space-y-1 pr-1 font-mono text-xs text-subtle bg-panel/70 p-2.5 rounded-lg border border-border/40">
+                      {items.map((it) => (
+                        <div key={it.name} className="flex items-center justify-between py-0.5">
+                          <div className="flex items-center gap-1.5 truncate">
+                            {it.is_dir ? (
+                              <Folder size={12} className="text-accent flex-shrink-0" />
+                            ) : (
+                              <File size={12} className="text-subtle flex-shrink-0" />
+                            )}
+                            <span className="truncate text-bright/90">{it.name}</span>
+                          </div>
+                          <span className="text-[11px] text-subtle/80 flex-shrink-0 ml-2">
+                            {it.is_dir ? "folder" : formatBytes(it.size)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="p-4 rounded-xl bg-surface/40 border border-border/60 space-y-3">
+              <div className="flex items-center justify-between text-xs font-mono text-subtle uppercase tracking-wider">
+                <span>Web URL (HTTP / HTTPS)</span>
+                <span className="text-accent text-[11px]">Direct Cloud Ingest</span>
+              </div>
+              <div>
+                <input
+                  type="url"
+                  value={directUrl}
+                  onChange={(e) => setDirectUrl(e.target.value)}
+                  placeholder="https://example.com/movie.mkv or debrid download link..."
+                  className="input-field text-xs font-mono w-full"
+                  autoFocus
+                />
+              </div>
+              <p className="text-[11px] text-subtle font-body leading-relaxed">
+                Paste any direct HTTP or HTTPS download link. Kaggle will download the file at Gigabit cloud speeds into temporary cloud storage and push it directly to your target destination — consuming <strong className="text-bright">0 MB</strong> of your home internet bandwidth.
+              </p>
+            </div>
+          )}
 
           {/* Operation Selector */}
-          <div>
-            <label className="block text-xs font-mono uppercase tracking-wider text-subtle mb-2">
-              Select Operation Mode
-            </label>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              {/* Copy */}
-              <button
-                type="button"
-                onClick={() => setOperation("copy")}
-                className={`p-3.5 rounded-xl border text-left transition-all relative ${
-                  operation === "copy"
-                    ? "bg-accent/10 border-accent text-bright shadow-sm ring-1 ring-accent"
-                    : "bg-surface/30 border-border/70 hover:bg-surface/60 text-subtle hover:text-bright"
-                }`}
-              >
-                <div className="flex items-center gap-2 mb-1.5">
-                  <Copy size={16} className={operation === "copy" ? "text-accent" : "text-subtle"} />
-                  <span className="font-display text-sm tracking-wide text-bright">COPY</span>
-                </div>
-                <p className="font-body text-[11px] text-subtle leading-tight">
-                  Non-destructive copy. Duplicates files to destination without touching source.
+          {isDirectServiceDest || isUrlMode ? (
+            <div className="p-3.5 rounded-xl bg-surface/30 border border-border/70 flex items-center justify-between">
+              <div>
+                <span className="font-display text-xs text-bright uppercase tracking-wider">
+                  Transfer Mode: Direct Cloud Upload
+                </span>
+                <p className="text-[11px] text-subtle mt-0.5">
+                  {destRemote === "telegram"
+                    ? "Files will be staged on Kaggle cloud SSD and uploaded as native media messages to Telegram (up to 2 GB per file via MTProto)."
+                    : destRemote === "streamtape"
+                    ? "Files will be staged on Kaggle cloud SSD and pushed directly to Streamtape cloud edge via REST API."
+                    : "Direct web URL will be retrieved and copied to your target rclone remote without local bandwidth."}
                 </p>
-              </button>
-
-              {/* Move */}
-              <button
-                type="button"
-                onClick={() => setOperation("move")}
-                className={`p-3.5 rounded-xl border text-left transition-all relative ${
-                  operation === "move"
-                    ? "bg-amber-500/10 border-amber-500 text-bright shadow-sm ring-1 ring-amber-500"
-                    : "bg-surface/30 border-border/70 hover:bg-surface/60 text-subtle hover:text-bright"
-                }`}
-              >
-                <div className="flex items-center gap-2 mb-1.5">
-                  <Move size={16} className={operation === "move" ? "text-amber-400" : "text-subtle"} />
-                  <span className="font-display text-sm tracking-wide text-bright">MOVE</span>
-                </div>
-                <p className="font-body text-[11px] text-subtle leading-tight">
-                  Transfers to destination and deletes files from source once safely verified.
-                </p>
-              </button>
-
-              {/* Sync */}
-              <button
-                type="button"
-                onClick={() => setOperation("sync")}
-                className={`p-3.5 rounded-xl border text-left transition-all relative ${
-                  operation === "sync"
-                    ? "bg-purple-500/10 border-purple-500 text-bright shadow-sm ring-1 ring-purple-500"
-                    : "bg-surface/30 border-border/70 hover:bg-surface/60 text-subtle hover:text-bright"
-                }`}
-              >
-                <div className="flex items-center gap-2 mb-1.5">
-                  <RefreshCw size={16} className={operation === "sync" ? "text-purple-400" : "text-subtle"} />
-                  <span className="font-display text-sm tracking-wide text-bright">SYNC</span>
-                </div>
-                <p className="font-body text-[11px] text-subtle leading-tight">
-                  Mirrors destination to match source. Deletes destination files not in source.
-                </p>
-              </button>
+              </div>
+              <span className="px-2.5 py-1 rounded-full bg-accent/15 border border-accent/30 text-accent font-mono text-[11px] font-semibold flex items-center gap-1 shrink-0">
+                <Zap size={12} />
+                <span>Zero Bandwidth</span>
+              </span>
             </div>
-            {operation === "sync" && (
-              <p className="flex items-center gap-1.5 text-xs text-purple-400 font-mono mt-2 bg-purple-500/10 p-2 rounded-lg border border-purple-500/20">
-                <ShieldAlert size={14} className="flex-shrink-0" />
-                <span>Sync mirrors directory contents. Extraneous destination files will be deleted.</span>
-              </p>
-            )}
-          </div>
+          ) : (
+            <div>
+              <label className="block text-xs font-mono uppercase tracking-wider text-subtle mb-2">
+                Select Operation Mode
+              </label>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                {/* Copy */}
+                <button
+                  type="button"
+                  onClick={() => setOperation("copy")}
+                  className={`p-3.5 rounded-xl border text-left transition-all relative ${
+                    operation === "copy"
+                      ? "bg-accent/10 border-accent text-bright shadow-sm ring-1 ring-accent"
+                      : "bg-surface/30 border-border/70 hover:bg-surface/60 text-subtle hover:text-bright"
+                  }`}
+                >
+                  <div className="flex items-center gap-2 mb-1.5">
+                    <Copy size={16} className={operation === "copy" ? "text-accent" : "text-subtle"} />
+                    <span className="font-display text-sm tracking-wide text-bright">COPY</span>
+                  </div>
+                  <p className="font-body text-[11px] text-subtle leading-tight">
+                    Non-destructive copy. Duplicates files to destination without touching source.
+                  </p>
+                </button>
+
+                {/* Move */}
+                <button
+                  type="button"
+                  onClick={() => setOperation("move")}
+                  className={`p-3.5 rounded-xl border text-left transition-all relative ${
+                    operation === "move"
+                      ? "bg-amber-500/10 border-amber-500 text-bright shadow-sm ring-1 ring-amber-500"
+                      : "bg-surface/30 border-border/70 hover:bg-surface/60 text-subtle hover:text-bright"
+                  }`}
+                >
+                  <div className="flex items-center gap-2 mb-1.5">
+                    <Move size={16} className={operation === "move" ? "text-amber-400" : "text-subtle"} />
+                    <span className="font-display text-sm tracking-wide text-bright">MOVE</span>
+                  </div>
+                  <p className="font-body text-[11px] text-subtle leading-tight">
+                    Transfers to destination and deletes files from source once safely verified.
+                  </p>
+                </button>
+
+                {/* Sync */}
+                <button
+                  type="button"
+                  onClick={() => setOperation("sync")}
+                  className={`p-3.5 rounded-xl border text-left transition-all relative ${
+                    operation === "sync"
+                      ? "bg-purple-500/10 border-purple-500 text-bright shadow-sm ring-1 ring-purple-500"
+                      : "bg-surface/30 border-border/70 hover:bg-surface/60 text-subtle hover:text-bright"
+                  }`}
+                >
+                  <div className="flex items-center gap-2 mb-1.5">
+                    <RefreshCw size={16} className={operation === "sync" ? "text-purple-400" : "text-subtle"} />
+                    <span className="font-display text-sm tracking-wide text-bright">SYNC</span>
+                  </div>
+                  <p className="font-body text-[11px] text-subtle leading-tight">
+                    Mirrors destination to match source. Deletes destination files not in source.
+                  </p>
+                </button>
+              </div>
+              {operation === "sync" && (
+                <p className="flex items-center gap-1.5 text-xs text-purple-400 font-mono mt-2 bg-purple-500/10 p-2 rounded-lg border border-purple-500/20">
+                  <ShieldAlert size={14} className="flex-shrink-0" />
+                  <span>Sync mirrors directory contents. Extraneous destination files will be deleted.</span>
+                </p>
+              )}
+            </div>
+          )}
 
           {/* Destination Remote & Path */}
           <div className="space-y-3">
@@ -378,72 +558,214 @@ export function CloudTransferModal({
             <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
               {/* Remote select */}
               <div className="sm:col-span-5 bg-surface/50 border border-border/80 rounded-xl px-3 py-2">
-                <span className="block text-[10px] font-mono text-subtle uppercase">Target Remote</span>
+                <span className="block text-[10px] font-mono text-subtle uppercase">Target Service / Remote</span>
                 <select
                   value={destRemote}
                   onChange={(e) => setDestRemote(e.target.value)}
                   className="w-full bg-transparent text-bright font-mono text-xs focus:outline-none cursor-pointer mt-1"
                 >
-                  {destinationRemotes.map((r) => (
-                    <option key={r} value={r} className="bg-panel text-bright">
-                      {r} {r === sourceRemote ? "(same remote)" : ""}
+                  <optgroup label="Direct Cloud Services (Zero Bandwidth)">
+                    <option value="telegram" className="bg-panel text-bright">
+                      ✈️ Telegram (Direct Messages / Channels)
                     </option>
-                  ))}
+                    <option value="streamtape" className="bg-panel text-bright">
+                      📼 Streamtape (Direct Cloud Edge)
+                    </option>
+                  </optgroup>
+                  <optgroup label="Rclone Remotes">
+                    {destinationRemotes.map((r) => (
+                      <option key={r} value={r} className="bg-panel text-bright">
+                        {r} {r === sourceRemote && sourceType === "remote" ? "(same remote)" : ""}
+                      </option>
+                    ))}
+                  </optgroup>
                 </select>
               </div>
 
-              {/* Destination folder */}
-              <div className="sm:col-span-7 bg-surface/50 border border-border/80 rounded-xl px-3 py-2">
-                <span className="block text-[10px] font-mono text-subtle uppercase">Destination Directory / Path</span>
-                <input
-                  type="text"
-                  value={destFolder}
-                  onChange={(e) => setDestFolder(e.target.value)}
-                  placeholder="e.g. Backups/Movies or leave blank for root"
-                  className="w-full bg-transparent text-bright font-mono text-xs focus:outline-none placeholder-subtle/50 mt-1"
-                />
-              </div>
+              {/* Destination folder / target input */}
+              {destRemote === "telegram" ? (
+                <div className="sm:col-span-7 bg-surface/50 border border-border/80 rounded-xl px-3 py-2">
+                  <span className="block text-[10px] font-mono text-subtle uppercase">Target Chat / Channel ID</span>
+                  <input
+                    type="text"
+                    value={destFolder}
+                    onChange={(e) => setDestFolder(e.target.value)}
+                    placeholder={telegramConfig?.chatId ? `Default: ${telegramConfig.chatId}` : "e.g. @mychannel or -100..."}
+                    className="w-full bg-transparent text-bright font-mono text-xs focus:outline-none placeholder-subtle/50 mt-1"
+                  />
+                </div>
+              ) : destRemote === "streamtape" ? (
+                <div className="sm:col-span-7 bg-surface/50 border border-border/80 rounded-xl px-3 py-2">
+                  <span className="block text-[10px] font-mono text-subtle uppercase">Streamtape Folder ID (Optional)</span>
+                  <input
+                    type="text"
+                    value={destFolder}
+                    onChange={(e) => setDestFolder(e.target.value)}
+                    placeholder="e.g. folder_id or leave blank for root"
+                    className="w-full bg-transparent text-bright font-mono text-xs focus:outline-none placeholder-subtle/50 mt-1"
+                  />
+                </div>
+              ) : (
+                <div className="sm:col-span-7 bg-surface/50 border border-border/80 rounded-xl px-3 py-2">
+                  <span className="block text-[10px] font-mono text-subtle uppercase">Destination Directory / Path</span>
+                  <input
+                    type="text"
+                    value={destFolder}
+                    onChange={(e) => setDestFolder(e.target.value)}
+                    placeholder="e.g. Backups/Movies or leave blank for root"
+                    className="w-full bg-transparent text-bright font-mono text-xs focus:outline-none placeholder-subtle/50 mt-1"
+                  />
+                </div>
+              )}
             </div>
 
-            {/* Quick destination suggestion buttons */}
-            <div className="flex items-center gap-2 pt-1 overflow-x-auto text-[11px] font-mono">
-              <span className="text-subtle text-[10px] uppercase">Quick Paths:</span>
-              <button
-                type="button"
-                onClick={() => setDestFolder("")}
-                className="px-2 py-0.5 rounded bg-surface/60 hover:bg-surface border border-border/50 text-subtle hover:text-bright"
-              >
-                / (Root)
-              </button>
-              {defaultSubfolder && (
+            {/* Quick paths / helper notes */}
+            {destRemote === "telegram" ? (
+              <div className="p-2.5 rounded-lg bg-surface/30 border border-border/40 text-[11px] text-subtle space-y-1">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-white/90">Telegram MTProto Offloader (Telethon)</span>
+                  {telegramConfig?.botToken ? (
+                    <span className="text-emerald-400 font-mono text-[10px]">● Bot Configured</span>
+                  ) : (
+                    <span className="text-amber-400 font-mono text-[10px]">⚠️ Bot Token Missing in Settings</span>
+                  )}
+                </div>
+                <p>
+                  Files up to <strong>2,000 MB (2 GB)</strong> are transferred as native Telegram media without touching local bandwidth.
+                  {telegramConfig?.chatId && !destFolder && (
+                    <button
+                      type="button"
+                      onClick={() => setDestFolder(telegramConfig.chatId)}
+                      className="ml-1 text-accent hover:underline font-mono text-[11px]"
+                    >
+                      Use default chat ({telegramConfig.chatId})
+                    </button>
+                  )}
+                </p>
+              </div>
+            ) : destRemote === "streamtape" ? (
+              <div className="p-2.5 rounded-lg bg-surface/30 border border-border/40 text-[11px] text-subtle space-y-1">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-white/90">Streamtape Direct Cloud Upload</span>
+                  {streamtapeConfig?.apiKey ? (
+                    <span className="text-emerald-400 font-mono text-[10px]">● API Ready</span>
+                  ) : (
+                    <span className="text-amber-400 font-mono text-[10px]">⚠️ API Key Missing in Settings</span>
+                  )}
+                </div>
+                <p>
+                  Uploads directly to Streamtape CDN servers via headless Kaggle worker. Watch link will be logged in Transfer history.
+                </p>
+              </div>
+            ) : (
+              <div className="flex items-center gap-2 pt-1 overflow-x-auto text-[11px] font-mono">
+                <span className="text-subtle text-[10px] uppercase">Quick Paths:</span>
                 <button
                   type="button"
-                  onClick={() => setDestFolder(defaultSubfolder)}
+                  onClick={() => setDestFolder("")}
                   className="px-2 py-0.5 rounded bg-surface/60 hover:bg-surface border border-border/50 text-subtle hover:text-bright"
                 >
-                  {defaultSubfolder}
+                  / (Root)
                 </button>
-              )}
-              <button
-                type="button"
-                onClick={() => setDestFolder("Transfers")}
-                className="px-2 py-0.5 rounded bg-surface/60 hover:bg-surface border border-border/50 text-subtle hover:text-bright"
-              >
-                Transfers
-              </button>
-              <button
-                type="button"
-                onClick={() => setDestFolder("Backups")}
-                className="px-2 py-0.5 rounded bg-surface/60 hover:bg-surface border border-border/50 text-subtle hover:text-bright"
-              >
-                Backups
-              </button>
-            </div>
+                {defaultSubfolder && (
+                  <button
+                    type="button"
+                    onClick={() => setDestFolder(defaultSubfolder)}
+                    className="px-2 py-0.5 rounded bg-surface/60 hover:bg-surface border border-border/50 text-subtle hover:text-bright"
+                  >
+                    {defaultSubfolder}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setDestFolder("Transfers")}
+                  className="px-2 py-0.5 rounded bg-surface/60 hover:bg-surface border border-border/50 text-subtle hover:text-bright"
+                >
+                  Transfers
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDestFolder("Backups")}
+                  className="px-2 py-0.5 rounded bg-surface/60 hover:bg-surface border border-border/50 text-subtle hover:text-bright"
+                >
+                  Backups
+                </button>
+              </div>
+            )}
 
             {/* Live Destination Preview */}
             <div className="p-2.5 rounded-lg bg-panel border border-border/60 flex items-center gap-2 font-mono text-xs">
               <span className="text-subtle text-[11px] uppercase">Target URI:</span>
               <span className="text-accent truncate font-semibold">{cleanDestPath}</span>
+            </div>
+          </div>
+
+          {/* Worker Execution Provider Selection */}
+          <div className="space-y-2">
+            <label className="block text-xs font-mono uppercase tracking-wider text-subtle">
+              Worker Execution Provider
+            </label>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 font-mono text-xs">
+              {/* Auto Rotate */}
+              <button
+                type="button"
+                onClick={() => setWorkerProvider("auto")}
+                className={`p-3 rounded-xl border text-left transition-all ${
+                  workerProvider === "auto"
+                    ? "bg-accent/15 border-accent text-bright shadow-sm ring-1 ring-accent"
+                    : "bg-surface/30 border-border/70 hover:bg-surface/60 text-subtle hover:text-bright"
+                }`}
+              >
+                <div className="flex items-center gap-1.5 mb-1 font-semibold text-bright">
+                  <Zap size={14} className="text-accent" />
+                  <span>Auto Rotate</span>
+                </div>
+                <p className="text-[10px] text-subtle font-body leading-tight">
+                  Kaggle T4 ({activeKaggleJobs}/2 active) with automatic overflow to GitHub Actions.
+                </p>
+              </button>
+
+              {/* GitHub Actions Runner */}
+              <button
+                type="button"
+                onClick={() => setWorkerProvider("github_actions")}
+                className={`p-3 rounded-xl border text-left transition-all ${
+                  workerProvider === "github_actions"
+                    ? "bg-purple-500/15 border-purple-500 text-bright shadow-sm ring-1 ring-purple-500"
+                    : "bg-surface/30 border-border/70 hover:bg-surface/60 text-subtle hover:text-bright"
+                }`}
+              >
+                <div className="flex items-center gap-1.5 mb-1 font-semibold text-bright">
+                  <GitBranch size={14} className="text-purple-400" />
+                  <span>GitHub Actions</span>
+                </div>
+                <p className="text-[10px] text-subtle font-body leading-tight">
+                  {isGhaConfigured
+                    ? `${ghaConfig?.owner}/${ghaConfig?.repo} CI runner.`
+                    : "Configure GHA in Settings."}
+                </p>
+              </button>
+
+              {/* Kaggle T4 */}
+              <button
+                type="button"
+                onClick={() => setWorkerProvider("kaggle")}
+                className={`p-3 rounded-xl border text-left transition-all ${
+                  workerProvider === "kaggle"
+                    ? "bg-teal/15 border-teal text-bright shadow-sm ring-1 ring-teal"
+                    : "bg-surface/30 border-border/70 hover:bg-surface/60 text-subtle hover:text-bright"
+                }`}
+              >
+                <div className="flex items-center gap-1.5 mb-1 font-semibold text-bright">
+                  <Cpu size={14} className="text-teal" />
+                  <span>Kaggle T4</span>
+                </div>
+                <p className="text-[10px] text-subtle font-body leading-tight">
+                  {isKaggleConfigured
+                    ? `@${kaggleUsername} (${activeKaggleJobs}/2 active).`
+                    : "Missing credentials in Settings."}
+                </p>
+              </button>
             </div>
           </div>
 
@@ -557,19 +879,48 @@ export function CloudTransferModal({
             </div>
           )}
 
-          {/* Kaggle Account Banner */}
-          {kaggleUsername ? (
+          {/* Provider Account Status Banner */}
+          {workerProvider === "github_actions" ? (
+            isGhaConfigured ? (
+              <div className="p-3 rounded-xl bg-surface/50 border border-border/50 flex items-center justify-between text-xs font-mono">
+                <div className="flex items-center gap-2 text-subtle">
+                  <CheckCircle2 size={14} className="text-purple-400" />
+                  <span>Workflow Runner: <strong className="text-bright">{ghaConfig?.owner}/{ghaConfig?.repo}</strong></span>
+                </div>
+                <span className="text-[11px] text-purple-400 font-semibold">GitHub Actions</span>
+              </div>
+            ) : (
+              <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-400 text-xs flex items-center gap-2">
+                <AlertCircle size={15} className="flex-shrink-0" />
+                <span>GitHub Actions runner not configured. Please set token, owner, and repo in Settings.</span>
+              </div>
+            )
+          ) : workerProvider === "kaggle" ? (
+            isKaggleConfigured ? (
+              <div className="p-3 rounded-xl bg-surface/50 border border-border/50 flex items-center justify-between text-xs font-mono">
+                <div className="flex items-center gap-2 text-subtle">
+                  <CheckCircle2 size={14} className="text-teal" />
+                  <span>Connected as <strong className="text-bright">@{kaggleUsername}</strong></span>
+                </div>
+                <span className="text-[11px] text-teal font-semibold">Kaggle Worker ({activeKaggleJobs}/2)</span>
+              </div>
+            ) : (
+              <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-400 text-xs flex items-center gap-2">
+                <AlertCircle size={15} className="flex-shrink-0" />
+                <span>Kaggle credentials not configured. Please set them up in Settings.</span>
+              </div>
+            )
+          ) : (
             <div className="p-3 rounded-xl bg-surface/50 border border-border/50 flex items-center justify-between text-xs font-mono">
               <div className="flex items-center gap-2 text-subtle">
-                <CheckCircle2 size={14} className="text-teal" />
-                <span>Connected as <strong className="text-bright">@{kaggleUsername}</strong></span>
+                <CheckCircle2 size={14} className="text-accent" />
+                <span>
+                  {isKaggleConfigured ? `@${kaggleUsername} (${activeKaggleJobs}/2)` : "Kaggle unconfigured"}
+                  {" → "}
+                  {isGhaConfigured ? `${ghaConfig?.owner}/${ghaConfig?.repo}` : "GHA unconfigured"}
+                </span>
               </div>
-              <span className="text-[11px] text-subtle">Kaggle Cloud Worker</span>
-            </div>
-          ) : (
-            <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-400 text-xs flex items-center gap-2">
-              <AlertCircle size={15} className="flex-shrink-0" />
-              <span>Kaggle credentials not configured. Please set them up in Settings.</span>
+              <span className="text-[11px] text-accent font-semibold">Auto Rotation</span>
             </div>
           )}
         </div>
@@ -588,13 +939,24 @@ export function CloudTransferModal({
           <button
             type="button"
             onClick={handleSubmit}
-            disabled={isSubmitting}
+            disabled={
+              isSubmitting ||
+              (workerProvider === "kaggle" && !isKaggleConfigured) ||
+              (workerProvider === "github_actions" && !isGhaConfigured) ||
+              (workerProvider === "auto" && !isKaggleConfigured && !isGhaConfigured)
+            }
             className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-accent to-accent-hover text-void font-body text-xs font-bold shadow-lg hover:shadow-accent/20 flex items-center gap-2 transition-all disabled:opacity-50"
           >
             {isSubmitting ? (
               <>
                 <Loader2 size={14} className="animate-spin" />
-                <span>Dispatching to Kaggle...</span>
+                <span>
+                  {workerProvider === "github_actions"
+                    ? "Dispatching to GitHub Actions..."
+                    : workerProvider === "kaggle"
+                    ? "Dispatching to Kaggle..."
+                    : "Dispatching Cloud Task..."}
+                </span>
               </>
             ) : (
               <>
@@ -602,6 +964,8 @@ export function CloudTransferModal({
                 <span>
                   {dryRun
                     ? "Run Dry Run Simulation"
+                    : isDirectServiceDest || isUrlMode
+                    ? "Dispatch Direct Cloud Offload"
                     : `Execute Cloud ${operation.toUpperCase()}`}
                 </span>
               </>

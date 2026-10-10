@@ -594,3 +594,47 @@ describe("Audio Bookmarks Store Actions", () => {
   });
 });
 
+describe("Watch Progress Completed Toggle Actions", () => {
+  it("marks an item completed, creates progress if absent, and toggles unwatched", () => {
+    const store = useAppStore.getState();
+    const testItem = item({ id: "movie-watch-1", title: "Test Movie", duration: 7200 });
+    store.upsertMediaItem(testItem);
+
+    // Initial state: no progress
+    expect(store.watchProgress["movie-watch-1"]).toBeUndefined();
+
+    // Toggle watched (should mark completed)
+    const nextWatched = store.toggleWatchCompleted("movie-watch-1");
+    expect(nextWatched).toBe(true);
+
+    const progress = useAppStore.getState().watchProgress["movie-watch-1"];
+    expect(progress).toBeDefined();
+    expect(progress.completed).toBe(true);
+    expect(progress.position).toBe(7200);
+
+    // Toggle again (should mark unwatched / clear progress)
+    const nextUnwatched = useAppStore.getState().toggleWatchCompleted("movie-watch-1");
+    expect(nextUnwatched).toBe(false);
+    expect(useAppStore.getState().watchProgress["movie-watch-1"]).toBeUndefined();
+  });
+
+  it("marks multiple items completed in a batch for seasons and series", () => {
+    const store = useAppStore.getState();
+    const ep1 = item({ id: "ep-1", title: "S01E01", duration: 1800 });
+    const ep2 = item({ id: "ep-2", title: "S01E02", duration: 1800 });
+    store.upsertMediaItem(ep1);
+    store.upsertMediaItem(ep2);
+
+    store.markMultipleCompleted(["ep-1", "ep-2"], true);
+    const p1 = useAppStore.getState().watchProgress["ep-1"];
+    const p2 = useAppStore.getState().watchProgress["ep-2"];
+    expect(p1?.completed).toBe(true);
+    expect(p2?.completed).toBe(true);
+
+    // Batch clear
+    store.markMultipleCompleted(["ep-1", "ep-2"], false);
+    expect(useAppStore.getState().watchProgress["ep-1"]).toBeUndefined();
+    expect(useAppStore.getState().watchProgress["ep-2"]).toBeUndefined();
+  });
+});
+

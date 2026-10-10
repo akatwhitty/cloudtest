@@ -21,7 +21,12 @@ export function PdfReaderPage() {
   const location = useLocation();
   const navigate = useNavigate();
   const { item } = (location.state ?? {}) as { item: MediaItem };
-  const { rcloneConfigPath, updateWatchProgress, watchProgress } = useAppStore();
+  const { rcloneConfigPath, updateWatchProgress, watchProgress, setAudioState } = useAppStore();
+
+  useEffect(() => {
+    setAudioState(null);
+    window.dispatchEvent(new CustomEvent("rcloneflix:stop-audio"));
+  }, [setAudioState]);
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const pdfRef = useRef<PDFDoc | null>(null);

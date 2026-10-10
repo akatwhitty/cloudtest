@@ -63,6 +63,7 @@ export function DirectPlayPage() {
   const [selectedCategory, setSelectedCategory] = useState<string>("all");
   const [customUrl, setCustomUrl] = useState("");
   const [customTitle, setCustomTitle] = useState("");
+  const [customBookmarkType, setCustomBookmarkType] = useState<"site" | "stream">("site");
   const [showAddModal, setShowAddModal] = useState(false);
   const [isSavingCustom, setIsSavingCustom] = useState(false);
 
@@ -303,20 +304,39 @@ export function DirectPlayPage() {
     navigate("/play/video", { state: { item: instantItem, seriesEpisodes } });
   };
 
+  const handlePageCrawl = (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const trimmed = pageQuery.trim();
+    if (!trimmed) return;
+    handleCrawl(trimmed);
+  };
+
+  const handlePageInspectStream = (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const trimmed = pageQuery.trim();
+    if (!trimmed) return;
+    setActionUrl(trimmed);
+    setIsActionModalOpen(true);
+  };
+
   const handlePageQuerySubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = pageQuery.trim();
     if (!trimmed) return;
 
     if (isSpecificStreamOrFile(trimmed)) {
-      setActionUrl(trimmed);
-      setIsActionModalOpen(true);
+      handlePageInspectStream(e);
     } else {
-      handleCrawl(trimmed);
+      handlePageCrawl(e);
     }
   };
 
   const handlePlayUserBookmark = (bm: SiteBookmark) => {
+    if (bm.bookmarkType === "site" || !isSpecificStreamOrFile(bm.url)) {
+      handleCrawl(bm.url);
+      return;
+    }
+
     const item: MediaItem = {
       id: bm.id,
       libraryId: "directplay",
@@ -357,6 +377,40 @@ export function DirectPlayPage() {
     let posterUrl: string | undefined = undefined;
     let mediaType: string = "movies";
 
+    if (customBookmarkType === "site") {
+      try {
+        const feed = await crawlWebsiteReleases(formattedUrl);
+        if (!title) {
+          title = feed.site_title || new URL(formattedUrl).hostname;
+        }
+      } catch {
+        if (!title) {
+          try {
+            title = new URL(formattedUrl).hostname;
+          } catch {
+            title = formattedUrl;
+          }
+        }
+      } finally {
+        setIsSavingCustom(false);
+      }
+
+      saveUserBookmark({
+        title,
+        url: formattedUrl,
+        category: "movies_tv",
+        description: "Crawlable media portal",
+        bookmarkType: "site",
+      });
+
+      refreshUserBookmarks();
+      setCustomUrl("");
+      setCustomTitle("");
+      setShowAddModal(false);
+      addToast(`Saved "${title}" as a crawlable site bookmark!`, "success");
+      return;
+    }
+
     try {
       const info = await fetchWebStreamInfo(formattedUrl);
       if (!title) {
@@ -387,6 +441,7 @@ export function DirectPlayPage() {
       description: "Direct stream bookmark",
       posterUrl,
       mediaType,
+      bookmarkType: "stream",
     });
 
     refreshUserBookmarks();
@@ -443,7 +498,7 @@ export function DirectPlayPage() {
             className="self-start md:self-auto flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-accent text-void hover:bg-accent-glow shadow transition-all"
           >
             <Plus className="w-4 h-4" />
-            <span>Add Single Stream</span>
+            <span>Add Bookmark / Portal</span>
           </button>
         </div>
 
@@ -454,22 +509,36 @@ export function DirectPlayPage() {
             type="text"
             value={pageQuery}
             onChange={(e) => setPageQuery(e.target.value)}
-            placeholder="Enter any direct streaming URL, Streamtape link, or cyberlocker video (e.g., https://...)..."
+            placeholder="Enter website to crawl (e.g. archive.org/details/..., moviebite.org) or direct stream URL..."
             style={{ backgroundColor: "#11141D", color: "#EEF2F8" }}
-            className="w-full pl-12 pr-28 py-3.5 bg-panel border border-border rounded-xl text-sm text-bright placeholder:text-subtle focus:outline-none focus:border-accent shadow-inner transition-colors"
+            className="w-full pl-12 pr-44 sm:pr-48 py-3.5 bg-panel border border-border rounded-xl text-sm text-bright placeholder:text-subtle focus:outline-none focus:border-accent shadow-inner transition-colors"
           />
-          <button
-            type="submit"
-            disabled={!pageQuery.trim() || isCrawling}
-            className="absolute right-2 px-4 py-2 text-xs font-semibold rounded-lg bg-accent text-void hover:bg-accent-glow disabled:opacity-40 disabled:hover:bg-accent transition-all flex items-center gap-1.5"
-          >
-            {isCrawling ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            ) : (
-              <Search className="w-3.5 h-3.5" />
-            )}
-            <span>Inspect</span>
-          </button>
+          <div className="absolute right-2 flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={handlePageCrawl}
+              disabled={!pageQuery.trim() || isCrawling}
+              className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-accent text-void hover:bg-accent-glow disabled:opacity-40 disabled:hover:bg-accent transition-all flex items-center gap-1.5 shadow"
+              title="Crawl this page or collection for all playable media files and episodes"
+            >
+              {isCrawling ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Compass className="w-3.5 h-3.5" />
+              )}
+              <span>Crawl</span>
+            </button>
+            <button
+              type="button"
+              onClick={handlePageInspectStream}
+              disabled={!pageQuery.trim() || isCrawling}
+              className="px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-void border border-border text-subtle hover:text-bright hover:border-accent disabled:opacity-40 transition-all flex items-center gap-1"
+              title="Inspect as a single direct media stream"
+            >
+              <Play className="w-3 h-3 fill-current" />
+              <span className="hidden sm:inline">Stream</span>
+            </button>
+          </div>
         </form>
 
         {/* Section 1: User Custom Bookmarks */}
@@ -480,26 +549,39 @@ export function DirectPlayPage() {
               <span>Your Saved Streams ({visibleUserBookmarks.length})</span>
             </h2>
             <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3">
-              {visibleUserBookmarks.map((bm) => (
-                <motion.div
-                  key={bm.id}
-                  whileHover={{ scale: 1.02 }}
-                  onClick={() => handlePlayUserBookmark(bm)}
-                  className="group relative flex items-center justify-between p-3.5 rounded-xl bg-panel border border-border hover:border-accent/60 cursor-pointer shadow-sm hover:shadow-md transition-all"
-                >
-                  <div className="flex items-center gap-3 min-w-0 pr-2">
-                    <div className="w-8 h-8 rounded-lg bg-void border border-border flex items-center justify-center shrink-0 text-accent group-hover:bg-accent group-hover:text-void transition-colors">
-                      <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
+              {visibleUserBookmarks.map((bm) => {
+                const isSite = bm.bookmarkType === "site" || !isSpecificStreamOrFile(bm.url);
+                return (
+                  <motion.div
+                    key={bm.id}
+                    whileHover={{ scale: 1.02 }}
+                    onClick={() => handlePlayUserBookmark(bm)}
+                    className="group relative flex items-center justify-between p-3.5 rounded-xl bg-panel border border-border hover:border-accent/60 cursor-pointer shadow-sm hover:shadow-md transition-all"
+                  >
+                    <div className="flex items-center gap-3 min-w-0 pr-2">
+                      <div className="w-8 h-8 rounded-lg bg-void border border-border flex items-center justify-center shrink-0 text-accent group-hover:bg-accent group-hover:text-void transition-colors">
+                        {isSite ? (
+                          <Globe className="w-4 h-4" />
+                        ) : (
+                          <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
+                        )}
+                      </div>
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <p className="text-xs font-bold text-bright truncate group-hover:text-accent transition-colors">
+                            {bm.title}
+                          </p>
+                          <span className={`text-[9px] font-mono px-1 py-0.5 rounded uppercase ${
+                            isSite ? "bg-accent/20 text-accent" : "bg-white/10 text-subtle"
+                          }`}>
+                            {isSite ? "Portal" : "Stream"}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-subtle truncate mt-0.5">
+                          {bm.url.replace(/^https?:\/\//, "")}
+                        </p>
+                      </div>
                     </div>
-                    <div className="min-w-0">
-                      <p className="text-xs font-bold text-bright truncate group-hover:text-accent transition-colors">
-                        {bm.title}
-                      </p>
-                      <p className="text-[11px] text-subtle truncate mt-0.5">
-                        {bm.url.replace(/^https?:\/\//, "")}
-                      </p>
-                    </div>
-                  </div>
                   <div className="flex items-center gap-1.5 shrink-0">
                     <button
                       onClick={(e) => handleDeleteUserBookmark(bm.id, e)}
@@ -511,7 +593,8 @@ export function DirectPlayPage() {
                     <ArrowRight className="w-4 h-4 text-subtle group-hover:text-accent transition-colors" />
                   </div>
                 </motion.div>
-              ))}
+                );
+              })}
             </div>
           </div>
         )}
@@ -594,23 +677,54 @@ export function DirectPlayPage() {
         </div>
       </div>
 
-      {/* Add Single-Stream Custom Bookmark Modal */}
+      {/* Add Custom Bookmark Modal */}
       {showAddModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm">
           <div className="relative w-full max-w-md bg-panel border border-border rounded-2xl shadow-2xl p-6 space-y-4">
-            <h3 className="text-lg font-bold text-bright">Add Single-Link Stream</h3>
+            <h3 className="text-lg font-bold text-bright">Add Bookmark or Portal</h3>
             <p className="text-xs text-subtle leading-relaxed">
-              Enter a direct streaming URL (.mp4, .mkv, .m3u8), Streamtape link, or cyberlocker video stream. Title and details will be auto-inspected.
+              Add a crawlable website (e.g. Archive.org collections, forums, feeds) to browse on-demand releases, or save a single direct stream.
             </p>
+
+            {/* Type selector */}
+            <div className="grid grid-cols-2 gap-2 p-1 bg-void rounded-xl border border-border">
+              <button
+                type="button"
+                onClick={() => setCustomBookmarkType("site")}
+                className={`flex items-center justify-center gap-2 py-2 px-3 rounded-lg text-xs font-semibold transition-all ${
+                  customBookmarkType === "site"
+                    ? "bg-accent text-void shadow"
+                    : "text-subtle hover:text-bright"
+                }`}
+              >
+                <Globe className="w-3.5 h-3.5" />
+                <span>Crawlable Site</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setCustomBookmarkType("stream")}
+                className={`flex items-center justify-center gap-2 py-2 px-3 rounded-lg text-xs font-semibold transition-all ${
+                  customBookmarkType === "stream"
+                    ? "bg-accent text-void shadow"
+                    : "text-subtle hover:text-bright"
+                }`}
+              >
+                <Play className="w-3.5 h-3.5 fill-current" />
+                <span>Single Stream</span>
+              </button>
+            </div>
+
             <form onSubmit={handleAddCustomBookmark} className="space-y-3">
               <div>
-                <label className="block text-xs text-subtle mb-1">Direct Stream URL</label>
+                <label className="block text-xs text-subtle mb-1">
+                  {customBookmarkType === "site" ? "Website or Collection URL" : "Direct Stream URL"}
+                </label>
                 <input
                   type="text"
                   required
                   value={customUrl}
                   onChange={(e) => setCustomUrl(e.target.value)}
-                  placeholder="https://... (.mp4, .m3u8, Streamtape, etc.)"
+                  placeholder={customBookmarkType === "site" ? "https://archive.org/details/... or site URL" : "https://... (.mp4, .m3u8, Streamtape)"}
                   style={{ backgroundColor: "#0E1117", color: "#EEF2F8" }}
                   className="w-full px-3 py-2 text-sm bg-void border border-border rounded-lg text-bright placeholder:text-subtle focus:outline-none focus:border-accent"
                 />
@@ -647,7 +761,7 @@ export function DirectPlayPage() {
                       <span>Inspecting...</span>
                     </>
                   ) : (
-                    <span>Save Stream</span>
+                    <span>{customBookmarkType === "site" ? "Save Site Portal" : "Save Stream"}</span>
                   )}
                 </button>
               </div>

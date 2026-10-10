@@ -22,6 +22,7 @@ import {
 } from "../../lib/streamResolver";
 import { persistItems } from "../../lib/libraryDb";
 import { useToastStore } from "../../store/toastStore";
+import { isDropmbUrl, resolveDropmbShareTracks } from "../../lib/dropmbOffload";
 
 type Props = {
   isOpen: boolean;
@@ -234,7 +235,7 @@ export function AddStreamBookmarkModal({
   };
 
   // Instant Playback without adding to Library
-  const handleInstantPlay = () => {
+  const handleInstantPlay = async () => {
     if (!streamInfo) return;
 
     const streamLocation = streamInfo.direct_stream_url || streamInfo.original_url;
@@ -243,6 +244,48 @@ export function AddStreamBookmarkModal({
       streamInfo.provider?.toLowerCase().includes("sports") ||
       streamInfo.original_url.includes("streamed");
     const title = editableTitle.trim() || streamInfo.clean_title || (isSports ? "Live Sports Stream" : "DirectPlay Stream");
+
+    // DropMB multi-track album playback
+    if (isDropmbUrl(streamInfo.original_url)) {
+      try {
+        const allTracks = await resolveDropmbShareTracks(streamInfo.original_url);
+        if (allTracks && allTracks.length > 1) {
+          let artistName = "";
+          let albumName = title;
+          if (title.includes(" - ")) {
+            const split = title.split(" - ");
+            artistName = split[0].trim();
+            albumName = split.slice(1).join(" - ").trim();
+          }
+          const playlistItems: MediaItem[] = allTracks.map((t, idx) => ({
+            id: `dp-instant-${Date.now()}-${idx}`,
+            libraryId: "directplay",
+            libraryType: "music",
+            remotePath: t.proxiedUrl || t.streamUrl,
+            filename: t.filename,
+            title: t.title.replace(/^(\d+[\s._-]+)/, "").replace(/[_.]+/g, " ").trim(),
+            artist: artistName || undefined,
+            album: albumName,
+            trackNumber: idx + 1,
+            posterUrl: matchedMeta?.posterUrl || streamInfo.poster_url || undefined,
+            addedAt: Date.now(),
+            lastScannedAt: Date.now(),
+            isSourceBookmark: true,
+            sourceUrl: streamInfo.original_url,
+            sourceProvider: "dropmb",
+          }));
+          onClose();
+          window.dispatchEvent(
+            new CustomEvent("rcloneflix:play-audio", {
+              detail: { playlist: playlistItems, playlistIndex: 0 },
+            })
+          );
+          return;
+        }
+      } catch (err) {
+        console.warn("Failed resolving dropmb tracks for instant play:", err);
+      }
+    }
     const isTv = !isSports && (libraryType === "tv" || streamInfo.season != null || streamInfo.episode != null);
     const seasonNum = streamInfo.season || 1;
     const episodeNum = streamInfo.episode || 1;
@@ -494,6 +537,67 @@ export function AddStreamBookmarkModal({
       targetLibId = newLib.id;
     }
 
+    // Check if DropMB multi-track album
+    if (isDropmbUrl(streamInfo.original_url)) {
+      try {
+        const allTracks = await resolveDropmbShareTracks(streamInfo.original_url);
+        if (allTracks && allTracks.length > 1) {
+          let artistName = "";
+          let albumName = title;
+          if (title.includes(" - ")) {
+            const split = title.split(" - ");
+            artistName = split[0].trim();
+            albumName = split.slice(1).join(" - ").trim();
+          } else if (allTracks[0].album && allTracks[0].album.includes(" - ")) {
+            const split = allTracks[0].album.split(" - ");
+            artistName = split[0].trim();
+            albumName = split.slice(1).join(" - ").trim();
+          }
+
+          const itemsToSave: MediaItem[] = allTracks.map((t, idx) => {
+            let trackTitle = t.title;
+            if (t.filename.includes(" - ")) {
+              const fSplit = t.filename.replace(/\.[^/.]+$/, "").split(" - ");
+              trackTitle = fSplit.slice(1).join(" - ").trim() || t.title;
+            }
+            trackTitle = trackTitle.replace(/^(\d+[\s._-]+)/, "").replace(/[_.]+/g, " ").trim();
+
+            return {
+              id: `bm-dropmb-${Date.now()}-${idx}-${Math.random().toString(36).substring(2, 6)}`,
+              libraryId: targetLibId,
+              libraryType: "music" as LibraryType,
+              remotePath: t.proxiedUrl || t.streamUrl,
+              filename: t.filename,
+              title: trackTitle,
+              artist: artistName || undefined,
+              album: albumName,
+              trackNumber: idx + 1,
+              posterUrl: matchedMeta?.posterUrl || streamInfo.poster_url || undefined,
+              metadataSource: "manual",
+              addedAt: Date.now() + idx,
+              lastScannedAt: Date.now(),
+              isSourceBookmark: true,
+              sourceUrl: streamInfo.original_url,
+              sourceProvider: "dropmb",
+              groupType: "album",
+            };
+          });
+
+          for (const item of itemsToSave) {
+            upsertMediaItem(item);
+          }
+          await persistItems(itemsToSave);
+          setSuccessMsg(`Added album "${albumName}" (${itemsToSave.length} tracks) to your music library! (0 MB Storage)`);
+          setTimeout(() => {
+            onClose();
+          }, 1000);
+          return;
+        }
+      } catch (err) {
+        console.warn("Failed resolving dropmb share tracks for bookmark:", err);
+      }
+    }
+
     const itemId = `bm-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
     const isTv = !isSports && (libraryType === "tv" || streamInfo.season != null || streamInfo.episode != null);
     const seasonNum = streamInfo.season || 1;
@@ -690,7 +794,13 @@ export function AddStreamBookmarkModal({
                     )}
                     {/* Provider Tag */}
                     <div className="absolute bottom-1.5 left-1.5 right-1.5 px-1 py-0.5 rounded bg-black/85 text-[9px] font-bold text-accent text-center truncate shadow">
-                      {streamInfo.provider}
+                      {streamInfo.provider === "real-debrid"
+                        ? "⚡ Real-Debrid"
+                        : streamInfo.provider === "premiumize"
+                        ? "⭐ Premiumize"
+                        : streamInfo.provider === "offcloud"
+                        ? "☁️ Offcloud"
+                        : streamInfo.provider}
                     </div>
                   </div>
 
@@ -764,6 +874,12 @@ export function AddStreamBookmarkModal({
                       <span className="px-2 py-0.5 rounded-md bg-accent/15 text-accent text-[10px] font-mono font-bold tracking-wider">
                         {streamInfo.format?.toUpperCase() || "STREAM"}
                       </span>
+                      {(streamInfo.provider === "real-debrid" || streamInfo.provider === "premiumize" || streamInfo.provider === "offcloud") && (
+                        <span className="px-2 py-0.5 rounded-md bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 text-[10px] font-mono font-bold tracking-wider flex items-center gap-1">
+                          <Zap size={10} />
+                          <span>CACHED</span>
+                        </span>
+                      )}
                       <span className="text-[11px] text-subtle font-mono truncate max-w-[260px]">
                         {streamInfo.direct_stream_url || streamInfo.original_url}
                       </span>

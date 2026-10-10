@@ -5,6 +5,7 @@
     ],
     "resources": [
       "rclone.exe",
+      "alist.exe",
       "libvlc.dll",
       "libvlccore.dll",
       "plugins/**/*"

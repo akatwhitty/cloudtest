@@ -91,6 +91,7 @@ export const MediaCard = memo(function MediaCard({ item, progress, onPlay, onFix
   const mediaItems = useAppStore((s) => s.mediaItems);
   const isFavorite = useAppStore((s) => isItemFavorited(item, s.favorites, s.mediaItems));
   const toggleFavorite = useAppStore((s) => s.toggleFavorite);
+  const toggleWatchCompleted = useAppStore((s) => s.toggleWatchCompleted);
   const removeMediaItem = useAppStore((s) => s.removeMediaItem);
   const addToast = useToastStore((s) => s.addToast);
   const colorClass = PLACEHOLDER_COLORS[index % PLACEHOLDER_COLORS.length];
@@ -211,6 +212,30 @@ export const MediaCard = memo(function MediaCard({ item, progress, onPlay, onFix
           >
             <Play size={20} className="text-void ml-1" fill="currentColor" />
           </motion.div>
+
+          {/* Quick Mark Watched toggle button on hover */}
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              const isComp = progress?.completed;
+              const nextState = toggleWatchCompleted(item.id, !isComp);
+              addToast(
+                nextState
+                  ? `Marked "${item.title}" as watched`
+                  : `Marked "${item.title}" as unwatched`,
+                "info"
+              );
+            }}
+            className={`absolute bottom-3 left-3 px-2 py-1 rounded-lg text-xs font-medium flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity backdrop-blur-sm border ${
+              progress?.completed
+                ? "bg-emerald-950/80 hover:bg-emerald-900 border-emerald-500/40 text-emerald-400"
+                : "bg-black/80 hover:bg-black border-white/10 text-white/90 hover:text-emerald-400"
+            }`}
+            title={progress?.completed ? "Mark Unwatched" : "Mark as Watched"}
+          >
+            <Check size={12} className={progress?.completed ? "text-emerald-400" : "text-subtle"} />
+            <span>{progress?.completed ? "Watched" : "Mark Watched"}</span>
+          </button>
 
           {/* Quick Info button at bottom-right on hover */}
           <button
@@ -365,6 +390,26 @@ export const MediaCard = memo(function MediaCard({ item, progress, onPlay, onFix
                 >
                   <ListPlus size={14} className="text-subtle" />
                   Add to Playlist
+                </button>
+                <button
+                  onClick={() => {
+                    setMenuOpen(false);
+                    const isComp = progress?.completed;
+                    const nextState = toggleWatchCompleted(item.id, !isComp);
+                    addToast(
+                      nextState
+                        ? `Marked "${item.title}" as watched`
+                        : `Marked "${item.title}" as unwatched`,
+                      "info"
+                    );
+                  }}
+                  className="flex items-center gap-2.5 w-full px-4 py-2.5 text-text hover:bg-muted text-sm font-body transition-colors"
+                >
+                  <Check
+                    size={14}
+                    className={progress?.completed ? "text-emerald-400" : "text-subtle"}
+                  />
+                  <span>{progress?.completed ? "Mark as Unwatched" : "Mark as Watched"}</span>
                 </button>
                 <button
                   onClick={() => {

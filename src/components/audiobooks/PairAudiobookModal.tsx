@@ -1,49 +1,59 @@
 import { useState, useMemo } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { Search, X, Headphones, Check, Unlink, Disc } from "lucide-react";
+import { Search, X, Headphones, BookOpen, Check, Unlink } from "lucide-react";
 import type { MediaItem } from "../../store/appStore";
 import { useAppStore } from "../../store/appStore";
-import { isAudiobookItem } from "../../lib/whispersync";
-import { useArtwork } from "../../lib/artwork";
+import { isAudiobookItem, isEbookItem } from "../../lib/whispersync";
 
 type Props = {
-  ebook: MediaItem;
+  item?: MediaItem;
+  ebook?: MediaItem; // backward compatibility
   currentPair?: MediaItem;
   isOpen: boolean;
   onClose: () => void;
 };
 
-export function PairAudiobookModal({ ebook, currentPair, isOpen, onClose }: Props) {
+export function PairAudiobookModal({ item: propItem, ebook, currentPair, isOpen, onClose }: Props) {
   const { mediaItems, setWhispersyncPair, removeWhispersyncPair } = useAppStore();
   const [search, setSearch] = useState("");
 
-  const allAudiobooks = useMemo(() => {
-    return Object.values(mediaItems).filter(
-      (item) => isAudiobookItem(item) && item.id !== ebook.id
-    );
-  }, [mediaItems, ebook.id]);
+  const activeItem = propItem || ebook;
+  const isAudiobook = activeItem ? isAudiobookItem(activeItem) : false;
 
-  const filteredAudiobooks = useMemo(() => {
-    if (!search.trim()) return allAudiobooks;
+  const targetLabel = isAudiobook ? "Ebook" : "Audiobook";
+
+  const allCandidates = useMemo(() => {
+    if (!activeItem) return [];
+    return Object.values(mediaItems).filter((i) => {
+      if (i.id === activeItem.id) return false;
+      return isAudiobook ? isEbookItem(i) : isAudiobookItem(i);
+    });
+  }, [mediaItems, activeItem, isAudiobook]);
+
+  const filteredCandidates = useMemo(() => {
+    if (!search.trim()) return allCandidates;
     const q = search.toLowerCase();
-    return allAudiobooks.filter(
+    return allCandidates.filter(
       (a) =>
         a.title.toLowerCase().includes(q) ||
-        (a.author && a.author.toLowerCase().includes(q))
+        (a.author && a.author.toLowerCase().includes(q)) ||
+        a.filename.toLowerCase().includes(q)
     );
-  }, [allAudiobooks, search]);
+  }, [allCandidates, search]);
 
-  const handlePair = (audiobookId: string) => {
-    setWhispersyncPair(ebook.id, audiobookId);
+  const handlePair = (targetId: string) => {
+    if (!activeItem) return;
+    setWhispersyncPair(activeItem.id, targetId);
     onClose();
   };
 
   const handleUnpair = () => {
-    removeWhispersyncPair(ebook.id);
+    if (!activeItem) return;
+    removeWhispersyncPair(activeItem.id);
     onClose();
   };
 
-  if (!isOpen) return null;
+  if (!isOpen || !activeItem) return null;
 
   return (
     <AnimatePresence>
@@ -57,8 +67,14 @@ export function PairAudiobookModal({ ebook, currentPair, isOpen, onClose }: Prop
           {/* Header */}
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
-              <Headphones size={20} className="text-accent" />
-              <h2 className="text-base font-semibold text-white">Pair Companion Audiobook</h2>
+              {isAudiobook ? (
+                <BookOpen size={20} className="text-accent" />
+              ) : (
+                <Headphones size={20} className="text-accent" />
+              )}
+              <h2 className="text-base font-semibold text-white">
+                Pair Companion {targetLabel}
+              </h2>
             </div>
             <button
               onClick={onClose}
@@ -69,7 +85,7 @@ export function PairAudiobookModal({ ebook, currentPair, isOpen, onClose }: Prop
           </div>
 
           <p className="text-xs text-subtle font-body">
-            Pair <span className="font-semibold text-white">"{ebook.title}"</span> with an audiobook from your library for continuous Whispersync and Immersion Reading.
+            Pair <span className="font-semibold text-white">"{activeItem.title}"</span> with a companion {targetLabel.toLowerCase()} from any library for Whispersync Immersion Reading.
           </p>
 
           {/* Currently Paired Banner */}
@@ -99,26 +115,26 @@ export function PairAudiobookModal({ ebook, currentPair, isOpen, onClose }: Prop
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search audiobooks by title or author…"
+              placeholder={`Search ${targetLabel.toLowerCase()}s by title, author, or filename…`}
               className="w-full pl-10 pr-4 py-2 rounded-xl bg-white/5 border border-white/10 text-xs text-white placeholder-white/40 focus:outline-none focus:border-accent transition-colors"
             />
           </div>
 
-          {/* Audiobook List */}
+          {/* Candidate List */}
           <div className="flex-1 overflow-y-auto space-y-1.5 pr-1 max-h-64 divide-y divide-white/5">
-            {filteredAudiobooks.length === 0 ? (
+            {filteredCandidates.length === 0 ? (
               <div className="text-center py-8 text-xs text-subtle">
-                {allAudiobooks.length === 0
-                  ? "No audiobooks found in your library."
-                  : "No audiobooks match your search."}
+                {allCandidates.length === 0
+                  ? `No ${targetLabel.toLowerCase()}s found in your library.`
+                  : `No ${targetLabel.toLowerCase()}s match your search.`}
               </div>
             ) : (
-              filteredAudiobooks.map((ab) => {
-                const isSelected = currentPair?.id === ab.id;
+              filteredCandidates.map((cand) => {
+                const isSelected = currentPair?.id === cand.id;
                 return (
                   <button
-                    key={ab.id}
-                    onClick={() => handlePair(ab.id)}
+                    key={cand.id}
+                    onClick={() => handlePair(cand.id)}
                     className={`w-full flex items-center justify-between p-2.5 rounded-xl text-left transition-all ${
                       isSelected
                         ? "bg-accent/15 border border-accent/40"
@@ -126,8 +142,10 @@ export function PairAudiobookModal({ ebook, currentPair, isOpen, onClose }: Prop
                     }`}
                   >
                     <div className="min-w-0 pr-2">
-                      <p className="text-xs font-semibold text-white truncate">{ab.title}</p>
-                      <p className="text-[11px] text-subtle truncate">{ab.author || "Unknown Author"}</p>
+                      <p className="text-xs font-semibold text-white truncate">{cand.title}</p>
+                      <p className="text-[11px] text-subtle truncate">
+                        {cand.author || cand.filename}
+                      </p>
                     </div>
                     {isSelected ? (
                       <span className="text-[11px] font-semibold text-accent flex items-center gap-1 flex-shrink-0">

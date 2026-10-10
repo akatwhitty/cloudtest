@@ -1,13 +1,15 @@
 import { useState, useMemo, useEffect } from "react";
 import { useLocation, useNavigate, useParams } from "react-router-dom";
 import { motion, AnimatePresence } from "framer-motion";
-import { ArrowLeft, Star, Play, ChevronDown, ChevronUp, Download, Trash2, CheckCircle2, Wrench, Copy, Check, Info } from "lucide-react";
+import { ArrowLeft, Star, Play, ChevronDown, ChevronUp, Download, Trash2, CheckCircle2, Wrench, Copy, Check, Info, Globe } from "lucide-react";
 import { useAppStore, selectTvShows, type TvShow, type TvEpisode, type MediaItem } from "../../store/appStore";
 import { useToastStore } from "../../store/toastStore";
 import { downloadSingleItem, downloadSeason } from "../../lib/downloadManager";
 import { FavoriteButton } from "../../components/common/FavoriteButton";
 import { AddToPlaylistButton } from "../../components/playlist/AddToPlaylistButton";
 import { FixMatchModal } from "../../components/library/FixMatchModal";
+import { EasynewsSearchModal } from "../../components/discovery/EasynewsSearchModal";
+import { fetchCanonicalSeriesEpisodes, formatEpisodeAirDate, type CanonicalEpisode, type CanonicalSeries } from "../../lib/tvMetadata";
 
 function formatFileSize(bytes?: number): string {
   if (!bytes || bytes <= 0) return "";
@@ -48,7 +50,7 @@ export function TvShowPage() {
   const showId = params.showId || params["*"];
   const location = useLocation();
   const navigate = useNavigate();
-  const { mediaItems, watchProgress } = useAppStore();
+  const { mediaItems, watchProgress, markMultipleCompleted } = useAppStore();
 
   const show = useMemo(() => {
     const locShow = location.state?.show as TvShow | undefined;
@@ -69,10 +71,94 @@ export function TvShowPage() {
     return locShow;
   }, [showId, location.state, mediaItems]);
 
-  const seasons = useMemo(() => {
+  const [canonicalSeries, setCanonicalSeries] = useState<CanonicalSeries | null>(null);
+  const [loadingCanonical, setLoadingCanonical] = useState(false);
+  const [easynewsTargetQuery, setEasynewsTargetQuery] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!show?.title) return;
+    let isMounted = true;
+    setLoadingCanonical(true);
+
+    const imdbId = show.showId?.startsWith("tt") ? show.showId : undefined;
+    fetchCanonicalSeriesEpisodes(show.title, imdbId)
+      .then((res) => {
+        if (isMounted && res) {
+          setCanonicalSeries(res);
+        }
+      })
+      .finally(() => {
+        if (isMounted) setLoadingCanonical(false);
+      });
+
+    return () => {
+      isMounted = false;
+    };
+  }, [show?.title, show?.showId]);
+
+  type DisplaySeason = {
+    seasonNumber: number;
+    localEpisodes: TvEpisode[];
+    canonicalEpisodes: CanonicalEpisode[];
+    missingAiredCount: number;
+  };
+
+  const displaySeasons = useMemo<DisplaySeason[]>(() => {
     if (!show) return [];
-    return Object.values(show.seasons).sort((a, b) => a.seasonNumber - b.seasonNumber);
-  }, [show]);
+
+    const seasonMap = new Map<number, {
+      seasonNumber: number;
+      localEpisodes: TvEpisode[];
+      canonicalEpisodes: CanonicalEpisode[];
+    }>();
+
+    // 1. Populate local scanned seasons
+    for (const s of Object.values(show.seasons)) {
+      seasonMap.set(s.seasonNumber, {
+        seasonNumber: s.seasonNumber,
+        localEpisodes: [...s.episodes].sort((a, b) => (a.episode ?? 0) - (b.episode ?? 0)),
+        canonicalEpisodes: [],
+      });
+    }
+
+    // 2. Merge canonical episodes if fetched from Cinemeta/TMDB
+    if (canonicalSeries) {
+      for (const ep of canonicalSeries.episodes) {
+        if (!seasonMap.has(ep.season)) {
+          seasonMap.set(ep.season, {
+            seasonNumber: ep.season,
+            localEpisodes: [],
+            canonicalEpisodes: [],
+          });
+        }
+        seasonMap.get(ep.season)!.canonicalEpisodes.push(ep);
+      }
+    }
+
+    // Sort seasons: Season 1..N first, Season 0 (specials) last
+    return Array.from(seasonMap.values())
+      .sort((a, b) => {
+        if (a.seasonNumber === 0) return 1;
+        if (b.seasonNumber === 0) return -1;
+        return a.seasonNumber - b.seasonNumber;
+      })
+      .map((s) => {
+        const localEpNums = new Set(s.localEpisodes.map((e) => e.episode));
+        const missingAiredCount = s.canonicalEpisodes.filter(
+          (c) => !localEpNums.has(c.episode) && c.hasAired
+        ).length;
+        return {
+          seasonNumber: s.seasonNumber,
+          localEpisodes: s.localEpisodes,
+          canonicalEpisodes: s.canonicalEpisodes,
+          missingAiredCount,
+        };
+      });
+  }, [show, canonicalSeries]);
+
+  const totalMissingEpisodes = useMemo(() => {
+    return displaySeasons.reduce((acc, s) => acc + s.missingAiredCount, 0);
+  }, [displaySeasons]);
 
   const allEpisodes = useMemo(() => {
     if (!show) return [];
@@ -214,13 +300,13 @@ export function TvShowPage() {
                   </span>
                 )}
                 <span className="text-white/60 font-body text-sm">
-                  {seasons.length} Season{seasons.length !== 1 ? "s" : ""} · {show.episodeCount} Episodes
+                  {displaySeasons.length} Season{displaySeasons.length !== 1 ? "s" : ""} · {show.episodeCount} Episodes in Library
                 </span>
               </div>
             </div>
           </div>
 
-          {/* Hero Action Buttons (Details, Fix Match & Watch Next) */}
+          {/* Hero Action Buttons (Details, Fix Match, Search Easynews & Watch Next) */}
           <div className="flex items-center gap-2.5 shrink-0 pb-1">
             {representativeItem && (
               <button
@@ -245,6 +331,57 @@ export function TvShowPage() {
               <Wrench size={15} className="text-accent" />
               <span>Fix Match</span>
             </button>
+
+            {totalMissingEpisodes > 0 ? (
+              <button
+                onClick={() => {
+                  const cleanTitle = show.title.replace(/["':]/g, " ").replace(/\s+/g, " ").trim();
+                  setEasynewsTargetQuery(cleanTitle);
+                }}
+                className="btn-secondary flex items-center gap-2 px-3.5 py-3 rounded-xl border border-amber-500/40 bg-amber-500/10 text-xs font-semibold text-amber-300 hover:text-white hover:bg-amber-500/20 hover:border-amber-400 transition-all cursor-pointer shadow-lg"
+                title={`Find ${totalMissingEpisodes} missing aired episodes on Easynews Usenet`}
+              >
+                <Globe size={15} className="text-amber-400" />
+                <span>Find Missing ({totalMissingEpisodes})</span>
+              </button>
+            ) : (
+              <button
+                onClick={() => {
+                  const cleanTitle = show.title.replace(/["':]/g, " ").replace(/\s+/g, " ").trim();
+                  setEasynewsTargetQuery(cleanTitle);
+                }}
+                className="btn-secondary flex items-center gap-2 px-3.5 py-3 rounded-xl border border-border/80 text-xs font-semibold text-white/90 hover:text-white hover:border-accent transition-all cursor-pointer shadow-lg bg-surface/80 hover:bg-surface"
+                title="Search Easynews Usenet for full series releases, seasons, or packs"
+              >
+                <Globe size={15} className="text-accent" />
+                <span>Search Easynews</span>
+              </button>
+            )}
+
+            {allEpisodes.length > 0 && (
+              <button
+                onClick={() => {
+                  const allWatched = allEpisodes.every((ep) => watchProgress[ep.id]?.completed);
+                  const epIds = allEpisodes.map((ep) => ep.id);
+                  markMultipleCompleted(epIds, !allWatched);
+                  useToastStore.getState().addToast(
+                    !allWatched
+                      ? `Marked all ${allEpisodes.length} episodes of "${show.title}" as watched`
+                      : `Marked "${show.title}" as unwatched`,
+                    "info"
+                  );
+                }}
+                className={`btn-secondary flex items-center gap-2 px-3.5 py-3 rounded-xl border text-xs font-semibold transition-all cursor-pointer shadow-lg ${
+                  allEpisodes.every((ep) => watchProgress[ep.id]?.completed)
+                    ? "border-emerald-500/40 text-emerald-400 bg-emerald-500/10 hover:bg-emerald-500/20"
+                    : "border-border/80 text-white/90 hover:text-white hover:border-emerald-400 bg-surface/80 hover:bg-surface"
+                }`}
+                title={allEpisodes.every((ep) => watchProgress[ep.id]?.completed) ? "Mark Entire Series Unwatched" : "Mark Entire Series Watched"}
+              >
+                <Check size={15} className={allEpisodes.every((ep) => watchProgress[ep.id]?.completed) ? "text-emerald-400" : "text-subtle"} />
+                <span>{allEpisodes.every((ep) => watchProgress[ep.id]?.completed) ? "Series Watched" : "Mark Series Watched"}</span>
+              </button>
+            )}
 
             {watchNext && (
               <button
@@ -302,71 +439,180 @@ export function TvShowPage() {
 
       {/* Seasons */}
       <div className="px-6 pb-12 space-y-3">
-        {seasons.map((season) => (
-          <div key={season.seasonNumber} className="bg-panel border border-border rounded-xl overflow-hidden">
-            {/* Season header */}
-            <button
-              onClick={() => setExpandedSeason(
-                expandedSeason === season.seasonNumber ? null : season.seasonNumber
-              )}
-              className="w-full flex items-center justify-between px-5 py-4 hover:bg-muted transition-colors"
-            >
-              <div className="flex items-center gap-3">
-                <span className="font-body font-semibold text-bright text-sm">
-                  {season.seasonNumber === 0 ? "Specials" : `Season ${season.seasonNumber}`}
-                </span>
-                <span className="text-subtle font-body text-xs">
-                  {season.episodes.length} episode{season.episodes.length !== 1 ? "s" : ""}
-                </span>
-              </div>
-              <div className="flex items-center gap-3">
-                <AddToPlaylistButton
-                  items={season.episodes}
-                  size="sm"
-                  showLabel
-                  label="Add Season"
-                />
-                <button
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    downloadSeason(season.episodes, show.title, season.seasonNumber);
-                  }}
-                  title={`Download ${season.seasonNumber === 0 ? "Specials" : `Season ${season.seasonNumber}`}`}
-                  className="btn-secondary text-xs py-1 px-2.5 flex items-center gap-1.5 hover:text-accent transition-colors"
-                >
-                  <Download size={12} />
-                  Download Season
-                </button>
-                {expandedSeason === season.seasonNumber
-                  ? <ChevronUp size={16} className="text-subtle" />
-                  : <ChevronDown size={16} className="text-subtle" />}
-              </div>
-            </button>
+        {displaySeasons.map((season) => {
+          const localEpNums = new Set(season.localEpisodes.map((e) => e.episode));
+          const missingCanonical = season.canonicalEpisodes.filter(
+            (c) => !localEpNums.has(c.episode)
+          );
 
-            {/* Episode list */}
-            <AnimatePresence>
-              {expandedSeason === season.seasonNumber && (
-                <motion.div
-                  initial={{ height: 0, opacity: 0 }}
-                  animate={{ height: "auto", opacity: 1 }}
-                  exit={{ height: 0, opacity: 0 }}
-                  transition={{ duration: 0.2 }}
-                  className="overflow-hidden border-t border-border"
-                >
-                  {season.episodes.map((episode, i) => (
-                    <EpisodeRow
-                      key={episode.id}
-                      episode={episode}
-                      index={i}
-                      progress={watchProgress[episode.id]}
-                      allEpisodes={allEpisodes}
-                    />
-                  ))}
-                </motion.div>
-              )}
-            </AnimatePresence>
-          </div>
-        ))}
+          type UnifiedEpisode =
+            | { type: "local"; episode: TvEpisode; epNum: number }
+            | { type: "missing"; canonical: CanonicalEpisode; epNum: number };
+
+          const unifiedEpisodes: UnifiedEpisode[] = [
+            ...season.localEpisodes.map((ep) => ({
+              type: "local" as const,
+              episode: ep,
+              epNum: ep.episode ?? 1,
+            })),
+            ...missingCanonical.map((c) => ({
+              type: "missing" as const,
+              canonical: c,
+              epNum: c.episode,
+            })),
+          ].sort((a, b) => a.epNum - b.epNum);
+
+          return (
+            <div key={season.seasonNumber} className="bg-panel border border-border rounded-xl overflow-hidden shadow-sm">
+              {/* Season header */}
+              <button
+                onClick={() =>
+                  setExpandedSeason(
+                    expandedSeason === season.seasonNumber ? null : season.seasonNumber
+                  )
+                }
+                className="w-full flex items-center justify-between px-5 py-4 hover:bg-muted transition-colors cursor-pointer"
+              >
+                <div className="flex items-center gap-3 flex-wrap">
+                  <span className="font-body font-semibold text-bright text-sm">
+                    {season.seasonNumber === 0 ? "Specials" : `Season ${season.seasonNumber}`}
+                  </span>
+                  <span className="text-subtle font-body text-xs">
+                    {season.localEpisodes.length > 0
+                      ? `${season.localEpisodes.length} in library`
+                      : "Unacquired"}
+                  </span>
+                  {season.missingAiredCount > 0 && (
+                    <span className="px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/30 text-[10px] font-mono text-amber-400 font-semibold flex items-center gap-1">
+                      <span>{season.missingAiredCount} Missing</span>
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-3">
+                  {season.localEpisodes.length > 0 && (
+                    <>
+                      {(() => {
+                        const allSeasonWatched = season.localEpisodes.every(
+                          (ep) => watchProgress[ep.id]?.completed
+                        );
+                        return (
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              const epIds = season.localEpisodes.map((ep) => ep.id);
+                              markMultipleCompleted(epIds, !allSeasonWatched);
+                              useToastStore.getState().addToast(
+                                !allSeasonWatched
+                                  ? `Marked all episodes in ${season.seasonNumber === 0 ? "Specials" : `Season ${season.seasonNumber}`} as watched`
+                                  : `Marked ${season.seasonNumber === 0 ? "Specials" : `Season ${season.seasonNumber}`} as unwatched`,
+                                "info"
+                              );
+                            }}
+                            title={allSeasonWatched ? "Mark Season Unwatched" : "Mark Season as Watched"}
+                            className={`btn-secondary text-xs py-1 px-2.5 flex items-center gap-1.5 transition-colors ${
+                              allSeasonWatched
+                                ? "border-emerald-500/40 text-emerald-400 bg-emerald-500/10 hover:bg-emerald-500/20"
+                                : "hover:text-emerald-400"
+                            }`}
+                          >
+                            <Check size={12} className={allSeasonWatched ? "text-emerald-400" : "text-subtle"} />
+                            <span>{allSeasonWatched ? "Season Watched" : "Mark Season Watched"}</span>
+                          </button>
+                        );
+                      })()}
+                      <AddToPlaylistButton
+                        items={season.localEpisodes}
+                        size="sm"
+                        showLabel
+                        label="Add Season"
+                      />
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          downloadSeason(season.localEpisodes, show.title, season.seasonNumber);
+                        }}
+                        title={`Download ${season.seasonNumber === 0 ? "Specials" : `Season ${season.seasonNumber}`}`}
+                        className="btn-secondary text-xs py-1 px-2.5 flex items-center gap-1.5 hover:text-accent transition-colors"
+                      >
+                        <Download size={12} />
+                        Download Season
+                      </button>
+                    </>
+                  )}
+
+                  {season.missingAiredCount > 0 ? (
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        const cleanTitle = show.title.replace(/["':]/g, " ").replace(/\s+/g, " ").trim();
+                        setEasynewsTargetQuery(`${cleanTitle} S${String(season.seasonNumber).padStart(2, "0")}`);
+                      }}
+                      className="btn-secondary text-xs py-1 px-2.5 flex items-center gap-1.5 text-amber-300 border-amber-500/40 bg-amber-500/10 hover:border-amber-400 hover:bg-amber-500/20 transition-colors"
+                      title={`Search Easynews Usenet for ${season.missingAiredCount} missing episodes in Season ${season.seasonNumber}`}
+                    >
+                      <Globe size={12} className="text-amber-400" />
+                      <span>Search Missing ({season.missingAiredCount})</span>
+                    </button>
+                  ) : season.localEpisodes.length === 0 ? (
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        const cleanTitle = show.title.replace(/["':]/g, " ").replace(/\s+/g, " ").trim();
+                        setEasynewsTargetQuery(`${cleanTitle} S${String(season.seasonNumber).padStart(2, "0")}`);
+                      }}
+                      className="btn-secondary text-xs py-1 px-2.5 flex items-center gap-1.5 text-accent border-accent/40 hover:border-accent hover:bg-accent/10 transition-colors"
+                      title={`Search Easynews Usenet for full Season ${season.seasonNumber}`}
+                    >
+                      <Globe size={12} />
+                      <span>Search Season</span>
+                    </button>
+                  ) : null}
+
+                  {expandedSeason === season.seasonNumber ? (
+                    <ChevronUp size={16} className="text-subtle" />
+                  ) : (
+                    <ChevronDown size={16} className="text-subtle" />
+                  )}
+                </div>
+              </button>
+
+              {/* Episode list */}
+              <AnimatePresence>
+                {expandedSeason === season.seasonNumber && (
+                  <motion.div
+                    initial={{ height: 0, opacity: 0 }}
+                    animate={{ height: "auto", opacity: 1 }}
+                    exit={{ height: 0, opacity: 0 }}
+                    transition={{ duration: 0.2 }}
+                    className="overflow-hidden border-t border-border divide-y divide-border/30"
+                  >
+                    {unifiedEpisodes.map((item, i) =>
+                      item.type === "local" ? (
+                        <EpisodeRow
+                          key={item.episode.id}
+                          episode={item.episode}
+                          index={i}
+                          progress={watchProgress[item.episode.id]}
+                          allEpisodes={allEpisodes}
+                        />
+                      ) : (
+                        <MissingEpisodeRow
+                          key={item.canonical.id}
+                          canonical={item.canonical}
+                          showTitle={show.title}
+                          seasonNumber={season.seasonNumber}
+                          index={i}
+                          onSearchEasynews={(query) => setEasynewsTargetQuery(query)}
+                        />
+                      )
+                    )}
+                  </motion.div>
+                )}
+              </AnimatePresence>
+            </div>
+          );
+        })}
       </div>
 
       {showFixMatch && representativeItem && (
@@ -375,7 +621,112 @@ export function TvShowPage() {
           onClose={() => setShowFixMatch(false)}
         />
       )}
+
+      {easynewsTargetQuery && (
+        <EasynewsSearchModal
+          isOpen={Boolean(easynewsTargetQuery)}
+          onClose={() => setEasynewsTargetQuery(null)}
+          initialQuery={easynewsTargetQuery}
+          initialFileType="video"
+        />
+      )}
     </div>
+  );
+}
+
+function MissingEpisodeRow({
+  canonical,
+  showTitle,
+  seasonNumber,
+  index,
+  onSearchEasynews,
+}: {
+  canonical: CanonicalEpisode;
+  showTitle: string;
+  seasonNumber: number;
+  index: number;
+  onSearchEasynews: (query: string) => void;
+}) {
+  const [thumbError, setThumbError] = useState(false);
+  const airDateStr = formatEpisodeAirDate(canonical.airDate);
+  const cleanTitle = showTitle.replace(/["':]/g, " ").replace(/\s+/g, " ").trim();
+  const targetQuery = `${cleanTitle} S${String(seasonNumber).padStart(2, "0")}E${String(canonical.episode).padStart(2, "0")}`;
+
+  return (
+    <motion.div
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      transition={{ delay: index * 0.02 }}
+      className="flex items-start gap-4 px-5 py-4 bg-surface/20 hover:bg-panel/60 transition-colors border-b border-border/40 last:border-0 group cursor-pointer"
+      onClick={() => onSearchEasynews(targetQuery)}
+    >
+      {/* Thumbnail with Globe indicator */}
+      <div className="relative w-28 h-16 rounded-lg overflow-hidden bg-panel flex-shrink-0 border border-border/50">
+        {canonical.thumbnail && !thumbError ? (
+          <img
+            src={canonical.thumbnail}
+            alt=""
+            className="w-full h-full object-cover opacity-60 group-hover:opacity-85 transition-opacity"
+            onError={() => setThumbError(true)}
+          />
+        ) : (
+          <div className="w-full h-full bg-panel flex items-center justify-center text-subtle/50">
+            <Globe size={20} />
+          </div>
+        )}
+        <div className="absolute inset-0 bg-void/40 flex items-center justify-center group-hover:bg-void/10 transition-colors">
+          <Globe size={16} className="text-accent/90 group-hover:scale-110 transition-transform" />
+        </div>
+      </div>
+
+      {/* Episode Info */}
+      <div className="flex-1 min-w-0">
+        <div className="flex items-center gap-2 mb-1 flex-wrap">
+          <span className="text-subtle font-mono text-xs font-semibold">
+            E{String(canonical.episode).padStart(2, "0")}
+          </span>
+          <span className="text-bright/90 font-body text-sm font-medium truncate">
+            {canonical.title}
+          </span>
+          {canonical.hasAired ? (
+            <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-[10px] font-mono text-amber-400 font-semibold">
+              Missing from Library
+            </span>
+          ) : (
+            <span className="px-1.5 py-0.5 rounded bg-blue-500/15 border border-blue-500/30 text-[10px] font-mono text-blue-400 font-medium">
+              Upcoming
+            </span>
+          )}
+          {airDateStr && (
+            <span className="text-[11px] font-body text-subtle">
+              {canonical.hasAired ? `Aired ${airDateStr}` : `Airs ${airDateStr}`}
+            </span>
+          )}
+        </div>
+
+        {canonical.overview && (
+          <p className="text-xs font-body text-subtle/80 line-clamp-2 leading-relaxed mb-2">
+            {canonical.overview}
+          </p>
+        )}
+      </div>
+
+      {/* Action Button */}
+      <div className="flex items-center gap-2 flex-shrink-0 self-center">
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onSearchEasynews(targetQuery);
+          }}
+          className="px-3 py-1.5 rounded-xl bg-accent/15 hover:bg-accent text-accent hover:text-void border border-accent/40 hover:border-accent font-body text-xs font-semibold flex items-center gap-1.5 transition-all shadow-sm"
+          title={`Search Easynews Usenet for ${targetQuery}`}
+        >
+          <Globe size={13} />
+          <span>Search Easynews</span>
+        </button>
+      </div>
+    </motion.div>
   );
 }
 
@@ -392,6 +743,7 @@ function EpisodeRow({
 }) {
   const navigate = useNavigate();
   const removeMediaItem = useAppStore((s) => s.removeMediaItem);
+  const toggleWatchCompleted = useAppStore((s) => s.toggleWatchCompleted);
   const addToast = useToastStore((s) => s.addToast);
   const pct = progress && progress.duration ? (progress.position / progress.duration) * 100 : 0;
   const isCompleted = progress?.completed || (progress && progress.duration > 0 && progress.position / progress.duration > 0.9);
@@ -539,6 +891,28 @@ function EpisodeRow({
             className="p-2 rounded-lg bg-surface/80 hover:bg-surface text-subtle hover:text-accent transition-colors"
           >
             <Wrench size={14} />
+          </button>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              const isComp = progress?.completed;
+              const nextState = toggleWatchCompleted(episode.id, !isComp);
+              addToast(
+                nextState
+                  ? `Marked E${episode.episode ?? ""}: ${episode.episodeTitle ?? episode.title} as watched`
+                  : `Marked E${episode.episode ?? ""}: ${episode.episodeTitle ?? episode.title} as unwatched`,
+                "info"
+              );
+            }}
+            title={progress?.completed ? "Mark Unwatched" : "Mark as Watched"}
+            className={`p-2 rounded-lg transition-colors ${
+              progress?.completed
+                ? "bg-emerald-500/20 text-emerald-400 hover:bg-emerald-500/30 border border-emerald-500/30"
+                : "bg-surface/80 hover:bg-surface text-subtle hover:text-emerald-400"
+            }`}
+          >
+            <Check size={14} className={progress?.completed ? "text-emerald-400" : ""} />
           </button>
           <FavoriteButton itemId={episode.id} size="sm" />
           <AddToPlaylistButton items={episode} size="sm" />

@@ -18,15 +18,7 @@ const IV_LENGTH: usize = 12;
 pub const DEFAULT_PUBLIC_KEY: &str = "rcloneflix-public-vault-2026";
 pub const DEFAULT_ADULT_KEY: &str = "rcloneflix-adult-vault-standard";
 
-fn rclone_binary(app: &AppHandle) -> PathBuf {
-    if let Ok(resource) = app.path().resource_dir() {
-        let bundled = resource.join("rclone");
-        if bundled.exists() {
-            return bundled;
-        }
-    }
-    PathBuf::from("rclone")
-}
+use crate::commands::player::rclone_binary;
 
 pub fn photo_cache_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = app

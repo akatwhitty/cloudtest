@@ -163,9 +163,14 @@ impl VlcManager {
             &format!("127.0.0.1:{}", port),
             "--read-only",
             "--no-checksum",
+            "--no-modtime",
             "--copy-links",
             "--allow-origin",
             "*",
+            "--dir-cache-time",
+            "72h",
+            "--buffer-size",
+            "4M",
             clean_remote_root,
         ]);
         cmd.stderr(std::process::Stdio::piped());
@@ -504,12 +509,43 @@ pub fn rclone_binary(app: &AppHandle) -> PathBuf {
         .path()
         .resource_dir()
         .unwrap_or_else(|_| PathBuf::from("."));
-    let s = resource_dir.join("rclone");
-    if s.exists() { s } else { PathBuf::from("rclone") }
+
+    let bin_name = if cfg!(target_os = "windows") {
+        "rclone.exe"
+    } else {
+        "rclone"
+    };
+
+    let sidecar = resource_dir.join(bin_name);
+    if sidecar.exists() {
+        return sidecar;
+    }
+
+    let flatpak_bin = PathBuf::from(format!("/app/bin/{}", bin_name));
+    if flatpak_bin.exists() {
+        return flatpak_bin;
+    }
+
+    if let Ok(exe_dir) = app.path().executable_dir() {
+        let exe_sidecar = exe_dir.join(bin_name);
+        if exe_sidecar.exists() {
+            return exe_sidecar;
+        }
+    }
+
+    PathBuf::from(bin_name)
 }
 
 /// Parse "remote:/sub/path" into ("remote", "/sub/path").
 pub fn parse_remote_root(remote_root: &str) -> (&str, &str) {
+    // On Windows, drive letters like "C:\" or "C:/" should not be split as remote name "C"
+    if remote_root.len() >= 2
+        && remote_root.chars().next().unwrap_or(' ').is_ascii_alphabetic()
+        && remote_root.chars().nth(1) == Some(':')
+        && (remote_root.len() == 2 || remote_root.chars().nth(2) == Some('/') || remote_root.chars().nth(2) == Some('\\'))
+    {
+        return (remote_root, "/");
+    }
     if let Some(pos) = remote_root.find(':') {
         let name = &remote_root[..pos];
         let path = &remote_root[pos + 1..];
@@ -523,7 +559,9 @@ pub fn parse_remote_root(remote_root: &str) -> (&str, &str) {
 pub fn percent_encode_path(path: &str) -> String {
     const UNRESERVED: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~";
     
-    path.split('/')
+    let normalized = path.replace('\\', "/");
+    normalized
+        .split('/')
         .map(|seg| {
             let mut out = String::with_capacity(seg.len() * 3);
             for ch in seg.chars() {
@@ -988,6 +1026,25 @@ pub async fn download_book_to_temp(
         return Ok(local_path.to_string_lossy().into_owned());
     }
 
+    if remote_path.starts_with("http://") || remote_path.starts_with("https://") {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(90))
+            .redirect(reqwest::redirect::Policy::limited(10))
+            .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36")
+            .build()
+            .map_err(|e| format!("HTTP client error: {}", e))?;
+        let resp = client.get(&remote_path)
+            .send()
+            .await
+            .map_err(|e| format!("Failed to download book from URL: {}", e))?;
+        if !resp.status().is_success() {
+            return Err(format!("Book download failed with HTTP {}", resp.status()));
+        }
+        let bytes = resp.bytes().await.map_err(|e| format!("Failed to read book bytes: {}", e))?;
+        std::fs::write(&local_path, &bytes).map_err(|e| format!("Failed to write book file: {}", e))?;
+        return Ok(local_path.to_string_lossy().into_owned());
+    }
+
     let rclone = rclone_binary(&app);
     let mut cmd = tokio_command(&rclone);
     cmd.arg("copyto");
@@ -1080,11 +1137,15 @@ pub async fn get_audio_chapters(file_url: String) -> Result<Vec<AudioChapter>, S
             "-print_format",
             "json",
             "-show_chapters",
+            "-probesize",
+            "1000000",
+            "-analyzeduration",
+            "1000000",
             &file_url,
         ])
         .output();
 
-    let output = match tokio::time::timeout(Duration::from_secs(8), probe_future).await {
+    let output = match tokio::time::timeout(Duration::from_millis(2500), probe_future).await {
         Ok(res) => res,
         Err(_) => return Ok(Vec::new()),
     };

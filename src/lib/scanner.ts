@@ -122,6 +122,15 @@ const GENERIC_BOOK_FOLDERS = new Set([
   "epub", "epubs", "pdf", "pdfs", "misc", "other",
 ]);
 
+export function isJunkBookFolder(folder: string): boolean {
+  const f = folder.toLowerCase().trim();
+  if (GENERIC_BOOK_FOLDERS.has(f)) return true;
+  if (/^(archive|temp|tmp|download|downloads|disk|volume|part|folder|cache)[\d_]*$/i.test(f)) return true;
+  if (/^[0-9a-f]{8,}$/i.test(f)) return true;
+  if (/^\d+$/.test(f)) return true;
+  return false;
+}
+
 export function extractBookInfo(
   remotePath: string,
   filename: string,
@@ -136,9 +145,7 @@ export function extractBookInfo(
   const parts = rel.split("/").filter(Boolean);
   parts.pop(); // drop the filename; folders only
 
-  while (parts.length > 0 && GENERIC_BOOK_FOLDERS.has(parts[0].toLowerCase())) {
-    parts.shift();
-  }
+  const cleanParts = parts.filter((p) => !isJunkBookFolder(p));
 
   const fileNameNoExt = filename.replace(/\.[^/.]+$/, "");
   const cleanTitle = fileNameNoExt
@@ -147,14 +154,14 @@ export function extractBookInfo(
     .replace(/\[.*?\]|\(.*?\)/g, "")
     .trim();
 
-  const title = cleanTitle || fileNameNoExt;
+  let title = cleanTitle || fileNameNoExt;
   let album: string | undefined;
   let author: string | undefined;
   let year: number | undefined;
 
-  if (parts.length >= 2) {
-    author = parts[parts.length - 2];
-    const albumFolder = parts[parts.length - 1];
+  if (cleanParts.length >= 2) {
+    author = cleanParts[cleanParts.length - 2];
+    const albumFolder = cleanParts[cleanParts.length - 1];
     const yMatch = albumFolder.match(/\((\d{4})\)$/);
     if (yMatch) {
       year = parseInt(yMatch[1], 10);
@@ -162,8 +169,8 @@ export function extractBookInfo(
     } else {
       album = albumFolder;
     }
-  } else if (parts.length === 1) {
-    const folder = parts[0];
+  } else if (cleanParts.length === 1) {
+    const folder = cleanParts[0];
     if (folder.includes(" - ")) {
       const split = folder.split(" - ");
       author = split[0].trim();
@@ -184,18 +191,24 @@ export function extractBookInfo(
         album = folder;
       }
     }
-  } else if (parts.length === 0) {
-    // Flat root folder: extract author and book title from filename if formatted as "Author - Title"
+  }
+
+  // If author is missing or junk, or if filename contains " - " (Author - Title or Author - Series - Title)
+  if (!author || isJunkBookFolder(author) || fileNameNoExt.includes(" - ")) {
     if (fileNameNoExt.includes(" - ")) {
       const split = fileNameNoExt.split(" - ");
-      author = split[0].trim();
+      const candidateAuthor = split[0].trim();
       const rest = split.slice(1).join(" - ").trim();
-      const yMatch = rest.match(/\((\d{4})\)$/);
-      if (yMatch) {
-        year = parseInt(yMatch[1], 10);
-        album = rest.replace(/\s*\(\d{4}\)$/, "").trim();
-      } else {
-        album = rest;
+      if (!isJunkBookFolder(candidateAuthor)) {
+        author = candidateAuthor;
+        const yMatch = rest.match(/\((\d{4})\)$/);
+        if (yMatch) {
+          year = parseInt(yMatch[1], 10);
+          title = rest.replace(/\s*\(\d{4}\)$/, "").trim();
+        } else {
+          title = rest;
+        }
+        if (!album) album = title;
       }
     }
   }
@@ -203,7 +216,7 @@ export function extractBookInfo(
   return {
     title,
     album,
-    author,
+    author: author && !isJunkBookFolder(author) ? author : undefined,
     year,
   };
 }
@@ -1001,6 +1014,36 @@ function cleanBookTitleForSearch(text: string): string {
     .trim();
 }
 
+export function isTitleMatch(queryTitle: string, candidateTitle: string): boolean {
+  if (!queryTitle || !candidateTitle) return true;
+  const normalize = (s: string) =>
+    s.toLowerCase().replace(/[^a-z0-9\s]/g, " ").replace(/\s+/g, " ").trim();
+  const q = normalize(queryTitle);
+  const c = normalize(candidateTitle);
+  if (!q || !c) return true;
+  if (q.includes(c) || c.includes(q)) return true;
+  const qWords = q.split(" ").filter((w) => w.length > 2);
+  const cWords = new Set(c.split(" ").filter((w) => w.length > 2));
+  if (qWords.length === 0) return true;
+  const matches = qWords.filter((w) => cWords.has(w)).length;
+  return matches / qWords.length >= 0.4;
+}
+
+export function isAuthorMatch(queryAuthor?: string, candidateAuthor?: string): boolean {
+  if (!queryAuthor || !candidateAuthor) return true;
+  const normalize = (s: string) =>
+    s.toLowerCase().replace(/[^a-z0-9\s]/g, " ").replace(/\s+/g, " ").trim();
+  const q = normalize(queryAuthor);
+  const c = normalize(candidateAuthor);
+  if (!q || !c) return true;
+  if (q.includes(c) || c.includes(q)) return true;
+  const qWords = q.split(" ").filter((w) => w.length > 2);
+  const cWords = new Set(c.split(" ").filter((w) => w.length > 2));
+  if (qWords.length === 0) return true;
+  const matches = qWords.filter((w) => cWords.has(w)).length;
+  return matches / qWords.length >= 0.4;
+}
+
 export async function fetchItunesBookOrAudiobookMetadata(
   title: string,
   author?: string,
@@ -1030,15 +1073,19 @@ export async function fetchItunesBookOrAudiobookMetadata(
       );
       if (resp && resp.ok) {
         const data = await resp.json();
-        const r = data.results?.[0];
-        if (r) {
-          const rawPoster = r.artworkUrl100 as string | undefined;
-          const poster = rawPoster ? rawPoster.replace(/\/\d+x\d+bb\./, "/600x600bb.") : undefined;
-          const y = r.releaseDate ? parseInt(r.releaseDate.split("-")[0], 10) : undefined;
-          const foundAuthor = r.artistName || (isUnknownAuthor ? undefined : cleanAuthor);
+        const results = data.results || [];
+        for (const r of results) {
           const resolvedTitle = isAudiobook
             ? (r.collectionName || r.trackName || cleanTitle)
             : (r.trackName || r.collectionName || cleanTitle);
+          const foundAuthor = r.artistName || (isUnknownAuthor ? undefined : cleanAuthor);
+
+          if (!isTitleMatch(cleanTitle, resolvedTitle)) continue;
+          if (!isUnknownAuthor && foundAuthor && !isAuthorMatch(cleanAuthor, foundAuthor)) continue;
+
+          const rawPoster = r.artworkUrl100 as string | undefined;
+          const poster = rawPoster ? rawPoster.replace(/\/\d+x\d+bb\./, "/600x600bb.") : undefined;
+          const y = r.releaseDate ? parseInt(r.releaseDate.split("-")[0], 10) : undefined;
           return {
             title: resolvedTitle,
             author: foundAuthor,
@@ -1205,33 +1252,38 @@ export async function fetchOpenLibrary(
       const resp = await safeFetchApi(url);
       if (!resp || !resp.ok) continue;
       const data = await resp.json();
-      const r = data.docs?.[0];
-      if (!r) continue;
-      const coverId = r.cover_i;
-      const foundAuthor = r.author_name?.[0] || (isUnknownAuthor ? undefined : cleanAuthor);
-      const foundTitle = r.title || cleanTitle;
-      const subjects = Array.isArray(r.subject)
-        ? r.subject
-            .filter((s: any) => typeof s === "string" && s.length > 2 && !["fiction", "non-fiction", "general", "miscellaneous"].includes(s.toLowerCase()))
-            .slice(0, 5)
-        : undefined;
-      return {
-        title: foundTitle,
-        album: foundTitle,
-        author: foundAuthor,
-        artist: foundAuthor,
-        year: r.first_publish_year,
-        posterUrl: coverId ? `https://covers.openlibrary.org/b/id/${coverId}-L.jpg` : undefined,
-        overview: r.first_sentence
-          ? Array.isArray(r.first_sentence)
-            ? r.first_sentence[0]
-            : r.first_sentence
-          : undefined,
-        genres: subjects,
-        metadataId: r.key,
-        metadataSource: "openlibrary" as const,
-        metadataConfidence: "high" as const,
-      };
+      const docs = data.docs || [];
+      for (const r of docs) {
+        const foundTitle = r.title || cleanTitle;
+        const foundAuthor = r.author_name?.[0] || (isUnknownAuthor ? undefined : cleanAuthor);
+
+        if (!isTitleMatch(cleanTitle, foundTitle)) continue;
+        if (!isUnknownAuthor && foundAuthor && !isAuthorMatch(cleanAuthor, foundAuthor)) continue;
+
+        const coverId = r.cover_i;
+        const subjects = Array.isArray(r.subject)
+          ? r.subject
+              .filter((s: any) => typeof s === "string" && s.length > 2 && !["fiction", "non-fiction", "general", "miscellaneous"].includes(s.toLowerCase()))
+              .slice(0, 5)
+          : undefined;
+        return {
+          title: foundTitle,
+          album: foundTitle,
+          author: foundAuthor,
+          artist: foundAuthor,
+          year: r.first_publish_year,
+          posterUrl: coverId ? `https://covers.openlibrary.org/b/id/${coverId}-L.jpg` : undefined,
+          overview: r.first_sentence
+            ? Array.isArray(r.first_sentence)
+              ? r.first_sentence[0]
+              : r.first_sentence
+            : undefined,
+          genres: subjects,
+          metadataId: r.key,
+          metadataSource: "openlibrary" as const,
+          metadataConfidence: "high" as const,
+        };
+      }
     } catch {}
   }
 
@@ -1487,8 +1539,9 @@ async function processSingleFile(
     baseItem.artist = bookInfo.author;
     if (bookInfo.year) baseItem.year = bookInfo.year;
 
+    const queryTitle = library.type === "books" ? bookInfo.title : (bookInfo.album || bookInfo.title);
     meta = await fetchBookOrAudiobookMetadata(
-      bookInfo.album || bookInfo.title,
+      queryTitle,
       bookInfo.author,
       library.type
     );
@@ -1636,11 +1689,28 @@ async function processSingleFile(
     } catch {}
   }
 
-  if (library.type === "books" || library.type === "audiobooks") {
+  if (library.type === "books") {
+    // Ebooks (epub, pdf, mobi, azw3) are individual distinct items. NEVER apply folder caching to books.
+    const bookInfo = extractBookInfo(file.remote_path, file.filename, library.remotePaths);
+    return {
+      ...baseItem,
+      ...meta,
+      title: meta.title || baseItem.title || bookInfo.title,
+      album: meta.album || baseItem.album || bookInfo.album || bookInfo.title,
+      author: meta.author || baseItem.author || bookInfo.author,
+      artist: meta.artist || meta.author || baseItem.artist || bookInfo.author,
+      year: meta.year || baseItem.year || bookInfo.year,
+      posterUrl: meta.posterUrl || baseItem.posterUrl,
+      overview: meta.overview || baseItem.overview,
+      genres: meta.genres || baseItem.genres,
+    };
+  }
+
+  if (library.type === "audiobooks") {
     const bookFolderKey = getBookFolderKey(file.remote_path);
-    const cachedBook = bookFolderAlbumCache.get(bookFolderKey);
     const bookInfo = extractBookInfo(file.remote_path, file.filename, library.remotePaths);
     const isMultiChapter = Boolean(bookInfo.album && bookInfo.album !== bookInfo.title);
+    const cachedBook = isMultiChapter ? bookFolderAlbumCache.get(bookFolderKey) : undefined;
 
     if (cachedBook) {
       return {
@@ -1648,22 +1718,22 @@ async function processSingleFile(
         ...cachedBook,
         title: isMultiChapter ? baseItem.title : (cachedBook.title || baseItem.title),
         album: cachedBook.album || baseItem.album || bookInfo.album,
-        author: cachedBook.author || baseItem.author,
-        artist: cachedBook.artist || cachedBook.author || baseItem.artist,
-        year: cachedBook.year || baseItem.year,
+        author: cachedBook.author || baseItem.author || bookInfo.author,
+        artist: cachedBook.artist || cachedBook.author || baseItem.artist || bookInfo.author,
+        year: cachedBook.year || baseItem.year || bookInfo.year,
         posterUrl: cachedBook.posterUrl || baseItem.posterUrl,
         overview: cachedBook.overview || baseItem.overview,
         genres: cachedBook.genres || baseItem.genres,
       };
     }
 
-    if (meta.title || meta.posterUrl) {
+    if (isMultiChapter && (meta.title || meta.posterUrl)) {
       bookFolderAlbumCache.set(bookFolderKey, {
         title: meta.title,
         album: meta.title || baseItem.album || bookInfo.album,
-        author: meta.author || baseItem.author,
-        artist: meta.artist || meta.author || baseItem.artist,
-        year: meta.year || baseItem.year,
+        author: meta.author || baseItem.author || bookInfo.author,
+        artist: meta.artist || meta.author || baseItem.artist || bookInfo.author,
+        year: meta.year || baseItem.year || bookInfo.year,
         posterUrl: meta.posterUrl || baseItem.posterUrl,
         overview: meta.overview || baseItem.overview,
         genres: meta.genres || baseItem.genres,
@@ -1677,9 +1747,9 @@ async function processSingleFile(
       ...meta,
       title: isMultiChapter ? baseItem.title : (meta.title || baseItem.title),
       album: meta.title || baseItem.album || bookInfo.album,
-      author: meta.author || baseItem.author,
-      artist: meta.artist || meta.author || baseItem.artist,
-      year: meta.year || baseItem.year,
+      author: meta.author || baseItem.author || bookInfo.author,
+      artist: meta.artist || meta.author || baseItem.artist || bookInfo.author,
+      year: meta.year || baseItem.year || bookInfo.year,
       posterUrl: meta.posterUrl || baseItem.posterUrl,
       overview: meta.overview || baseItem.overview,
       genres: meta.genres || baseItem.genres,

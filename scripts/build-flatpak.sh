@@ -6,9 +6,15 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 cd "$PROJECT_ROOT"
 
+CONFIG_ARGS=()
+if [ -f "dist/index.html" ]; then
+  echo "==> Existing dist/ detected, reusing built frontend..."
+  CONFIG_ARGS+=("-c" '{"build":{"beforeBuildCommand":""}}')
+fi
+
 JOBS=${CARGO_BUILD_JOBS:-4}
 echo "==> Building RcloneFlix Tauri release binary (jobs: $JOBS)..."
-npx tauri build --no-bundle -- --jobs "$JOBS"
+npx tauri build "${CONFIG_ARGS[@]}" --no-bundle -- --jobs "$JOBS"
 
 echo "==> Building Flatpak application with flatpak-builder..."
 flatpak-builder --force-clean flatpak/build-dir flatpak/com.rcloneflix.desktop.yml

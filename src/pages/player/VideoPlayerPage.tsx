@@ -13,16 +13,19 @@ import { downloadSingleItem, getDownloadedFilePath, useDownloadStore } from "../
 import { FavoriteButton } from "../../components/common/FavoriteButton";
 import { AddToPlaylistButton } from "../../components/playlist/AddToPlaylistButton";
 import { resolveWebStreamUrl } from "../../lib/streamResolver";
-import { traktScrobble } from "../../lib/trakt";
 import { simklScrobble } from "../../lib/simkl";
 import { useToastStore } from "../../store/toastStore";
 import { useCastStore, initCastPoller } from "../../lib/cast";
 import { CastModal } from "../../components/player/CastModal";
+import {
+  pickDefaultPlaybackVersion,
+  getNextFallbackVersion,
+  type MediaSourceVersion,
+} from "../../lib/multiVersion";
 import Hls from "hls.js";
 
 function scrobblePlayback(action: "start" | "pause" | "stop", item: MediaItem, pct: number) {
   simklScrobble(action, item, pct);
-  traktScrobble(action, item, pct);
 }
 
 type PlayerState = {
@@ -209,10 +212,25 @@ type VlcTrackList = {
 export function VideoPlayerPage() {
   const location = useLocation();
   const navigate = useNavigate();
-  const { item, resumeAt } = (location.state ?? {}) as {
+  const { item, resumeAt, selectedVersion } = (location.state ?? {}) as {
     item: MediaItem;
     resumeAt?: number;
+    selectedVersion?: MediaSourceVersion;
   };
+
+  const [activeVersion, setActiveVersion] = useState<MediaSourceVersion | null>(() => {
+    if (selectedVersion) return selectedVersion;
+    if (item) return pickDefaultPlaybackVersion(item);
+    return null;
+  });
+
+  useEffect(() => {
+    if (selectedVersion) {
+      setActiveVersion(selectedVersion);
+    } else if (item) {
+      setActiveVersion(pickDefaultPlaybackVersion(item));
+    }
+  }, [item?.id, selectedVersion]);
 
   const containerRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -223,8 +241,28 @@ export function VideoPlayerPage() {
   const currentTimeRef = useRef(0);
   const durationRef = useRef(0);
 
-  const { rcloneConfigPath, libraries, updateWatchProgress, watchProgress, playback, mediaItems } =
+  const { rcloneConfigPath, libraries, updateWatchProgress, watchProgress, playback, mediaItems, setAudioState } =
     useAppStore();
+
+  const triggerSilentFallback = useCallback(
+    (failedRemotePath: string): boolean => {
+      if (!item) return false;
+      const fallback = getNextFallbackVersion(item, failedRemotePath);
+      if (fallback) {
+        console.warn(`[multiVersion] Fallback triggered from ${failedRemotePath} to ${fallback.remoteName} (${fallback.remotePath})`);
+        setActiveVersion(fallback);
+        return true;
+      }
+      return false;
+    },
+    [item]
+  );
+
+  // Stop background music/radio when starting video playback
+  useEffect(() => {
+    setAudioState(null);
+    window.dispatchEvent(new CustomEvent("rcloneflix:stop-audio"));
+  }, [setAudioState]);
 
   // Guard: If this item belongs to an expired shared pass library, immediately block playback
   useEffect(() => {
@@ -626,11 +664,13 @@ export function VideoPlayerPage() {
         if (tracks && tracks.audio.length > 0) break;
       }
     } catch (err) {
+      const currentPath = activeVersion?.remotePath || item?.remotePath || "";
+      if (triggerSilentFallback(currentPath)) return;
       vlcStartedRef.current = false;
       setPs((s) => ({ ...s, error: String(err), buffering: false }));
       setLoading(false);
     }
-  }, [rcloneConfigPath, loadVlcTracks]);
+  }, [rcloneConfigPath, loadVlcTracks, triggerSilentFallback, activeVersion, item]);
 
   useEffect(() => {
     if (!item) return;
@@ -682,22 +722,33 @@ export function VideoPlayerPage() {
       return;
     }
 
-    const library = libraries.find((l) => l.id === item.libraryId);
-    if (!library) {
-      setPs((s) => ({ ...s, error: "Library not found", buffering: false }));
-      setLoading(false);
-      return;
+    const targetPath = activeVersion?.remotePath || item.remotePath;
+    const isStreamtape = targetPath.toLowerCase().startsWith("streamtape:");
+
+    let matchingRoot: string;
+    let relPath: string;
+
+    if (isStreamtape) {
+      matchingRoot = "streamtape:";
+      relPath = targetPath.slice("streamtape:".length).replace(/^\/+/, "");
+    } else {
+      const library = libraries.find((l) => l.id === (activeVersion?.libraryId || item.libraryId));
+      if (!library) {
+        setPs((s) => ({ ...s, error: "Library not found", buffering: false }));
+        setLoading(false);
+        return;
+      }
+
+      matchingRoot =
+        library.remotePaths.find((p) =>
+          targetPath.startsWith(p.replace(/\/$/, "") + "/")
+        ) ?? library.remotePaths[0];
+
+      const libRoot = matchingRoot.replace(/\/$/, "");
+      relPath = targetPath.startsWith(libRoot + "/")
+        ? targetPath.slice(libRoot.length + 1)
+        : targetPath.split("/").pop() ?? item.filename;
     }
-
-    const matchingRoot =
-      library.remotePaths.find((p) =>
-        item.remotePath.startsWith(p.replace(/\/$/, "") + "/")
-      ) ?? library.remotePaths[0];
-
-    const libRoot = matchingRoot.replace(/\/$/, "");
-    const relPath = item.remotePath.startsWith(libRoot + "/")
-      ? item.remotePath.slice(libRoot.length + 1)
-      : item.remotePath.split("/").pop() ?? item.filename;
 
     const existing = watchProgress[item.id];
     const startMs = Math.round((resumeAt ?? existing?.position ?? 0) * 1000);
@@ -798,18 +849,23 @@ export function VideoPlayerPage() {
           }
 
           if (playback.videoEngine === "auto") {
-            setProbing(true);
-            const requiresVlc = await checkMediaRequiresVlc(res.file_url);
-            setProbing(false);
-            if (requiresVlc) {
-              await startVlcPlayback(res.local_path ?? undefined);
-              return;
+            const ext = item.filename.split(".").pop()?.toLowerCase() || "";
+            const isStandardWeb = ["mp4", "m4v", "webm"].includes(ext);
+            if (!isStandardWeb) {
+              setProbing(true);
+              const requiresVlc = await checkMediaRequiresVlc(res.file_url);
+              setProbing(false);
+              if (requiresVlc) {
+                await startVlcPlayback(res.local_path ?? undefined);
+                return;
+              }
             }
           }
           setStreamUrl(res.file_url);
           setLoading(false);
         })
         .catch(() => {
+          if (triggerSilentFallback(targetPath)) return;
           // HTTP stream unavailable — hand straight off to native VLC.
           void startVlcPlayback();
         });
@@ -818,7 +874,7 @@ export function VideoPlayerPage() {
     return () => {
       invoke("player_stop").catch(() => {});
     };
-  }, [item?.id, playback.videoEngine]);
+  }, [item?.id, activeVersion?.remotePath, playback.videoEngine]);
 
   // ── Native VLC playback events (only active on the VLC path) ───────────────
 
@@ -947,17 +1003,17 @@ export function VideoPlayerPage() {
     }
   }, [streamUrl, useHtml5Video, isHls, startVlcPlayback]);
 
-  // HTML5 stall watchdog: if metadata doesn't load in 6s, switch to native VLC (Linux only)
+  // HTML5 stall watchdog: if metadata doesn't load in 15s, switch to native VLC (Linux only)
   useEffect(() => {
     if (useHtml5Video && streamUrl && !isWindows) {
       if (html5TimeoutRef.current) clearTimeout(html5TimeoutRef.current);
       html5TimeoutRef.current = setTimeout(() => {
         if (loading || psRef.current.buffering) {
-          console.warn("HTML5 video stream stalled after 6s — falling back to native VLC");
+          console.warn("HTML5 video stream stalled after 15s — falling back to native VLC");
           setStreamUrl(null);
           void startVlcPlayback();
         }
-      }, 6000);
+      }, 15000);
     }
     return () => {
       if (html5TimeoutRef.current) clearTimeout(html5TimeoutRef.current);
@@ -1255,6 +1311,8 @@ export function VideoPlayerPage() {
           onEnded={handlePlaybackEnded}
           onError={() => {
             if (isHls && Hls.isSupported()) return;
+            const currentPath = activeVersion?.remotePath || item.remotePath;
+            if (triggerSilentFallback(currentPath)) return;
             // Codec the webview can't decode (HEVC, AC3/DTS…) — hand off to VLC.
             if (hlsRef.current) {
               hlsRef.current.destroy();
@@ -1322,11 +1380,19 @@ export function VideoPlayerPage() {
                     <p className="text-white font-body font-semibold text-base">
                       {item.showTitle ?? item.title}
                     </p>
-                    {isLocalPlayback && (
+                    {isLocalPlayback ? (
                       <span className="text-[10px] uppercase font-bold tracking-wider px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">
                         Local File
                       </span>
-                    )}
+                    ) : activeVersion?.sourceType === "streamtape" ? (
+                      <span className="text-[10px] uppercase font-bold tracking-wider px-2 py-0.5 rounded bg-amber-500/20 text-amber-400 border border-amber-500/30">
+                        Streamtape CDN
+                      </span>
+                    ) : activeVersion?.remoteName ? (
+                      <span className="text-[10px] uppercase font-bold tracking-wider px-2 py-0.5 rounded bg-blue-500/20 text-blue-400 border border-blue-500/30">
+                        {activeVersion.remoteName}
+                      </span>
+                    ) : null}
                   </div>
                   {item.season && item.episode && (
                     <p className="text-white/60 font-body text-xs">

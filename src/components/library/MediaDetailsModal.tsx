@@ -22,11 +22,20 @@ import {
   Copy,
   Globe,
   Tv,
+  Cloud,
+  AlertCircle,
+  Share2,
 } from "lucide-react";
 import { CloudTranscodeModal } from "./CloudTranscodeModal";
 import { AudiobookConverterModal } from "../audiobooks/AudiobookConverterModal";
 import { EasynewsSearchModal } from "../discovery/EasynewsSearchModal";
 import { extractMediaTechnicalSpecs } from "../../lib/mediaInfo";
+import {
+  offloadAudioItemToDropmb,
+  getDropmbExpirationStatus,
+  isDropmbUrl,
+  extractDropmbShareId,
+} from "../../lib/dropmbOffload";
 import {
   useAppStore,
   isItemFavorited,
@@ -87,6 +96,7 @@ export function MediaDetailsModal({
   const [showCloudTranscode, setShowCloudTranscode] = useState(false);
   const [showAudiobookConvert, setShowAudiobookConvert] = useState(false);
   const [showEasynewsSearch, setShowEasynewsSearch] = useState(false);
+  const [pushingToDropmb, setPushingToDropmb] = useState(false);
 
   const [posterError, setPosterError] = useState(false);
   const [backdropError, setBackdropError] = useState(false);
@@ -97,6 +107,7 @@ export function MediaDetailsModal({
 
   const isFavorite = useAppStore((s) => isItemFavorited(item, s.favorites, s.mediaItems));
   const toggleFavorite = useAppStore((s) => s.toggleFavorite);
+  const toggleWatchCompleted = useAppStore((s) => s.toggleWatchCompleted);
   const removeMediaItem = useAppStore((s) => s.removeMediaItem);
   const addToast = useToastStore((s) => s.addToast);
 
@@ -431,6 +442,28 @@ export function MediaDetailsModal({
                     <ListPlus size={16} />
                   </button>
 
+                  {/* Mark Watched Toggle */}
+                  <button
+                    onClick={() => {
+                      const isComp = progress?.completed;
+                      const nextState = toggleWatchCompleted(item.id, !isComp);
+                      addToast(
+                        nextState
+                          ? `Marked "${item.title}" as watched`
+                          : `Marked "${item.title}" as unwatched`,
+                        "info"
+                      );
+                    }}
+                    className={`flex items-center justify-center w-10 h-10 rounded-xl border transition-colors ${
+                      progress?.completed
+                        ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-400 hover:bg-emerald-500/25"
+                        : "bg-panel border-border text-subtle hover:text-text hover:bg-muted"
+                    }`}
+                    title={progress?.completed ? "Watched (Click to mark unwatched)" : "Mark as Watched"}
+                  >
+                    <Check size={16} className={progress?.completed ? "text-emerald-400" : ""} />
+                  </button>
+
                   {/* Download */}
                   <button
                     onClick={() => downloadSingleItem(item)}
@@ -474,6 +507,118 @@ export function MediaDetailsModal({
                     >
                       <BookOpen size={16} />
                     </button>
+                  )}
+
+                  {/* DropMB Cloud Offload / Cached Badge (Music, Audiobooks, Books, PDFs) */}
+                  {(item.libraryType === "music" ||
+                    item.libraryType === "audiobooks" ||
+                    item.libraryType === "books" ||
+                    item.filename.toLowerCase().endsWith(".epub") ||
+                    item.filename.toLowerCase().endsWith(".pdf") ||
+                    item.filename.toLowerCase().endsWith(".mobi") ||
+                    item.filename.toLowerCase().endsWith(".azw3") ||
+                    item.filename.toLowerCase().endsWith(".cbr") ||
+                    item.filename.toLowerCase().endsWith(".cbz") ||
+                    item.filename.toLowerCase().endsWith(".mp3") ||
+                    item.filename.toLowerCase().endsWith(".flac") ||
+                    item.filename.toLowerCase().endsWith(".m4a") ||
+                    item.filename.toLowerCase().endsWith(".m4b") ||
+                    item.filename.toLowerCase().endsWith(".ogg") ||
+                    item.filename.toLowerCase().endsWith(".opus")) && (
+                    item.versions?.some(
+                      (v) =>
+                        v.remoteName === "dropmb" ||
+                        v.remotePath.toLowerCase().includes("dropmb.com")
+                    ) ? (() => {
+                      const dropmbVer = item.versions?.find(
+                        (v) =>
+                          v.remoteName === "dropmb" ||
+                          v.remotePath.toLowerCase().includes("dropmb.com")
+                      );
+                      const exp = getDropmbExpirationStatus(dropmbVer?.expiresAt || item.dropmbExpiresAt);
+                      if (exp.status === "warning") {
+                        return (
+                          <button
+                            onClick={async () => {
+                              setPushingToDropmb(true);
+                              await offloadAudioItemToDropmb(item);
+                              setPushingToDropmb(false);
+                            }}
+                            disabled={pushingToDropmb}
+                            className="flex items-center gap-1.5 px-3 h-10 rounded-xl bg-amber-500/15 border border-amber-500/40 text-amber-300 hover:bg-amber-500/25 transition-colors text-xs font-mono"
+                            title={exp.tooltip}
+                          >
+                            <AlertCircle size={15} className="text-amber-400" />
+                            <span>{exp.label} (Renew)</span>
+                          </button>
+                        );
+                      }
+                      if (exp.status === "expired") {
+                        return (
+                          <button
+                            onClick={async () => {
+                              setPushingToDropmb(true);
+                              await offloadAudioItemToDropmb(item);
+                              setPushingToDropmb(false);
+                            }}
+                            disabled={pushingToDropmb}
+                            className="flex items-center gap-1.5 px-3 h-10 rounded-xl bg-danger/15 border border-danger/40 text-danger hover:bg-danger/25 transition-colors text-xs font-mono"
+                            title={exp.tooltip}
+                          >
+                            <AlertCircle size={15} className="text-danger" />
+                            <span>Expired (Re-offload)</span>
+                          </button>
+                        );
+                      }
+                      const dropmbUrl = dropmbVer?.remotePath || (isDropmbUrl(item.remotePath) ? item.remotePath : "");
+                      const shareId = dropmbUrl ? extractDropmbShareId(dropmbUrl) : null;
+                      const publicShareLink = shareId ? `https://dropmb.com/share/${shareId}` : null;
+
+                      return (
+                        <div className="flex items-center gap-1.5">
+                          <div
+                            className="flex items-center gap-1.5 px-3 h-10 rounded-xl bg-cyan-500/10 border border-cyan-500/30 text-cyan-400 text-xs font-mono cursor-default"
+                            title={exp.tooltip}
+                          >
+                            <Check size={15} className="text-cyan-400" />
+                            <span>{exp.label}</span>
+                          </div>
+                          {publicShareLink && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                navigator.clipboard.writeText(publicShareLink);
+                                useToastStore.getState().addToast("Copied DropMB public share link to clipboard!", "success");
+                              }}
+                              className="flex items-center gap-1.5 px-2.5 h-10 rounded-xl bg-cyan-500/10 border border-cyan-500/30 text-cyan-400 hover:bg-cyan-500/20 hover:border-cyan-500/50 transition-colors text-xs font-mono"
+                              title={`DropMB Public Share Link: ${publicShareLink} (Click to copy)`}
+                            >
+                              <Share2 size={14} />
+                              <span className="hidden sm:inline">Share Link</span>
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })() : (
+                      <button
+                        onClick={async () => {
+                          setPushingToDropmb(true);
+                          await offloadAudioItemToDropmb(item);
+                          setPushingToDropmb(false);
+                        }}
+                        disabled={pushingToDropmb}
+                        className="flex items-center justify-center w-10 h-10 rounded-xl bg-panel border border-border text-cyan-400 hover:text-cyan-300 hover:bg-cyan-500/10 hover:border-cyan-500/40 transition-colors disabled:opacity-50"
+                        title={item.libraryType === "books"
+                          ? "Offload Ebook to DropMB (5-Year Cloud Storage & On-Demand Download)"
+                          : "Offload to DropMB (5-Year Cloud Streaming & Zero Local Storage)"}
+                      >
+                        {pushingToDropmb ? (
+                          <Loader2 size={16} className="animate-spin text-cyan-400" />
+                        ) : (
+                          <Cloud size={16} />
+                        )}
+                      </button>
+                    )
                   )}
 
                   {/* Fix Match */}

@@ -108,9 +108,10 @@ export function SiteDiscoveryDrawer({
         url: feed.site_url,
         category: "movies_tv",
         description: `Crawled ${feed.releases?.length || 0} releases`,
+        bookmarkType: "site",
       });
       setBookmarked(true);
-      addToast(`Added ${feed.site_title || feed.site_url} to DirectPlay bookmarks!`, "success");
+      addToast(`Added "${feed.site_title || feed.site_url}" as a crawlable site bookmark!`, "success");
     }
   };
 

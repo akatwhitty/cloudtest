@@ -1,7 +1,7 @@
 import { useState, useMemo } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { motion } from "framer-motion";
-import { ArrowLeft, Play, Star, Clock, Calendar, Tag, Wrench, Download, CheckCircle2, HardDrive, Film, Tv, Compass, Copy, Check, Info, Globe } from "lucide-react";
+import { ArrowLeft, Play, Star, Clock, Calendar, Tag, Wrench, Download, CheckCircle2, HardDrive, Film, Tv, Compass, Copy, Check, Info, Globe, Layers, CloudUpload, Loader2, Headphones, BookOpen, Cloud, Sparkles, Share2 } from "lucide-react";
 import {
   useAppStore,
   isLocalItem,
@@ -19,11 +19,29 @@ import { FavoriteButton } from "../../components/common/FavoriteButton";
 import { AddToPlaylistButton } from "../../components/playlist/AddToPlaylistButton";
 import { useArtwork } from "../../lib/artwork";
 import { extractMediaTechnicalSpecs } from "../../lib/mediaInfo";
+import { pushItemToStreamtape } from "../../lib/streamtapeOffload";
+import {
+  offloadAudioItemToDropmb,
+  isDropmbUrl,
+  extractDropmbShareId,
+  getDropmbExpirationStatus,
+} from "../../lib/dropmbOffload";
+import type { MediaSourceVersion } from "../../lib/multiVersion";
+import {
+  findMatchingAudiobook,
+  findMatchingEbook,
+  isAudiobookItem,
+  isEbookItem,
+} from "../../lib/whispersync";
+import { PairAudiobookModal } from "../../components/audiobooks/PairAudiobookModal";
+import { KaggleAlignModal } from "../../components/audiobooks/KaggleAlignModal";
 
 export function MediaDetailPage() {
   const location = useLocation();
   const navigate = useNavigate();
-  const { mediaItems, watchProgress } = useAppStore();
+  const { mediaItems, watchProgress, whispersyncPairs, setAudioState, toggleWatchCompleted } = useAppStore();
+  const [showPairModal, setShowPairModal] = useState(false);
+  const [showKaggleAlign, setShowKaggleAlign] = useState(false);
 
   const rawItem = (location.state?.item ?? {}) as MediaItem;
 
@@ -47,10 +65,46 @@ export function MediaDetailPage() {
     return rawItem;
   }, [rawItem, mediaItems]);
 
+  const isBookOrAudio = isEbookItem(item) || isAudiobookItem(item);
+  const isEbook = isEbookItem(item);
+  const isAudio = isAudiobookItem(item);
+
+  const allMediaItems = useMemo(() => Object.values(mediaItems), [mediaItems]);
+  const companion = useMemo(() => {
+    if (!isBookOrAudio) return undefined;
+    if (isEbook) {
+      return findMatchingAudiobook(item, allMediaItems, whispersyncPairs);
+    } else {
+      return findMatchingEbook(item, allMediaItems, whispersyncPairs);
+    }
+  }, [item, isBookOrAudio, isEbook, allMediaItems, whispersyncPairs]);
+
+  const handleStartImmersionReading = () => {
+    if (!companion) return;
+    if (isEbook) {
+      setAudioState({
+        playlist: [companion],
+        playlistIndex: 0,
+        playToken: Date.now(),
+      });
+      navigate("/play/epub", { state: { item } });
+    } else {
+      setAudioState({
+        playlist: [item],
+        playlistIndex: 0,
+        playToken: Date.now(),
+      });
+      navigate("/play/epub", { state: { item: companion } });
+    }
+  };
+
   const [showFixMatch, setShowFixMatch] = useState(false);
   const [showEasynewsSearch, setShowEasynewsSearch] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const [copiedPath, setCopiedPath] = useState(false);
+  const [showVersionMenu, setShowVersionMenu] = useState(false);
+  const [pushingToStreamtape, setPushingToStreamtape] = useState(false);
+  const [pushingToDropmb, setPushingToDropmb] = useState(false);
   const tech = useMemo(() => extractMediaTechnicalSpecs(item), [item]);
   const isDownloaded = isLocalItem(item);
 
@@ -72,7 +126,7 @@ export function MediaDetailPage() {
 
   const pct = progress?.duration ? (progress.position / progress.duration) * 100 : 0;
 
-  const handlePlay = () => {
+  const handlePlay = (version?: MediaSourceVersion) => {
     if (!item.remotePath && item.libraryId === "discovery") {
       useToastStore
         .getState()
@@ -95,7 +149,7 @@ export function MediaDetailPage() {
       }));
       navigate(-1);
     } else {
-      navigate("/play/video", { state: { item, resumeAt: progress?.position } });
+      navigate("/play/video", { state: { item, resumeAt: progress?.position, selectedVersion: version } });
     }
   };
 
@@ -252,17 +306,73 @@ export function MediaDetailPage() {
         {/* Action buttons */}
         <div className="flex flex-wrap items-center gap-3 mb-8">
           {item.remotePath ? (
-            <motion.button
-              onClick={handlePlay}
-              whileHover={{ scale: 1.02 }}
-              whileTap={{ scale: 0.98 }}
-              className="btn-primary flex items-center gap-2 px-8 py-3"
-            >
-              <Play size={18} fill="currentColor" />
-              {progress && !progress.completed && pct > 5
-                ? (item.libraryType === "books" ? "Resume Reading" : "Resume")
-                : (item.libraryType === "books" ? "Read Now" : "Play")}
-            </motion.button>
+            <>
+              <motion.button
+                onClick={() => handlePlay()}
+                whileHover={{ scale: 1.02 }}
+                whileTap={{ scale: 0.98 }}
+                className="btn-primary flex items-center gap-2 px-8 py-3"
+              >
+                <Play size={18} fill="currentColor" />
+                {progress && !progress.completed && pct > 5
+                  ? (item.libraryType === "books" ? "Resume Reading" : "Resume")
+                  : (item.libraryType === "books" ? "Read Now" : "Play")}
+              </motion.button>
+
+              {item.versions && item.versions.length > 1 && (
+                <div className="relative">
+                  <button
+                    onClick={() => setShowVersionMenu(!showVersionMenu)}
+                    className="btn-secondary flex items-center gap-2 px-4 py-3"
+                    title="Select specific source or cloud version"
+                  >
+                    <Layers size={16} />
+                    <span>Play Version ({item.versions.length})</span>
+                  </button>
+                  {showVersionMenu && (
+                    <div className="absolute top-full mt-2 left-0 w-80 bg-surface border border-border rounded-xl shadow-2xl p-2 z-50 flex flex-col gap-1">
+                      <div className="text-xs font-semibold text-subtle px-3 py-1.5 uppercase tracking-wider">
+                        Available Playback Versions
+                      </div>
+                      {item.versions.map((ver) => (
+                        <button
+                          key={ver.id}
+                          onClick={() => {
+                            setShowVersionMenu(false);
+                            handlePlay(ver);
+                          }}
+                          className="flex flex-col items-start px-3 py-2 rounded-lg hover:bg-white/10 text-left transition-colors"
+                        >
+                          <div className="flex items-center gap-2 w-full justify-between">
+                            <span className="text-sm font-medium text-white truncate">
+                              {ver.isLocal ? "Local Storage" : ver.sourceType === "streamtape" ? "Streamtape CDN" : ver.remoteName}
+                            </span>
+                            {ver.isLocal && (
+                              <span className="text-[10px] bg-emerald-500/20 text-emerald-400 px-1.5 py-0.5 rounded font-mono font-bold shrink-0">
+                                Priority 1
+                              </span>
+                            )}
+                            {ver.sourceType === "streamtape" && (
+                              <span className="text-[10px] bg-amber-500/20 text-amber-400 px-1.5 py-0.5 rounded font-mono font-bold shrink-0">
+                                Priority 2
+                              </span>
+                            )}
+                            {!ver.isLocal && ver.sourceType !== "streamtape" && (
+                              <span className="text-[10px] bg-blue-500/20 text-blue-400 px-1.5 py-0.5 rounded font-mono font-bold shrink-0">
+                                Priority 3
+                              </span>
+                            )}
+                          </div>
+                          <span className="text-xs text-subtle font-mono truncate max-w-full mt-0.5">
+                            {ver.remotePath}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </>
           ) : (
             <div className="flex flex-wrap items-center gap-2">
               <button
@@ -287,6 +397,69 @@ export function MediaDetailPage() {
           <FavoriteButton itemId={item.id} size="lg" showLabel />
           <AddToPlaylistButton items={item} size="lg" showLabel />
 
+          <button
+            onClick={() => {
+              const isComp = progress?.completed;
+              const nextState = toggleWatchCompleted(item.id, !isComp);
+              useToastStore.getState().addToast(
+                nextState
+                  ? `Marked "${item.title}" as watched`
+                  : `Marked "${item.title}" as unwatched`,
+                "info"
+              );
+            }}
+            className={`btn-secondary flex items-center gap-2 px-5 py-3 transition-colors ${
+              progress?.completed
+                ? "border-emerald-500/40 text-emerald-400 bg-emerald-500/10 hover:bg-emerald-500/20"
+                : "text-subtle hover:text-white"
+            }`}
+            title={progress?.completed ? "Watched (Click to mark unwatched)" : "Mark as Watched"}
+          >
+            <Check size={18} className={progress?.completed ? "text-emerald-400" : "currentColor"} />
+            <span>{progress?.completed ? "Watched" : "Mark Watched"}</span>
+          </button>
+
+          {isBookOrAudio && (
+            <div className="flex items-center gap-2">
+              {companion ? (
+                <>
+                  <motion.button
+                    onClick={handleStartImmersionReading}
+                    whileHover={{ scale: 1.02 }}
+                    whileTap={{ scale: 0.98 }}
+                    className="btn-accent flex items-center gap-2 px-5 py-3 shadow-md"
+                    title={`Immersion Reading: Read and listen together with "${companion.title}"`}
+                  >
+                    {isEbook ? <Headphones size={18} /> : <BookOpen size={18} />}
+                    <span>Read Along</span>
+                  </motion.button>
+                  <button
+                    onClick={() => setShowKaggleAlign(true)}
+                    className="btn-secondary flex items-center gap-2 px-4 py-3 border-amber-500/30 text-amber-400 hover:bg-amber-500/10"
+                    title="Align EPUB & Audiobook via Kaggle free T4 GPU (Whisper SMIL Media Overlays)"
+                  >
+                    <Sparkles size={16} />
+                    <span>Align Audio (GPU)</span>
+                  </button>
+                </>
+              ) : null}
+              <button
+                onClick={() => setShowPairModal(true)}
+                className={`btn-secondary flex items-center gap-2 px-4 py-3 ${
+                  companion ? "border-accent/40 text-accent font-semibold" : ""
+                }`}
+                title={
+                  companion
+                    ? `Paired with "${companion.title}" - click to change`
+                    : `Pair with companion ${isEbook ? "audiobook" : "ebook"}`
+                }
+              >
+                {isEbook ? <Headphones size={16} /> : <BookOpen size={16} />}
+                <span>{companion ? "Paired Companion" : `Pair ${isEbook ? "Audiobook" : "Ebook"}`}</span>
+              </button>
+            </div>
+          )}
+
           {item.remotePath && (
             <>
               {isLocalItem(item) ? (
@@ -306,6 +479,106 @@ export function MediaDetailPage() {
                   <Download size={16} />
                   Download
                 </button>
+              )}
+
+              {/* Streamtape Push or Cached Badge */}
+              {(item.libraryType === "movies" || item.libraryType === "tv") && (
+                item.versions?.some(
+                  (v) =>
+                    v.sourceType === "streamtape" ||
+                    v.remoteName === "streamtape" ||
+                    v.remotePath.toLowerCase().startsWith("streamtape:")
+                ) ? (
+                  <div
+                    className="btn-secondary opacity-80 cursor-default flex items-center gap-2 px-4 py-3 text-amber-400 border border-amber-500/30"
+                    title="Cached on Streamtape CDN for zero cloud remote API consumption"
+                  >
+                    <CheckCircle2 size={16} />
+                    <span>Streamtape Cached</span>
+                  </div>
+                ) : (
+                  <button
+                    onClick={async () => {
+                      setPushingToStreamtape(true);
+                      await pushItemToStreamtape(item);
+                      setPushingToStreamtape(false);
+                    }}
+                    disabled={pushingToStreamtape}
+                    className="btn-secondary flex items-center gap-2 px-4 py-3 text-amber-400 border border-amber-500/30 hover:border-amber-400 transition-colors"
+                    title="Offload video streaming to Streamtape CDN cache"
+                  >
+                    {pushingToStreamtape ? (
+                      <Loader2 size={16} className="animate-spin text-amber-400" />
+                    ) : (
+                      <CloudUpload size={16} />
+                    )}
+                    <span>{pushingToStreamtape ? "Pushing to CDN…" : "Push to Streamtape"}</span>
+                  </button>
+                )
+              )}
+
+              {/* DropMB Audio/Book Offload, Share Link & Expiration */}
+              {(item.libraryType === "music" || item.libraryType === "audiobooks" || item.libraryType === "books") && (
+                (() => {
+                  const dropmbVer = item.versions?.find(
+                    (v) =>
+                      v.remoteName === "dropmb" ||
+                      v.remotePath.toLowerCase().includes("dropmb.com")
+                  );
+                  const isDropmbCached = Boolean(dropmbVer || isDropmbUrl(item.remotePath));
+                  const dropmbUrl = dropmbVer?.remotePath || (isDropmbUrl(item.remotePath) ? item.remotePath : "");
+                  const shareId = dropmbUrl ? extractDropmbShareId(dropmbUrl) : null;
+                  const publicShareLink = shareId ? `https://dropmb.com/share/${shareId}` : null;
+                  const expStatus = getDropmbExpirationStatus(dropmbVer?.expiresAt || item.dropmbExpiresAt);
+
+                  if (isDropmbCached) {
+                    return (
+                      <div className="flex items-center gap-2">
+                        <div
+                          className="btn-secondary opacity-90 cursor-default flex items-center gap-2 px-4 py-3 text-cyan-400 border border-cyan-500/30"
+                          title={`Cached on DropMB 5-Year Cloud. ${expStatus.tooltip}`}
+                        >
+                          <CheckCircle2 size={16} />
+                          <span>DropMB ({expStatus.label})</span>
+                        </div>
+                        {publicShareLink && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              navigator.clipboard.writeText(publicShareLink);
+                              useToastStore.getState().addToast("Copied DropMB public share link to clipboard!", "success");
+                            }}
+                            className="btn-secondary flex items-center gap-2 px-4 py-3 text-cyan-400 border border-cyan-500/30 hover:border-cyan-400 hover:bg-cyan-500/10 transition-colors"
+                            title={`DropMB Public Share Link: ${publicShareLink} (Click to copy)`}
+                          >
+                            <Share2 size={16} />
+                            <span>Share Link</span>
+                          </button>
+                        )}
+                      </div>
+                    );
+                  }
+
+                  return (
+                    <button
+                      onClick={async () => {
+                        setPushingToDropmb(true);
+                        await offloadAudioItemToDropmb(item);
+                        setPushingToDropmb(false);
+                      }}
+                      disabled={pushingToDropmb}
+                      className="btn-secondary flex items-center gap-2 px-4 py-3 text-cyan-400 border border-cyan-500/30 hover:border-cyan-400 transition-colors"
+                      title={item.libraryType === "books" ? "Offload book to DropMB (5-Year Cloud Storage)" : "Offload audio track to DropMB (5-Year Cloud Storage)"}
+                    >
+                      {pushingToDropmb ? (
+                        <Loader2 size={16} className="animate-spin text-cyan-400" />
+                      ) : (
+                        <Cloud size={16} />
+                      )}
+                      <span>{pushingToDropmb ? "Offloading..." : "Offload to DropMB"}</span>
+                    </button>
+                  );
+                })()
               )}
 
               <button
@@ -449,8 +722,30 @@ export function MediaDetailPage() {
       <EasynewsSearchModal
         isOpen={showEasynewsSearch}
         onClose={() => setShowEasynewsSearch(false)}
-        initialQuery={item.title || item.showTitle || ""}
+        initialQuery={
+          item.season !== undefined && item.episode !== undefined
+            ? `${(item.showTitle || item.title || "").replace(/["':]/g, " ").replace(/\s+/g, " ").trim()} S${String(item.season).padStart(2, "0")}E${String(item.episode).padStart(2, "0")}`
+            : (item.title || item.showTitle || "").replace(/["':]/g, " ").replace(/\s+/g, " ").trim()
+        }
       />
+
+      {showPairModal && (
+        <PairAudiobookModal
+          item={item}
+          currentPair={companion}
+          isOpen={showPairModal}
+          onClose={() => setShowPairModal(false)}
+        />
+      )}
+
+      {showKaggleAlign && companion && (
+        <KaggleAlignModal
+          isOpen={showKaggleAlign}
+          onClose={() => setShowKaggleAlign(false)}
+          epubItem={isEbook ? item : companion}
+          audioItem={isEbook ? companion : item}
+        />
+      )}
     </div>
   );
 }

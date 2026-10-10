@@ -18,6 +18,7 @@ pub struct RcloneListItem {
     pub is_dir: bool,
     pub size: i64,
     pub mime_type: Option<String>,
+    pub mod_time: Option<String>,
 }
 
 /// Find the bundled rclone binary path.
@@ -113,7 +114,6 @@ pub async fn list_remote_path(
         cmd.args(["--config", &cfg]);
     }
     cmd.args([
-        "--no-modtime",
         "--tpslimit",
         &tps_limit_str,
         "--tpslimit-burst",
@@ -144,6 +144,8 @@ pub async fn list_remote_path(
         size: i64,
         #[serde(rename = "MimeType")]
         mime_type: Option<String>,
+        #[serde(rename = "ModTime")]
+        mod_time: Option<String>,
     }
 
     let items: Vec<RcloneJsonItem> = serde_json::from_str(&stdout)
@@ -157,6 +159,7 @@ pub async fn list_remote_path(
             is_dir: i.is_dir,
             size: i.size,
             mime_type: i.mime_type,
+            mod_time: i.mod_time,
         })
         .collect();
 

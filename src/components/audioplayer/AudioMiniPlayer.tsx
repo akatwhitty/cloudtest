@@ -5,7 +5,7 @@ import {
   Play, Pause, SkipBack, SkipForward, Volume2, VolumeX,
   ChevronDown, Disc, Loader2, Download, Moon,
   BookOpen, Bookmark, BookmarkPlus, RotateCcw, RotateCw,
-  Gauge, X, Trash2, Check, Edit3, Headphones, Cast,
+  Gauge, X, Trash2, Check, Edit3, Headphones, Cast, Share2,
 } from "lucide-react";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import Hls from "hls.js";
@@ -13,11 +13,15 @@ import { useAppStore, type MediaItem, type AudioBookmark } from "../../store/app
 import { useArtwork } from "../../lib/artwork";
 import { downloadSingleItem, getDownloadedFilePath } from "../../lib/downloadManager";
 import { findMatchingEbook, isAudiobookItem } from "../../lib/whispersync";
+import { pickDefaultPlaybackVersion } from "../../lib/multiVersion";
 import { FavoriteButton } from "../common/FavoriteButton";
 import { AddToPlaylistButton } from "../playlist/AddToPlaylistButton";
 import { FixMatchModal } from "../library/FixMatchModal";
 import { useCastStore } from "../../lib/cast";
 import { CastModal } from "../player/CastModal";
+import { PairAudiobookModal } from "../audiobooks/PairAudiobookModal";
+import { isDropmbUrl, extractDropmbShareId } from "../../lib/dropmbOffload";
+import { useToastStore } from "../../store/toastStore";
 
 export type AudioChapter = {
   id: number;
@@ -26,6 +30,71 @@ export type AudioChapter = {
   title: string;
 };
 
+function AudioVisualizer({ isPlaying }: { isPlaying: boolean }) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    let animId: number;
+    const barCount = 14;
+
+    const render = () => {
+      animId = requestAnimationFrame(render);
+      const width = canvas.width;
+      const height = canvas.height;
+      ctx.clearRect(0, 0, width, height);
+
+      const barWidth = width / barCount - 1.5;
+      for (let i = 0; i < barCount; i++) {
+        let value = 0.08;
+        if (isPlaying) {
+          const t = Date.now() * 0.005;
+          const wave1 = Math.sin(t * 1.6 + i * 0.45);
+          const wave2 = Math.cos(t * 2.3 - i * 0.35);
+          value = 0.15 + 0.4 * Math.abs(wave1 * 0.6 + wave2 * 0.4);
+        }
+
+        const barHeight = Math.max(2, value * height);
+        const x = i * (barWidth + 1.5);
+        const y = height - barHeight;
+
+        const grad = ctx.createLinearGradient(0, height, 0, 0);
+        grad.addColorStop(0, "#E8A020");
+        grad.addColorStop(1, "#F59E0B");
+
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        const radius = Math.min(1.5, barWidth / 2);
+        if (typeof ctx.roundRect === "function") {
+          ctx.roundRect(x, y, barWidth, barHeight, [radius, radius, 0, 0]);
+        } else {
+          ctx.rect(x, y, barWidth, barHeight);
+        }
+        ctx.fill();
+      }
+    };
+
+    render();
+
+    return () => {
+      cancelAnimationFrame(animId);
+    };
+  }, [isPlaying]);
+
+  return (
+    <canvas
+      ref={canvasRef}
+      width={48}
+      height={18}
+      className="hidden md:block opacity-90 transition-opacity"
+      title="Live Audio Frequency Spectrum"
+    />
+  );
+}
 
 type Props = {
   playlist: MediaItem[];
@@ -65,6 +134,26 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playTok
     window.addEventListener("rcloneflix:reader-location", onReaderLocation);
     return () => window.removeEventListener("rcloneflix:reader-location", onReaderLocation);
   }, []);
+
+  useEffect(() => {
+    const onStopAudio = () => {
+      if (hlsRef.current) {
+        hlsRef.current.destroy();
+        hlsRef.current = null;
+      }
+      if (audioRef.current) {
+        audioRef.current.pause();
+        audioRef.current.src = "";
+      }
+      if (prefetchAudioRef.current) {
+        prefetchAudioRef.current.pause();
+        prefetchAudioRef.current.src = "";
+      }
+      onClose();
+    };
+    window.addEventListener("rcloneflix:stop-audio", onStopAudio);
+    return () => window.removeEventListener("rcloneflix:stop-audio", onStopAudio);
+  }, [onClose]);
   const {
     rcloneConfigPath,
     libraries,
@@ -92,6 +181,9 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playTok
   const [muted, setMuted] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [isLocal, setIsLocal] = useState(false);
+  const [activeSourceType, setActiveSourceType] = useState<"local" | "dropmb" | "remote">("remote");
+  const [activeRemoteName, setActiveRemoteName] = useState<string>("");
+  const [dropmbShareUrl, setDropmbShareUrl] = useState<string | null>(null);
 
   // Chapters & Bookmarks drawer state
   const [chapters, setChapters] = useState<AudioChapter[]>([]);
@@ -102,6 +194,7 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playTok
   const [newBookmarkTitle, setNewBookmarkTitle] = useState("");
   const [newBookmarkNote, setNewBookmarkNote] = useState("");
   const [showFixMatch, setShowFixMatch] = useState(false);
+  const [showPairModal, setShowPairModal] = useState(false);
   const chaptersRef = useRef<AudioChapter[]>(chapters);
   chaptersRef.current = chapters;
 
@@ -121,23 +214,37 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playTok
   const { status: castStatus, selectedDevice: castDevice } = useCastStore();
   const [showCastModal, setShowCastModal] = useState(false);
 
+  // Platform check: Linux WebKitGTK disconnects native GStreamer sink when createMediaElementSource is invoked,
+  // producing silence across PipeWire/PulseAudio. Always keep native HTML5 audio direct on Linux.
+  const isLinux = typeof navigator !== "undefined" && /linux/i.test(navigator.userAgent || navigator.platform || "");
+
+  const applyVolume = useCallback((vol: number, isMuted: boolean) => {
+    const effectiveVol = isMuted ? 0 : vol;
+    if (audioRef.current) {
+      audioRef.current.volume = Math.max(0, Math.min(1, effectiveVol));
+      audioRef.current.muted = isMuted;
+    }
+  }, []);
+
+  const attachWebAudio = useCallback((_audio: HTMLAudioElement) => {
+    applyVolume(volume, muted);
+  }, [applyVolume, volume, muted]);
+
   useEffect(() => {
     if (typeof sleepTimerMode === "number") {
       setSleepTimerRemainingSec(sleepTimerMode * 60);
     } else {
       setSleepTimerRemainingSec(null);
-      if (audioRef.current) {
-        audioRef.current.volume = muted ? 0 : volume;
-      }
+      applyVolume(volume, muted);
     }
-  }, [sleepTimerMode, muted, volume]);
+  }, [sleepTimerMode, muted, volume, applyVolume]);
 
   useEffect(() => {
     if (sleepTimerRemainingSec === null) return;
     if (sleepTimerRemainingSec <= 0) {
       if (audioRef.current) {
         audioRef.current.pause();
-        audioRef.current.volume = muted ? 0 : volume;
+        applyVolume(volume, muted);
       }
       setPlaying(false);
       setSleepTimerMode("off");
@@ -150,7 +257,7 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playTok
         if (prev === null || prev <= 1) {
           if (audioRef.current) {
             audioRef.current.pause();
-            audioRef.current.volume = muted ? 0 : volume;
+            applyVolume(volume, muted);
           }
           setPlaying(false);
           setSleepTimerMode("off");
@@ -161,14 +268,14 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playTok
         // Smooth 30-second volume fade-out before stopping
         if (next <= 30 && audioRef.current && !muted) {
           const fadeRatio = Math.max(0, next / 30);
-          audioRef.current.volume = volume * fadeRatio;
+          applyVolume(volume * fadeRatio, muted);
         }
         return next;
       });
     }, 1000);
 
     return () => clearInterval(interval);
-  }, [sleepTimerRemainingSec, volume, muted]);
+  }, [sleepTimerRemainingSec, volume, muted, applyVolume]);
 
   const currentTrack = playlist[currentIndex] ?? null;
   const posterSrc = useArtwork(currentTrack?.posterUrl);
@@ -179,23 +286,19 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playTok
     return findMatchingEbook(currentTrack, allMediaItems, whispersyncPairs);
   }, [currentTrack, allMediaItems, whispersyncPairs]);
 
-  // Stream URL fetcher: checks local download first (< 0.2ms), then falls back to rclone HTTP daemon
+  // Stream URL fetcher: checks local download first (< 0.2ms), then DropMB 5-year edge cache (< 1s), then rclone HTTP daemon
   const getStreamUrlForTrack = useCallback(
     async (track: MediaItem): Promise<string> => {
-      // 1. Direct web stream / Internet radio / audio bookmark
-      if (track.remotePath.startsWith("http://") || track.remotePath.startsWith("https://")) {
-        setIsLocal(false);
-        try {
-          const direct = await invoke<string>("resolve_web_stream_url", { url: track.remotePath });
-          return direct || track.remotePath;
-        } catch {
-          return track.remotePath;
-        }
-      }
+      // 0. Check multi-version priority (1=local, 2=dropmb/streamtape, 3=cloud remote)
+      const defVersion = pickDefaultPlaybackVersion(track);
 
+      // 1. Direct local download check
       const localPath = await getDownloadedFilePath(track);
       if (localPath) {
         setIsLocal(true);
+        setActiveSourceType("local");
+        setActiveRemoteName("Local Disk");
+        setDropmbShareUrl(null);
         try {
           const res = await invoke<{ file_url: string }>("start_local_file_stream", {
             filePath: localPath,
@@ -205,7 +308,65 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playTok
           return convertFileSrc(localPath);
         }
       }
+
+      // 2. DropMB 5-Year Cloud Edge Cache Check (Priority 2)
+      const isDropmb =
+        defVersion.remoteName === "dropmb" ||
+        isDropmbUrl(defVersion.remotePath) ||
+        isDropmbUrl(track.remotePath) ||
+        track.versions?.some((v) => v.remoteName === "dropmb" || isDropmbUrl(v.remotePath));
+
+      if (isDropmb) {
+        const dropmbVer = track.versions?.find((v) => v.remoteName === "dropmb" || isDropmbUrl(v.remotePath));
+        const targetUrl = dropmbVer?.remotePath || (isDropmbUrl(defVersion.remotePath) ? defVersion.remotePath : track.remotePath);
+        const shareId = extractDropmbShareId(targetUrl);
+
+        setIsLocal(false);
+        setActiveSourceType("dropmb");
+        setActiveRemoteName("DropMB Cloud");
+        if (shareId) {
+          setDropmbShareUrl(`https://dropmb.com/share/${shareId}`);
+        }
+
+        try {
+          const proxied = await invoke<string>("get_stream_proxy_url", {
+            url: targetUrl,
+            referer: shareId ? `https://dropmb.com/share/${shareId}` : "https://dropmb.com",
+          });
+          if (proxied) return proxied;
+        } catch (e) {
+          console.warn("Failed to proxy DropMB stream:", e);
+        }
+        return targetUrl;
+      }
+
+      // 3. Direct web stream / Internet radio / audio bookmark
+      const effectivePath = defVersion.remotePath || track.remotePath;
+      if (effectivePath.startsWith("http://") || effectivePath.startsWith("https://")) {
+        setIsLocal(false);
+        setActiveSourceType("remote");
+        setActiveRemoteName("Web Stream");
+        setDropmbShareUrl(null);
+        try {
+          const direct = await invoke<string>("resolve_web_stream_url", { url: effectivePath });
+          return direct || effectivePath;
+        } catch {
+          return effectivePath;
+        }
+      }
+
+      // 4. Primary Cloud Remote Daemon (rclone)
       setIsLocal(false);
+      setActiveSourceType("remote");
+      setDropmbShareUrl(null);
+
+      const rName =
+        defVersion.remoteName && defVersion.remoteName !== "remote"
+          ? defVersion.remoteName
+          : track.remotePath.includes(":")
+          ? track.remotePath.split(":")[0]
+          : "Cloud Remote";
+      setActiveRemoteName(rName);
 
       const library = libraries.find((l) => l.id === track.libraryId);
       const matchingRoot =
@@ -307,10 +468,27 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playTok
       if (mounted && audioRef.current) {
         const cur = audioRef.current.currentTime;
         setCurrentTime(cur);
+
+        const ch = chaptersRef.current.find(
+          (c) => cur >= c.start && (c.end > c.start ? cur < c.end : true)
+        );
+        const chIdx = ch ? chaptersRef.current.indexOf(ch) : -1;
+
+        window.dispatchEvent(
+          new CustomEvent("rcloneflix:whispersync-audio-tick", {
+            detail: {
+              currentTime: cur,
+              duration: audioRef.current.duration || 0,
+              chapterIndex: chIdx >= 0 ? chIdx : currentIndex,
+              chapterStart: ch ? ch.start : 0,
+              chapterEnd: ch && ch.end > ch.start ? ch.end : (audioRef.current.duration || 0),
+              chapterTitle: ch?.title || currentTrack.title,
+              playing: !audioRef.current.paused,
+            },
+          })
+        );
+
         if (sleepTimerModeRef.current === "end_of_chapter") {
-          const ch = chaptersRef.current.find(
-            (c) => cur >= c.start && (c.end > c.start ? cur < c.end : true)
-          );
           if (ch && cur >= ch.end - 0.5) {
             audioRef.current.pause();
             setPlaying(false);
@@ -391,8 +569,8 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playTok
       audio.addEventListener("ended", onEnded);
       audio.addEventListener("error", onError);
 
-      audio.volume = muted ? 0 : volume;
       audio.playbackRate = playbackSpeed;
+      attachWebAudio(audio);
       audio
         .play()
         .then(() => {
@@ -405,8 +583,7 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playTok
           }
         });
 
-      // Warm up the NEXT track in background
-      prefetchNextTrack(nextTrack);
+      // Prefetching of next track will happen once this track is playing smoothly
 
       return () => {
         mounted = false;
@@ -423,6 +600,8 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playTok
     }
     const audio = audioRef.current;
     audio.pause();
+    audio.volume = Math.max(0, Math.min(1, muted ? 0 : volume));
+    audio.muted = muted;
 
     setLoading(true);
     setCurrentTime(0);
@@ -470,8 +649,8 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playTok
             hls.attachMedia(audio);
             hls.on(Hls.Events.MANIFEST_PARSED, () => {
               if (mounted) {
-                audio.volume = muted ? 0 : volume;
                 audio.playbackRate = playbackSpeed;
+                attachWebAudio(audio);
                 audio
                   .play()
                   .then(() => {
@@ -499,8 +678,8 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playTok
                     hlsRef.current = null;
                     const directUrl = url.replace(/\/hls\.m3u8.*$/i, "");
                     audio.src = directUrl;
-                    audio.volume = muted ? 0 : volume;
                     audio.playbackRate = playbackSpeed;
+                    attachWebAudio(audio);
                     audio
                       .play()
                       .then(() => {
@@ -526,8 +705,8 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playTok
             });
           } else if (audio.canPlayType("application/vnd.apple.mpegurl")) {
             audio.src = effectiveUrl;
-            audio.volume = muted ? 0 : volume;
             audio.playbackRate = playbackSpeed;
+            attachWebAudio(audio);
             audio
               .play()
               .then(() => {
@@ -547,8 +726,8 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playTok
             hlsRef.current = null;
           }
           audio.src = effectiveUrl;
-          audio.volume = muted ? 0 : volume;
           audio.playbackRate = playbackSpeed;
+          attachWebAudio(audio);
 
           audio
             .play()
@@ -566,8 +745,7 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playTok
             });
         }
 
-        // Current track has started streaming; start prefetching the next track!
-        prefetchNextTrack(nextTrack);
+        // Next track prefetching will trigger once current track is comfortably playing
       })
       .catch((e) => {
         if (!mounted) return;
@@ -587,9 +765,16 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playTok
       audio.removeEventListener("ended", onEnded);
       audio.removeEventListener("error", onError);
     };
-  }, [currentIndex, currentTrack?.id, getStreamUrlForTrack, prefetchNextTrack, playlist, playToken]);
+  }, [currentIndex, currentTrack?.id, getStreamUrlForTrack, playlist, playToken]);
 
-  // Extract chapters whenever audio stream URL changes
+  // Only prefetch the next track once the current track has been playing smoothly for 15s
+  useEffect(() => {
+    if (playing && currentTime > 15 && playlist[currentIndex + 1]) {
+      prefetchNextTrack(playlist[currentIndex + 1]);
+    }
+  }, [playing, currentTime, currentIndex, playlist, prefetchNextTrack]);
+
+  // Extract chapters whenever audio stream URL changes (strictly for audiobooks, debounced to avoid startup contention)
   useEffect(() => {
     if (!currentUrl || !currentTrack) {
       setChapters([]);
@@ -598,9 +783,7 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playTok
 
     const isAudiobook =
       currentTrack.libraryType === "audiobooks" ||
-      currentTrack.filename.toLowerCase().endsWith(".m4b") ||
-      currentTrack.filename.toLowerCase().endsWith(".mp3") ||
-      currentTrack.filename.toLowerCase().endsWith(".m4a");
+      currentTrack.filename.toLowerCase().endsWith(".m4b");
 
     if (!isAudiobook) {
       setChapters([]);
@@ -608,25 +791,28 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playTok
     }
 
     let cancelled = false;
-    setLoadingChapters(true);
-    invoke<AudioChapter[]>("get_audio_chapters", { fileUrl: currentUrl })
-      .then((chs) => {
-        if (!cancelled) {
-          setChapters(chs || []);
-        }
-      })
-      .catch((err) => {
-        console.warn("Failed to probe audio chapters:", err);
-        if (!cancelled) setChapters([]);
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingChapters(false);
-      });
+    const timer = setTimeout(() => {
+      setLoadingChapters(true);
+      invoke<AudioChapter[]>("get_audio_chapters", { fileUrl: currentUrl })
+        .then((chs) => {
+          if (!cancelled) {
+            setChapters(chs || []);
+          }
+        })
+        .catch((err) => {
+          console.warn("Failed to probe audio chapters:", err);
+          if (!cancelled) setChapters([]);
+        })
+        .finally(() => {
+          if (!cancelled) setLoadingChapters(false);
+        });
+    }, 2500);
 
     return () => {
       cancelled = true;
+      clearTimeout(timer);
     };
-  }, [currentUrl, currentTrack?.id]);
+  }, [currentUrl, currentTrack?.id, currentTrack?.libraryType, currentTrack?.filename]);
 
   // Periodic progress persistence
   useEffect(() => {
@@ -739,6 +925,7 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playTok
     const audio = audioRef.current;
     if (!audio) return;
     if (audio.paused) {
+      attachWebAudio(audio);
       audio.play().then(() => setPlaying(true)).catch(() => {});
     } else {
       audio.pause();
@@ -750,6 +937,25 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playTok
     if (audioRef.current) {
       audioRef.current.currentTime = seconds;
       setCurrentTime(seconds);
+
+      const ch = chaptersRef.current.find(
+        (c) => seconds >= c.start && (c.end > c.start ? seconds < c.end : true)
+      );
+      const chIdx = ch ? chaptersRef.current.indexOf(ch) : -1;
+
+      window.dispatchEvent(
+        new CustomEvent("rcloneflix:whispersync-audio-tick", {
+          detail: {
+            currentTime: seconds,
+            duration: audioRef.current.duration || 0,
+            chapterIndex: chIdx >= 0 ? chIdx : currentIndex,
+            chapterStart: ch ? ch.start : 0,
+            chapterEnd: ch && ch.end > ch.start ? ch.end : (audioRef.current.duration || 0),
+            chapterTitle: ch?.title || currentTrack?.title,
+            playing: !audioRef.current.paused,
+          },
+        })
+      );
     }
   };
 
@@ -771,6 +977,88 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playTok
       })
     );
   }, [activeChapter, currentTime, duration, activeChapterIndex, currentIndex, currentTrack?.title]);
+
+  useEffect(() => {
+    const onRequestSeek = () => {
+      syncPageToAudio();
+    };
+    const onSeekDirect = (e: Event) => {
+      const detail = (e as CustomEvent).detail;
+      if (typeof detail?.time === "number") {
+        handleSeek(detail.time);
+      }
+    };
+    const onSeekRatio = (e: Event) => {
+      const detail = (e as CustomEvent).detail;
+      if (typeof detail?.ratio !== "number") return;
+
+      const rLoc = lastReaderLocationRef.current;
+      const targetTitle = detail.chapterTitle || rLoc?.tocTitle;
+      const targetIndex = typeof detail.chapterIndex === "number" ? detail.chapterIndex : rLoc?.tocIndex;
+
+      let matchedChapter: AudioChapter | null = null;
+      let matchedTrackIdx = -1;
+
+      // 1. Match audio chapter by title
+      if (targetTitle && chapters.length > 0) {
+        const cleanTarget = targetTitle.toLowerCase().replace(/[^\w\s]/g, "").trim();
+        matchedChapter = chapters.find((c) => {
+          const cleanCh = c.title.toLowerCase().replace(/[^\w\s]/g, "").trim();
+          return cleanCh.includes(cleanTarget) || cleanTarget.includes(cleanCh);
+        }) ?? null;
+      }
+
+      // 2. Match audio chapter by index
+      if (!matchedChapter && typeof targetIndex === "number" && targetIndex >= 0 && chapters.length > 0) {
+        if (chapters[targetIndex]) {
+          matchedChapter = chapters[targetIndex];
+        }
+      }
+
+      // 3. Match multi-track playlist by index
+      if (!matchedChapter && typeof targetIndex === "number" && targetIndex >= 0 && playlist.length > 1) {
+        if (playlist[targetIndex]) {
+          matchedTrackIdx = targetIndex;
+        }
+      }
+
+      if (matchedChapter) {
+        const chDuration = matchedChapter.end > matchedChapter.start ? matchedChapter.end - matchedChapter.start : 0;
+        const targetSeek = matchedChapter.start + detail.ratio * chDuration;
+        handleSeek(targetSeek);
+      } else if (matchedTrackIdx >= 0) {
+        if (matchedTrackIdx !== currentIndex) {
+          setCurrentIndex(matchedTrackIdx);
+        }
+        if (duration > 0) {
+          handleSeek(detail.ratio * duration);
+        }
+      } else if (activeChapter && activeChapter.end > activeChapter.start) {
+        handleSeek(activeChapter.start + detail.ratio * (activeChapter.end - activeChapter.start));
+      } else if (duration > 0) {
+        const totalCh = detail.totalChapters || rLoc?.tocCount;
+        if (typeof targetIndex === "number" && targetIndex >= 0 && totalCh && totalCh > 0) {
+          const overallRatio = (targetIndex + detail.ratio) / totalCh;
+          handleSeek(Math.max(0, Math.min(duration, overallRatio * duration)));
+        } else {
+          handleSeek(Math.max(0, Math.min(duration, detail.ratio * duration)));
+        }
+      }
+
+      if (audioRef.current && audioRef.current.paused) {
+        audioRef.current.play().catch(() => {});
+      }
+    };
+
+    window.addEventListener("rcloneflix:request-whispersync-audio-seek", onRequestSeek);
+    window.addEventListener("rcloneflix:whispersync-seek-audio", onSeekDirect);
+    window.addEventListener("rcloneflix:whispersync-seek-to-ratio", onSeekRatio);
+    return () => {
+      window.removeEventListener("rcloneflix:request-whispersync-audio-seek", onRequestSeek);
+      window.removeEventListener("rcloneflix:whispersync-seek-audio", onSeekDirect);
+      window.removeEventListener("rcloneflix:whispersync-seek-to-ratio", onSeekRatio);
+    };
+  }, [syncPageToAudio, activeChapter, duration, chapters, playlist, currentIndex]);
 
   const syncAudioToPage = useCallback(() => {
     const rLoc = lastReaderLocationRef.current;
@@ -825,12 +1113,10 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playTok
   }, [chapters, playlist, duration, currentIndex]);
 
   const handleVolumeChange = (vol: number) => {
-    setVolume(vol);
-    setMuted(vol === 0);
-    if (audioRef.current) {
-      audioRef.current.volume = vol;
-      audioRef.current.muted = vol === 0;
-    }
+    const effective = isLinux ? Math.max(0, Math.min(1, vol)) : vol;
+    setVolume(effective);
+    setMuted(effective === 0);
+    applyVolume(effective, effective === 0);
   };
 
   const formatTime = (s: number) => {
@@ -866,11 +1152,35 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playTok
           <div className="min-w-0">
             <div className="flex items-center gap-1.5 min-w-0">
               <p className="text-sm font-heading font-semibold text-white truncate">{currentTrack.title}</p>
-              {isLocal && (
+              {activeSourceType === "local" || isLocal ? (
                 <span className="text-[10px] uppercase font-bold tracking-wider px-1.5 py-0.2 rounded bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 flex-shrink-0">
                   Local
                 </span>
-              )}
+              ) : activeSourceType === "dropmb" ? (
+                <div className="flex items-center gap-1 flex-shrink-0">
+                  <span className="text-[10px] uppercase font-bold tracking-wider px-1.5 py-0.2 rounded bg-cyan-500/20 text-cyan-400 border border-cyan-500/30">
+                    DropMB Cloud
+                  </span>
+                  {dropmbShareUrl && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        navigator.clipboard.writeText(dropmbShareUrl);
+                        useToastStore.getState().addToast("DropMB share link copied to clipboard!", "success");
+                      }}
+                      title={`Copy DropMB share link: ${dropmbShareUrl}`}
+                      className="p-1 rounded hover:bg-white/10 text-cyan-400/80 hover:text-cyan-300 transition-colors"
+                    >
+                      <Share2 size={11} />
+                    </button>
+                  )}
+                </div>
+              ) : activeRemoteName ? (
+                <span className="text-[10px] uppercase font-bold tracking-wider px-1.5 py-0.2 rounded bg-blue-500/20 text-blue-400 border border-blue-500/30 flex-shrink-0">
+                  {activeRemoteName}
+                </span>
+              ) : null}
             </div>
             <p className="text-xs text-subtle font-body truncate">
               {currentTrack.author || currentTrack.artist || currentTrack.album || "Unknown Artist"}
@@ -999,19 +1309,33 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playTok
 
         {/* Right Volume & Actions */}
         <div className="flex items-center gap-3 w-80 justify-end">
+          <AudioVisualizer isPlaying={playing} />
           <div className="flex items-center gap-2">
-            <button onClick={() => handleVolumeChange(muted ? 0.8 : 0)} className="text-white/70 hover:text-white">
-              {muted || volume === 0 ? <VolumeX size={16} /> : <Volume2 size={16} />}
+            <button
+              onClick={() => handleVolumeChange(muted ? (volume > 0 ? volume : 1.0) : 0)}
+              className="text-white/70 hover:text-white"
+            >
+              {muted || volume === 0 ? (
+                <VolumeX size={16} />
+              ) : (
+                <Volume2 size={16} />
+              )}
             </button>
-            <input
-              type="range"
-              min={0}
-              max={1}
-              step={0.05}
-              value={muted ? 0 : volume}
-              onChange={(e) => handleVolumeChange(parseFloat(e.target.value))}
-              className="w-16 h-1 appearance-none bg-white/20 rounded-full cursor-pointer"
-            />
+            <div className="flex items-center gap-1.5">
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.02}
+                value={muted ? 0 : volume}
+                onChange={(e) => handleVolumeChange(parseFloat(e.target.value))}
+                className="w-20 h-1 appearance-none bg-white/20 rounded-full cursor-pointer accent-accent"
+                title={`Volume: ${Math.round((muted ? 0 : volume) * 100)}%`}
+              />
+              <span className="text-[10px] font-mono min-w-[32px] text-right text-white/60">
+                {Math.round((muted ? 0 : volume) * 100)}%
+              </span>
+            </div>
           </div>
           {currentTrack && (
             <div className="flex items-center gap-1.5">
@@ -1093,8 +1417,8 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playTok
                     <span className="hidden sm:inline">Sync Audio</span>
                   </button>
                 </div>
-              ) : (
-                matchingEbook && (
+              ) : matchingEbook ? (
+                <>
                   <button
                     onClick={() => {
                       let intraRatio = 0;
@@ -1119,8 +1443,24 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playTok
                     <BookOpen size={13} />
                     <span className="hidden sm:inline">Read Along</span>
                   </button>
-                )
-              )}
+                  <button
+                    onClick={() => setShowPairModal(true)}
+                    title={`Paired with "${matchingEbook.title}" (Click to change companion book)`}
+                    className="p-1.5 rounded-lg border border-accent/30 bg-accent/10 hover:bg-accent/20 text-accent text-xs transition-colors"
+                  >
+                    <BookOpen size={13} />
+                  </button>
+                </>
+              ) : isAudiobookItem(currentTrack) ? (
+                <button
+                  onClick={() => setShowPairModal(true)}
+                  title="Pair with companion ebook (Whispersync)"
+                  className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-white/10 hover:bg-white/10 text-white/70 hover:text-white text-xs transition-colors"
+                >
+                  <BookOpen size={13} />
+                  <span className="hidden sm:inline">Pair Book</span>
+                </button>
+              ) : null}
 
               <FavoriteButton itemId={currentTrack.id} size="sm" />
               <AddToPlaylistButton items={currentTrack} size="sm" />
@@ -1234,14 +1574,24 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playTok
           )}
           <button
             onClick={() => {
+              if (hlsRef.current) {
+                hlsRef.current.destroy();
+                hlsRef.current = null;
+              }
               if (audioRef.current) {
                 audioRef.current.pause();
+                audioRef.current.src = "";
+              }
+              if (prefetchAudioRef.current) {
+                prefetchAudioRef.current.pause();
+                prefetchAudioRef.current.src = "";
               }
               onClose();
             }}
-            className="p-1 rounded hover:bg-white/10 text-white/50 hover:text-white transition-colors ml-1"
+            className="p-1.5 rounded-lg hover:bg-white/10 text-white/50 hover:text-white transition-colors ml-1"
+            title="Close audio player"
           >
-            <ChevronDown size={20} />
+            <X size={18} />
           </button>
         </div>
       </div>
@@ -1315,8 +1665,8 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playTok
                       <span>Sync Audio</span>
                     </button>
                   </div>
-                ) : (
-                  matchingEbook && (
+                ) : matchingEbook ? (
+                  <div className="flex items-center gap-1">
                     <button
                       onClick={() => {
                         let intraRatio = 0;
@@ -1341,8 +1691,24 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playTok
                       <BookOpen size={12} />
                       <span>Read Along</span>
                     </button>
-                  )
-                )}
+                    <button
+                      onClick={() => setShowPairModal(true)}
+                      title={`Paired with "${matchingEbook.title}" - click to change`}
+                      className="px-2 py-1 rounded-lg hover:bg-white/10 text-subtle hover:text-accent transition-colors flex items-center gap-1 text-xs border border-white/5"
+                    >
+                      <span>Change Pair</span>
+                    </button>
+                  </div>
+                ) : isAudiobookItem(currentTrack) ? (
+                  <button
+                    onClick={() => setShowPairModal(true)}
+                    title="Pair with companion ebook (Whispersync)"
+                    className="px-2.5 py-1 rounded-lg hover:bg-white/10 text-subtle hover:text-accent transition-colors flex items-center gap-1 text-xs font-medium border border-white/5 hover:border-accent/30"
+                  >
+                    <BookOpen size={12} />
+                    <span>Pair Book</span>
+                  </button>
+                ) : null}
                 <button
                   onClick={() => setShowFixMatch(true)}
                   title="Edit / Fix Book Metadata"
@@ -1620,6 +1986,16 @@ export function AudioMiniPlayer({ playlist, playlistIndex: initialIndex, playTok
             : undefined
         }
       />
+
+      {/* Whispersync Pair Audiobook Modal */}
+      {showPairModal && currentTrack && (
+        <PairAudiobookModal
+          item={currentTrack}
+          currentPair={matchingEbook}
+          isOpen={showPairModal}
+          onClose={() => setShowPairModal(false)}
+        />
+      )}
     </motion.div>
   );
 }

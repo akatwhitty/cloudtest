@@ -6,6 +6,7 @@ import {
 } from "lucide-react";
 import {
   searchEasynews,
+  sanitizeEasynewsQuery,
   type EasynewsFileType,
   type EasynewsSortOption,
   type EasynewsSearchResult,
@@ -27,7 +28,7 @@ export function EasynewsSearchModal({
   initialFileType = "video",
 }: Props) {
   const { easynewsConfig } = useAppStore();
-  const [query, setQuery] = useState(initialQuery);
+  const [query, setQuery] = useState(sanitizeEasynewsQuery(initialQuery));
   const [fileType, setFileType] = useState<EasynewsFileType>(initialFileType);
   const [sort, setSort] = useState<EasynewsSortOption>("relevance");
   const [maxSizeGb, setMaxSizeGb] = useState<number>(20);
@@ -38,7 +39,7 @@ export function EasynewsSearchModal({
 
   useEffect(() => {
     if (initialQuery) {
-      setQuery(initialQuery);
+      setQuery(sanitizeEasynewsQuery(initialQuery));
     }
   }, [initialQuery]);
 

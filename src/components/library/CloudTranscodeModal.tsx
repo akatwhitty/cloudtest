@@ -15,15 +15,21 @@ import {
   Search,
   Check,
   RotateCcw,
+  Cpu,
+  GitBranch,
 } from "lucide-react";
 import { fetch as tauriFetch } from "@tauri-apps/plugin-http";
 import { useAppStore, type LibraryType, type Library } from "../../store/appStore";
 import { useToastStore } from "../../store/toastStore";
 import {
-  dispatchKaggleTranscode,
   useCloudTranscodeStore,
   initCloudTranscodePoller,
 } from "../../lib/kaggleTranscode";
+import {
+  dispatchCloudTask,
+  getActiveKaggleJobCount,
+  type ProviderSelection,
+} from "../../lib/cloudWorkerRouter";
 import { matchMetadataForStream, type MatchedMetadata } from "../../lib/streamResolver";
 
 const safeFetch = typeof window !== "undefined" && (window as any).__TAURI_INTERNALS__ ? tauriFetch : fetch;
@@ -57,9 +63,16 @@ export function CloudTranscodeModal({
   initialPoster,
   mediaType = "movies",
 }: Props) {
-  const { remotes, libraries, tmdbApiKey, kaggleUsername, kaggleKey, rcloneConfigContent } = useAppStore();
+  const { remotes, libraries, tmdbApiKey, kaggleUsername, kaggleKey, rcloneConfigContent, ghaConfig } = useAppStore();
   const addToast = useToastStore((s) => s.addToast);
   const addCloudJob = useCloudTranscodeStore((s) => s.addJob);
+
+  const [workerProvider, setWorkerProvider] = useState<ProviderSelection>("auto");
+  const activeKaggleJobs = getActiveKaggleJobCount();
+  const isGhaConfigured = Boolean(
+    ghaConfig?.enabled && ghaConfig?.token?.trim() && ghaConfig?.owner?.trim() && ghaConfig?.repo?.trim()
+  );
+  const isKaggleConfigured = Boolean(kaggleUsername?.trim() && kaggleKey?.trim());
 
   const [loadingMeta, setLoadingMeta] = useState(false);
   const [matchedMeta, setMatchedMeta] = useState<MatchedMetadata | null>(null);
@@ -523,24 +536,29 @@ export function CloudTranscodeModal({
     };
 
     try {
-      const res = await dispatchKaggleTranscode({
-        job_id: jobId,
-        source_input: sourceInput.trim(),
-        dest_remote_folder: cleanDestFolder,
-        delete_original: isCloudRemoteSource ? deleteOriginal : false,
-        output_filename: targetFile,
-        crf,
-        preset,
-        max_height: maxHeight,
-        rclone_config_snippet: rcloneConfigContent || undefined,
+      const dispatchRes = await dispatchCloudTask({
+        jobType: "video_transcode",
+        payload: {
+          job_id: jobId,
+          source_input: sourceInput.trim(),
+          dest_remote_folder: cleanDestFolder,
+          delete_original: isCloudRemoteSource ? deleteOriginal : false,
+          output_filename: targetFile,
+          crf,
+          preset,
+          max_height: maxHeight,
+          rclone_config_snippet: rcloneConfigContent || undefined,
+        },
+        title: cleanTitle,
+        providerOverride: workerProvider,
       });
 
       // Save job in cloud transcode store
       addCloudJob({
         id: jobId,
         title: cleanTitle,
-        kernelSlug: res.kernel_slug,
-        kernelUrl: res.url,
+        kernelSlug: dispatchRes.kernelSlug || dispatchRes.jobId,
+        kernelUrl: dispatchRes.url,
         sourceInput: sourceInput.trim(),
         destRemoteFolder: cleanDestFolder,
         targetFilename: targetFile,
@@ -550,13 +568,17 @@ export function CloudTranscodeModal({
         deleteOriginal: isCloudRemoteSource ? deleteOriginal : false,
         status: "queued",
         startedAt: Date.now(),
+        provider: dispatchRes.provider,
       });
 
-      // Ensure background poller is running
-      initCloudTranscodePoller();
+      // Ensure background poller is running if Kaggle
+      if (dispatchRes.provider === "kaggle") {
+        initCloudTranscodePoller();
+      }
 
+      const workerLabel = dispatchRes.provider === "github_actions" ? "GitHub Actions Runner" : "Kaggle Cloud Transcoder (4-vCPU AV1)";
       addToast(
-        `🚀 Dispatched "${cleanTitle}" to Kaggle Cloud Transcoder (4-vCPU AV1)!`,
+        `🚀 Dispatched "${cleanTitle}" to ${workerLabel}!`,
         "success",
         6000
       );
@@ -586,7 +608,11 @@ export function CloudTranscodeModal({
             <div>
               <h2 className="text-lg font-semibold text-text">Cloud Transcode to SVT-AV1</h2>
               <p className="text-xs text-subtle">
-                Kaggle 4-vCPU Cloud Worker • Auto Library Routing • Archival to OdriveCrypt
+                {workerProvider === "github_actions"
+                  ? "GitHub Actions Runner • Auto Library Routing • Archival to OdriveCrypt"
+                  : workerProvider === "kaggle"
+                  ? "Kaggle 4-vCPU Cloud Worker • Auto Library Routing • Archival to OdriveCrypt"
+                  : "Auto Multi-Cloud Worker • Auto Library Routing • Archival to OdriveCrypt"}
               </p>
             </div>
           </div>
@@ -600,13 +626,28 @@ export function CloudTranscodeModal({
 
         {/* Content */}
         <div className="p-6 space-y-5 overflow-y-auto flex-1">
-          {/* Missing Kaggle Credentials Notice */}
-          {(!kaggleUsername || !kaggleKey) && (
+          {/* Missing Credentials Notice */}
+          {workerProvider === "kaggle" && !isKaggleConfigured && (
             <div className="p-3.5 rounded-xl bg-amber-950/40 border border-amber-800/40 flex items-start gap-3">
               <AlertCircle size={18} className="text-amber-400 shrink-0 mt-0.5" />
               <div className="text-xs text-amber-200 leading-relaxed">
-                <strong>Kaggle Credentials Required:</strong> You haven't connected your Kaggle API token yet.
-                Please visit <strong>Settings → Cloud Transcoder</strong> to paste your token before dispatching.
+                <strong>Kaggle Credentials Required:</strong> Please configure Kaggle in <strong>Settings → Cloud Transcoder</strong> before dispatching to Kaggle.
+              </div>
+            </div>
+          )}
+          {workerProvider === "github_actions" && !isGhaConfigured && (
+            <div className="p-3.5 rounded-xl bg-purple-950/40 border border-purple-800/40 flex items-start gap-3">
+              <AlertCircle size={18} className="text-purple-400 shrink-0 mt-0.5" />
+              <div className="text-xs text-purple-200 leading-relaxed">
+                <strong>GitHub Actions Runner Required:</strong> Please configure your token, repo owner, and repo name in <strong>Settings → GitHub Actions</strong> before dispatching.
+              </div>
+            </div>
+          )}
+          {workerProvider === "auto" && !isKaggleConfigured && !isGhaConfigured && (
+            <div className="p-3.5 rounded-xl bg-amber-950/40 border border-amber-800/40 flex items-start gap-3">
+              <AlertCircle size={18} className="text-amber-400 shrink-0 mt-0.5" />
+              <div className="text-xs text-amber-200 leading-relaxed">
+                <strong>Cloud Credentials Required:</strong> Please set up either Kaggle or GitHub Actions in <strong>Settings</strong> to enable offloaded cloud transcoding.
               </div>
             </div>
           )}
@@ -1000,6 +1041,76 @@ export function CloudTranscodeModal({
             )}
           </div>
 
+          {/* Worker Execution Provider Selection */}
+          <div className="space-y-2">
+            <label className="text-xs font-semibold text-text flex items-center gap-2">
+              <Zap size={14} className="text-accent" />
+              Worker Execution Provider
+            </label>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 font-mono text-xs">
+              {/* Auto */}
+              <button
+                type="button"
+                onClick={() => setWorkerProvider("auto")}
+                className={`p-3 rounded-xl border text-left transition-all ${
+                  workerProvider === "auto"
+                    ? "bg-accent/15 border-accent text-bright shadow-sm ring-1 ring-accent"
+                    : "bg-surface/30 border-border/70 hover:bg-surface/60 text-subtle hover:text-bright"
+                }`}
+              >
+                <div className="flex items-center gap-1.5 mb-1 font-semibold text-bright">
+                  <Zap size={14} className="text-accent" />
+                  <span>Auto Rotate</span>
+                </div>
+                <p className="text-[10px] text-subtle font-body leading-tight">
+                  Kaggle T4 ({activeKaggleJobs}/2 active) with automatic overflow to GitHub Actions.
+                </p>
+              </button>
+
+              {/* GitHub Actions */}
+              <button
+                type="button"
+                onClick={() => setWorkerProvider("github_actions")}
+                className={`p-3 rounded-xl border text-left transition-all ${
+                  workerProvider === "github_actions"
+                    ? "bg-purple-500/15 border-purple-500 text-bright shadow-sm ring-1 ring-purple-500"
+                    : "bg-surface/30 border-border/70 hover:bg-surface/60 text-subtle hover:text-bright"
+                }`}
+              >
+                <div className="flex items-center gap-1.5 mb-1 font-semibold text-bright">
+                  <GitBranch size={14} className="text-purple-400" />
+                  <span>GitHub Actions</span>
+                </div>
+                <p className="text-[10px] text-subtle font-body leading-tight">
+                  {isGhaConfigured
+                    ? `${ghaConfig?.owner}/${ghaConfig?.repo} runner.`
+                    : "Configure in Settings."}
+                </p>
+              </button>
+
+              {/* Kaggle T4 */}
+              <button
+                type="button"
+                onClick={() => setWorkerProvider("kaggle")}
+                className={`p-3 rounded-xl border text-left transition-all ${
+                  workerProvider === "kaggle"
+                    ? "bg-teal/15 border-teal text-bright shadow-sm ring-1 ring-teal"
+                    : "bg-surface/30 border-border/70 hover:bg-surface/60 text-subtle hover:text-bright"
+                }`}
+              >
+                <div className="flex items-center gap-1.5 mb-1 font-semibold text-bright">
+                  <Cpu size={14} className="text-teal" />
+                  <span>Kaggle 4-vCPU</span>
+                </div>
+                <p className="text-[10px] text-subtle font-body leading-tight">
+                  {isKaggleConfigured
+                    ? `@${kaggleUsername} (${activeKaggleJobs}/2 active).`
+                    : "Missing credentials."}
+                </p>
+              </button>
+            </div>
+          </div>
+
           {/* Output Filename */}
           <div className="space-y-1.5">
             <label className="text-xs font-semibold text-text">Output Filename</label>
@@ -1090,7 +1201,9 @@ export function CloudTranscodeModal({
         <div className="px-6 py-4 border-t border-border flex items-center justify-between bg-surface/30">
           <div className="text-[11px] text-subtle flex items-center gap-1.5">
             <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-            Runs in isolated Kaggle 4-vCPU VM (0% local CPU)
+            {workerProvider === "github_actions"
+              ? "Runs in GitHub Actions Ubuntu Runner (0% local CPU)"
+              : "Runs in isolated Kaggle 4-vCPU VM (0% local CPU)"}
           </div>
 
           <div className="flex items-center gap-2.5">
@@ -1103,18 +1216,33 @@ export function CloudTranscodeModal({
             </button>
             <button
               onClick={handleLaunch}
-              disabled={isSubmitting || !kaggleUsername || !kaggleKey}
+              disabled={
+                isSubmitting ||
+                (workerProvider === "kaggle" && !isKaggleConfigured) ||
+                (workerProvider === "github_actions" && !isGhaConfigured) ||
+                (workerProvider === "auto" && !isKaggleConfigured && !isGhaConfigured)
+              }
               className="px-5 py-2 rounded-xl bg-accent text-void font-semibold text-xs flex items-center gap-2 hover:bg-accent/90 disabled:opacity-50 disabled:cursor-not-allowed transition-all shadow-lg shadow-accent/20"
             >
               {isSubmitting ? (
                 <>
                   <Loader2 size={14} className="animate-spin" />
-                  <span>Dispatching...</span>
+                  <span>
+                    {workerProvider === "github_actions"
+                      ? "Dispatching to GitHub Actions..."
+                      : workerProvider === "kaggle"
+                      ? "Dispatching to Kaggle..."
+                      : "Dispatching Cloud Job..."}
+                  </span>
                 </>
               ) : (
                 <>
                   <Zap size={14} />
-                  <span>Dispatch Cloud Job</span>
+                  <span>
+                    {workerProvider === "github_actions"
+                      ? "Dispatch to GitHub Actions"
+                      : "Dispatch Cloud Transcode"}
+                  </span>
                 </>
               )}
             </button>

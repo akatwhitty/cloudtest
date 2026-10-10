@@ -28,18 +28,19 @@ export async function simklScrobble(
   item: MediaItem,
   progressPercent: number
 ): Promise<boolean> {
-  const { traktSettings } = useAppStore.getState();
+  const store = useAppStore.getState();
+  const settings = store.simklSettings || store.traktSettings;
   if (
-    !traktSettings?.enabled ||
-    !traktSettings?.scrobbleEnabled ||
-    !traktSettings?.clientId ||
-    !traktSettings?.accessToken
+    !settings?.enabled ||
+    !settings?.scrobbleEnabled ||
+    !settings?.accessToken
   ) {
     return false;
   }
 
+  const clientId = settings.clientId?.trim() || DEFAULT_SIMKL_CLIENT_ID;
   const progress = Math.min(100, Math.max(0, Math.round(progressPercent)));
-  const headers = getSimklHeaders(traktSettings.clientId, traktSettings.accessToken);
+  const headers = getSimklHeaders(clientId, settings.accessToken);
 
   let body: Record<string, any>;
   if (item.libraryType === "tv" || item.season != null) {
@@ -81,7 +82,7 @@ export async function simklScrobble(
   }
 }
 
-export const DEFAULT_SIMKL_CLIENT_ID = "087b2fa103ef2ceeb8b6b19ea100b73c4d7ec937aeb29ff0aa2db6f7b11d9539";
+export const DEFAULT_SIMKL_CLIENT_ID = "";
 
 export type SimklPinResponse = {
   user_code: string;
@@ -97,16 +98,30 @@ export type SimklPinPollResponse = {
 };
 
 export async function getSimklPin(clientId?: string): Promise<SimklPinResponse> {
-  const cid = (clientId && clientId.trim()) || useAppStore.getState().traktSettings?.clientId?.trim();
+  const store = useAppStore.getState();
+  const cid =
+    (clientId && clientId.trim()) ||
+    store.simklSettings?.clientId?.trim() ||
+    store.traktSettings?.clientId?.trim() ||
+    DEFAULT_SIMKL_CLIENT_ID;
+
   if (!cid) {
-    throw new Error("Simkl Client ID required. Enter your Client ID from https://simkl.com/apps/ before requesting a PIN.");
+    throw new Error(
+      "Simkl Client ID is required. Please get a free Client ID at https://simkl.com/settings/developer/app/new/ and enter it in Settings."
+    );
   }
+
   const res = await fetch(`${SIMKL_API_BASE}/oauth/pin?client_id=${encodeURIComponent(cid)}`);
   if (!res.ok) {
     let msg = `Failed to request Simkl PIN (HTTP ${res.status})`;
     try {
       const errJson = await res.json();
-      if (errJson?.message) msg = errJson.message;
+      if (errJson?.code === 412 || errJson?.error === "client_id_failed") {
+        msg =
+          "Simkl rejected this Client ID (Error 412: Your client_id is wrong). Please verify your Client ID from https://simkl.com/settings/developer/ or paste a direct Access Token.";
+      } else if (errJson?.message) {
+        msg = errJson.message;
+      }
     } catch {}
     throw new Error(msg);
   }
@@ -114,9 +129,14 @@ export async function getSimklPin(clientId?: string): Promise<SimklPinResponse> 
 }
 
 export async function pollSimklPin(userCode: string, clientId?: string): Promise<SimklPinPollResponse> {
-  const cid = (clientId && clientId.trim()) || useAppStore.getState().traktSettings?.clientId?.trim();
+  const store = useAppStore.getState();
+  const cid =
+    (clientId && clientId.trim()) ||
+    store.simklSettings?.clientId?.trim() ||
+    store.traktSettings?.clientId?.trim() ||
+    DEFAULT_SIMKL_CLIENT_ID;
   if (!cid) {
-    throw new Error("Simkl Client ID required");
+    return { result: "KO", message: "Client ID is missing" };
   }
   const res = await fetch(`${SIMKL_API_BASE}/oauth/pin/${encodeURIComponent(userCode)}?client_id=${encodeURIComponent(cid)}`);
   const data = await res.json();
@@ -129,30 +149,32 @@ export async function pollSimklPin(userCode: string, clientId?: string): Promise
  * Strictly throttled to 1 refresh per 48 hours unless force=true.
  */
 export async function refreshSimklDiscovery(force = false): Promise<boolean> {
-  const { traktSettings, setTraktDiscoveryData, setTraktSettings } = useAppStore.getState();
+  const store = useAppStore.getState();
+  const settings = store.simklSettings || store.traktSettings;
+  const { setSimklDiscoveryData, setSimklSettings } = store;
 
-  const clientId = traktSettings?.clientId?.trim() || DEFAULT_SIMKL_CLIENT_ID;
+  const clientId = settings?.clientId?.trim() || DEFAULT_SIMKL_CLIENT_ID;
 
   // If user explicitly switched discovery shelves OFF, and it's not a forced manual refresh, skip
-  if (!force && traktSettings?.discoveryShelvesEnabled === false) {
+  if (!force && settings?.discoveryShelvesEnabled === false) {
     return false;
   }
 
   const hasShelves =
-    (traktSettings?.trendingMovies && traktSettings.trendingMovies.length > 0) ||
-    (traktSettings?.trendingShows && traktSettings.trendingShows.length > 0);
+    (settings?.trendingMovies && settings.trendingMovies.length > 0) ||
+    (settings?.trendingShows && settings.trendingShows.length > 0);
 
   const now = Date.now();
   if (
     !force &&
     hasShelves &&
-    traktSettings?.lastDiscoveryFetchAt &&
-    now - traktSettings.lastDiscoveryFetchAt < FORTY_EIGHT_HOURS_MS
+    settings?.lastDiscoveryFetchAt &&
+    now - settings.lastDiscoveryFetchAt < FORTY_EIGHT_HOURS_MS
   ) {
     return true;
   }
 
-  const headers = getSimklHeaders(clientId, traktSettings?.accessToken);
+  const headers = getSimklHeaders(clientId, settings?.accessToken);
 
   try {
     let moviesJson: any[] = [];
@@ -193,8 +215,8 @@ export async function refreshSimklDiscovery(force = false): Promise<boolean> {
       }
     }
 
-    const currentMovies = traktSettings?.trendingMovies || [];
-    const currentShows = traktSettings?.trendingShows || [];
+    const currentMovies = settings?.trendingMovies || [];
+    const currentShows = settings?.trendingShows || [];
 
     const trendingMovies: MediaItem[] =
       Array.isArray(moviesJson) && moviesJson.length > 0
@@ -256,14 +278,14 @@ export async function refreshSimklDiscovery(force = false): Promise<boolean> {
       return false;
     }
 
-    setTraktDiscoveryData({
+    setSimklDiscoveryData({
       trendingMovies,
       trendingShows,
       anticipatedMovies: [],
       anticipatedShows: [],
       lastDiscoveryFetchAt: now,
     });
-    setTraktSettings({ discoveryShelvesEnabled: true, enabled: true });
+    setSimklSettings({ discoveryShelvesEnabled: true, enabled: true });
 
     return true;
   } catch (e) {

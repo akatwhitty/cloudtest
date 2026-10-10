@@ -107,6 +107,60 @@ function extractTechFromFilename(fn: string) {
 }
 
 /**
+ * Robustly parses file sizes from bytes or formatted strings like "3.4 GB", "350 MB", "1.2 TB".
+ */
+export function parseSizeToBytes(raw: any): number {
+  if (raw === null || raw === undefined) return 0;
+  if (typeof raw === "number") {
+    return isNaN(raw) || raw < 0 ? 0 : Math.round(raw);
+  }
+  const str = String(raw).trim();
+  if (!str) return 0;
+
+  // Pure numeric string (e.g. raw bytes "3650722201")
+  const cleanNumeric = str.replace(/,/g, "");
+  if (/^\d+(\.\d+)?$/.test(cleanNumeric)) {
+    const num = parseFloat(cleanNumeric);
+    return isNaN(num) || num < 0 ? 0 : Math.round(num);
+  }
+
+  // Formatted string (e.g. "3.4 GB", "350MB", "1.2 TB", "500 KB", "1024 B")
+  const match = str.match(/^([\d.,]+)\s*([a-zA-Z]+)?$/);
+  if (match) {
+    const val = parseFloat(match[1].replace(/,/g, ""));
+    if (isNaN(val) || val < 0) return 0;
+    const unit = (match[2] || "").toUpperCase();
+
+    if (unit.startsWith("TB") || unit === "T") return Math.round(val * 1024 * 1024 * 1024 * 1024);
+    if (unit.startsWith("GB") || unit === "G") return Math.round(val * 1024 * 1024 * 1024);
+    if (unit.startsWith("MB") || unit === "M") return Math.round(val * 1024 * 1024);
+    if (unit.startsWith("KB") || unit === "K") return Math.round(val * 1024);
+    if (unit.startsWith("B") || unit === "BYTES") return Math.round(val);
+    return Math.round(val);
+  }
+
+  return 0;
+}
+
+/**
+ * Sanitizes search queries for Easynews Solr 2.0 index.
+ * Strips quotes, colons, solr reserved syntax chars, and normalizes punctuation.
+ */
+export function sanitizeEasynewsQuery(rawQuery: string): string {
+  if (!rawQuery) return "";
+  return rawQuery
+    // Strip straight, curly, and backtick quotes
+    .replace(/["'“”‘’`]/g, " ")
+    // Strip Solr special reserved syntax characters
+    .replace(/[:*?~^{}[\]()\\/!+;]/g, " ")
+    // Replace dots or underscores that separate words/tags (e.g. S01.E01 -> S01 E01)
+    .replace(/([a-zA-Z0-9])[._]([a-zA-Z0-9])/g, "$1 $2")
+    // Collapse whitespace
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
  * Search Easynews Solr index across Videos, Audio, Documents, Photos, or Archives.
  */
 export async function searchEasynews(
@@ -125,24 +179,18 @@ export async function searchEasynews(
     throw new Error("Easynews credentials not configured. Please add your username and password in Settings.");
   }
 
-  const fly = getFlyValue(fileType);
-  const ftyValues = getFtyValues(fileType);
-  const solrUrl = new URL("https://members.easynews.com/2.0/search/solr-search/advanced");
-  solrUrl.searchParams.set("gps", query.trim());
-
-  // Set modern Solr 2.0 type filters (fty[]=VIDEO, AUDIO, DOCUMENT, ARCHIVE, IMAGE)
-  for (const fty of ftyValues) {
-    solrUrl.searchParams.append("fty[]", fty);
+  const cleanQuery = sanitizeEasynewsQuery(query);
+  if (!cleanQuery) {
+    return { results: [], total: 0 };
   }
-  // Include legacy fly param for backwards-compatibility
+
+  const fly = getFlyValue(fileType);
+  const solrUrl = new URL("https://members.easynews.com/2.0/search/solr-search/advanced");
+  solrUrl.searchParams.set("gps", cleanQuery);
+
+  // Set file type via canonical Easynews parameter
   if (fly > 0) {
     solrUrl.searchParams.set("fly", String(fly));
-  }
-
-  // Server-side size cutoff so Solr returns only items within size threshold
-  if (maxSizeGb > 0) {
-    solrUrl.searchParams.set("b2", String(maxSizeGb));
-    solrUrl.searchParams.set("b2t", "22"); // 22 is Gigabytes in Easynews Solr
   }
 
   solrUrl.searchParams.set("sbx", "1");
@@ -208,7 +256,20 @@ export async function searchEasynews(
     const cleanExt = rawExt && rawExt !== "none" ? rawExt.replace(/^\./, "") : "";
     const filename = cleanExt && !rawFn.toLowerCase().endsWith("." + cleanExt) ? `${rawFn}.${cleanExt}` : rawFn;
 
-    const sizeBytes = Number(isArray ? row[2] : row.rawSize || row.size) || 0;
+    // Extract size: check candidates across Solr 2.0 representations
+    const sizeCandidates = isArray
+      ? [row[4], (row as any).rawSize, (row as any).size, (row as any).bytes, row[2]]
+      : [row.rawSize, row.raw_size, row.size, row.bytes, row["rawSize"], row["size"], row["bytes"], row["4"], row["15"]];
+
+    let sizeBytes = 0;
+    for (const cand of sizeCandidates) {
+      const parsed = parseSizeToBytes(cand);
+      if (parsed > 0) {
+        sizeBytes = parsed;
+        break;
+      }
+    }
+
     const postDate = Number(isArray ? row[4] : row.ts || row.timestamp) || undefined;
     const rawRuntime = isArray ? row[10] : row.runtime || row["14"];
     const duration = typeof rawRuntime === "number" ? rawRuntime : parseInt(String(rawRuntime || "0"), 10) || undefined;
@@ -217,7 +278,10 @@ export async function searchEasynews(
     const sig = !isArray && row.sig ? String(row.sig) : "";
 
     if (!filename || (!hash && !id)) continue;
-    if (maxSizeGb > 0 && sizeBytes > maxSizeGb * 1024 * 1024 * 1024) continue;
+    // Exclude if explicitly larger than configured threshold (default 20 GB)
+    if (maxSizeGb > 0 && sizeBytes > 0 && sizeBytes > maxSizeGb * 1024 * 1024 * 1024) continue;
+    // Exclude video samples / junk clips under 100 MB only when size is known (> 0)
+    if (fileType === "video" && sizeBytes > 0 && sizeBytes < 100 * 1024 * 1024) continue;
 
     const dlUrl = `https://${encodeURIComponent(username)}:${encodeURIComponent(password)}@${downHost}${port}/dl/${hash || id}/${encodeURIComponent(filename)}${sig ? `?sig=${encodeURIComponent(sig)}` : ""}`;
 

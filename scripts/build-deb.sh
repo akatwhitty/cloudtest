@@ -10,7 +10,14 @@ echo "==> Building RcloneFlix Debian package (.deb)..."
 
 JOBS=${CARGO_BUILD_JOBS:-4}
 
+CONFIG_ARGS=()
+if [ -f "dist/index.html" ]; then
+  echo "==> Existing dist/ detected, reusing built frontend..."
+  CONFIG_ARGS+=("-c" '{"build":{"beforeBuildCommand":""}}')
+fi
+
 npx tauri build \
+  "${CONFIG_ARGS[@]}" \
   --bundles deb \
   -- --jobs "$JOBS"
 

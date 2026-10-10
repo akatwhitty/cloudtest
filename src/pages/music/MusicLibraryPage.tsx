@@ -2,7 +2,7 @@ import { useMemo, useState, useRef, useEffect } from "react";
 import { useLocation } from "react-router-dom";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { motion } from "framer-motion";
-import { ChevronLeft, Search, Music, Disc3, Clock, RefreshCw, Play, Download, Sparkles, SortAsc } from "lucide-react";
+import { ChevronLeft, Search, Music, Disc3, Clock, RefreshCw, Play, Download, Sparkles, SortAsc, Cloud, Check, Loader2, AlertCircle } from "lucide-react";
 import {
   useAppStore,
   selectMusicArtists,
@@ -17,6 +17,8 @@ import { FixMatchModal } from "../../components/library/FixMatchModal";
 import { downloadSingleItem, downloadAlbum } from "../../lib/downloadManager";
 import { FavoriteButton } from "../../components/common/FavoriteButton";
 import { AddToPlaylistButton } from "../../components/playlist/AddToPlaylistButton";
+import { offloadAudioItemToDropmb, getDropmbExpirationStatus } from "../../lib/dropmbOffload";
+import { useToastStore } from "../../store/toastStore";
 
 type View = "artists" | "albums" | "tracks";
 type MusicSortKey = "name" | "addedAt" | "year";
@@ -49,6 +51,8 @@ export function MusicLibraryPage() {
   const [selectedAlbum, setSelectedAlbum] = useState<MusicAlbum | null>(null);
   const [search, setSearch] = useState("");
   const [fixMatchTarget, setFixMatchTarget] = useState<MediaItem | null>(null);
+  const [offloadingAlbum, setOffloadingAlbum] = useState(false);
+  const addToast = useToastStore((s) => s.addToast);
 
   const handleSortChange = (newSort: MusicSortKey) => {
     setSort(newSort);
@@ -451,6 +455,76 @@ export function MusicLibraryPage() {
                         <Download size={13} />
                         Download Album
                       </button>
+
+                      {/* DropMB Album Offload */}
+                      {selectedAlbum.tracks.length > 0 && (
+                        selectedAlbum.tracks.every((t) =>
+                          t.versions?.some(
+                            (v) =>
+                              v.remoteName === "dropmb" ||
+                              v.remotePath.toLowerCase().includes("dropmb.com")
+                          )
+                        ) ? (() => {
+                          const firstTrack = selectedAlbum.tracks[0];
+                          const dropmbVer = firstTrack?.versions?.find(
+                            (v) =>
+                              v.remoteName === "dropmb" ||
+                              v.remotePath.toLowerCase().includes("dropmb.com")
+                          );
+                          const exp = getDropmbExpirationStatus(
+                            dropmbVer?.expiresAt || firstTrack?.dropmbExpiresAt
+                          );
+                          return (
+                            <div
+                              className="btn-secondary text-xs py-2 px-3 flex items-center gap-1.5 text-cyan-400 border-cyan-500/30 cursor-default"
+                              title={`All tracks cached on DropMB. ${exp.tooltip}`}
+                            >
+                              <Check size={13} className="text-cyan-400" />
+                              <span>DropMB Cached • {exp.label}</span>
+                            </div>
+                          );
+                        })() : (
+                          <button
+                            onClick={async () => {
+                              setOffloadingAlbum(true);
+                              let count = 0;
+                              for (const track of selectedAlbum.tracks) {
+                                const already = track.versions?.some(
+                                  (v) =>
+                                    v.remoteName === "dropmb" ||
+                                    v.remotePath.toLowerCase().includes("dropmb.com")
+                                );
+                                if (!already) {
+                                  count++;
+                                  addToast(
+                                    `Offloading "${track.title}" to DropMB (${count}/${selectedAlbum.tracks.length})...`,
+                                    "info",
+                                    3000
+                                  );
+                                  await offloadAudioItemToDropmb(track);
+                                }
+                              }
+                              setOffloadingAlbum(false);
+                              addToast(
+                                `Finished offloading album "${selectedAlbum.name}" to DropMB!`,
+                                "success",
+                                4000
+                              );
+                            }}
+                            disabled={offloadingAlbum}
+                            className="btn-secondary text-xs py-2 px-3 flex items-center gap-1.5 text-cyan-400 border-cyan-500/30 hover:border-cyan-400 transition-colors disabled:opacity-50"
+                            title="Offload all tracks in this album to DropMB (5-Year Cloud Storage)"
+                          >
+                            {offloadingAlbum ? (
+                              <Loader2 size={13} className="animate-spin text-cyan-400" />
+                            ) : (
+                              <Cloud size={13} />
+                            )}
+                            {offloadingAlbum ? "Offloading Album..." : "Offload Album"}
+                          </button>
+                        )
+                      )}
+
                       <AddToPlaylistButton
                         items={selectedAlbum.tracks}
                         size="sm"
@@ -619,6 +693,11 @@ function TrackRow({
   onClick: () => void;
   onFixMatch?: (track: MediaItem) => void;
 }) {
+  const isTrackDropmbCached = track.versions?.some(
+    (v) => v.remoteName === "dropmb" || v.remotePath.toLowerCase().includes("dropmb.com")
+  );
+  const [offloadingTrack, setOffloadingTrack] = useState(false);
+
   return (
     <motion.div
       initial={{ opacity: 0 }}
@@ -653,6 +732,42 @@ function TrackRow({
         >
           <Download size={13} />
         </button>
+        {isTrackDropmbCached ? (() => {
+          const dropmbVer = track.versions?.find(
+            (v) =>
+              v.remoteName === "dropmb" ||
+              v.remotePath.toLowerCase().includes("dropmb.com")
+          );
+          const exp = getDropmbExpirationStatus(
+            dropmbVer?.expiresAt || track.dropmbExpiresAt
+          );
+          return (
+            <div
+              className="p-1 rounded text-cyan-400 cursor-default"
+              title={`Cached on DropMB Cloud. ${exp.tooltip}`}
+            >
+              <Check size={13} className="text-cyan-400" />
+            </div>
+          );
+        })() : (
+          <button
+            onClick={async (e) => {
+              e.stopPropagation();
+              setOffloadingTrack(true);
+              await offloadAudioItemToDropmb(track);
+              setOffloadingTrack(false);
+            }}
+            disabled={offloadingTrack}
+            title={`Offload "${track.title}" to DropMB (5-Year Cloud)`}
+            className="p-1 rounded text-subtle hover:text-cyan-400 hover:bg-surface/50 transition-colors"
+          >
+            {offloadingTrack ? (
+              <Loader2 size={13} className="animate-spin text-cyan-400" />
+            ) : (
+              <Cloud size={13} />
+            )}
+          </button>
+        )}
         {onFixMatch && (
           <button
             onClick={(e) => {

@@ -21,6 +21,7 @@ modules:
     build-commands:
       - install -Dm755 rcloneflix /app/bin/rcloneflix
       - install -Dm755 rclone /app/bin/rclone
+      - install -Dm755 alist /app/bin/alist
       - install -Dm644 com.rcloneflix.desktop.desktop /app/share/applications/com.rcloneflix.desktop.desktop
       - install -Dm644 com.rcloneflix.desktop.png /app/share/icons/hicolor/256x256/apps/com.rcloneflix.desktop.png
     sources:
@@ -28,6 +29,8 @@ modules:
         path: ../src-tauri/target/release/rcloneflix
       - type: file
         path: /usr/bin/rclone
+      - type: file
+        path: ../src-tauri/alist
       - type: file
         path: com.rcloneflix.desktop.desktop
       - type: file

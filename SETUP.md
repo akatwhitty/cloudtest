@@ -265,6 +265,14 @@ treat that directory as sensitive.
 
 **"No remotes found" after importing config:** Make sure you selected `~/.config/rclone/rclone.conf`. In Files, press Ctrl+H to see hidden folders.
 
+**Streamtape / AList WebDAV Backend:**
+AList v3.64.0+ is bundled headlessly to expose a high-performance Streamtape WebDAV backend on loopback `127.0.0.1:5244`.
+- **Admin credentials**: Universal username `admin`, password `rcloneflix`.
+- **Rclone remote**: Automatically created as `[streamtape]` pointing to `http://127.0.0.1:5244/dav/streamtape`.
+- **Data directory**: Stored in `~/.local/share/com.rcloneflix.desktop/alist_data/`.
+- **Configuration**: In RcloneFlix, navigate to **Settings → Streamtape & AList**, enter your Streamtape API Login ID and API Key, and toggle **Enable Streamtape CDN Offloading**.
+- Full technical details: see [AList Streamtape Setup Guide](docs/ALIST_STREAMTAPE_SETUP_GUIDE.md).
+
 ---
 
 ## Project Structure
@@ -283,6 +291,7 @@ rcloneflix/
 │   │   ├── pin.ts          PIN hashing (SHA-256)
 │   │   ├── scanner.ts      Scan orchestrator + metadata fetching
 │   │   ├── secrets.ts      API keys / tokens via the Tauri store (not localStorage)
+│   │   ├── streamtapeOffload.ts Streamtape CDN push and auto-offload poller
 │   │   ├── sync.ts         Google Drive backup & restore (OAuth PKCE)
 │   │   └── tauri.ts        Typed Tauri IPC wrappers
 │   ├── pages/
@@ -300,6 +309,7 @@ rcloneflix/
 └── src-tauri/
     └── src/
         └── commands/
+            ├── alist.rs    Headless AList server lifecycle & Streamtape storage config
             ├── rclone.rs   Config parsing, file listing
             ├── scan.rs     File discovery, filename parsing
             ├── player.rs   rclone serve HTTP, stream sessions, libVLC control

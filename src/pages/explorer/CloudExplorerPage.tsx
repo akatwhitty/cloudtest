@@ -7,7 +7,7 @@ import {
   ExternalLink, CheckCircle2, Loader2, RefreshCw, FolderOpen,
   CloudDownload, AlertCircle, Zap, BookOpen, ArrowRightLeft,
   Pencil, Trash2, Plus, Info, Copy, Check, Eye, Play, X, Wrench,
-  ArrowUpDown, ArrowUp, ArrowDown
+  ArrowUpDown, ArrowUp, ArrowDown, Globe, CloudUpload
 } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -20,12 +20,19 @@ import { CloudTransferModal } from "../../components/explorer/CloudTransferModal
 import { CloudTransferDrawer } from "../../components/explorer/CloudTransferDrawer";
 import { FolderMatchModal } from "../../components/explorer/FolderMatchModal";
 import { useCloudTransferStore } from "../../lib/kaggleTransfer";
+import {
+  offloadRemotePathToDropmb,
+  offloadRemoteFolderToDropmb,
+  isDropmbEligibleExtension,
+} from "../../lib/dropmbOffload";
 
 type RcloneListItem = {
   name: string;
   path: string;
   is_dir: boolean;
   size: number;
+  mime_type?: string;
+  mod_time?: string;
 };
 
 type DownloadProgress = {
@@ -44,6 +51,23 @@ function formatSize(bytes: number): string {
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function formatDate(isoString?: string): string {
+  if (!isoString) return "--";
+  try {
+    const d = new Date(isoString);
+    if (isNaN(d.getTime())) return "--";
+    return d.toLocaleDateString(undefined, {
+      year: "numeric",
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  } catch {
+    return "--";
+  }
 }
 
 function getFileIcon(filename: string) {
@@ -68,7 +92,7 @@ export function CloudExplorerPage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
-  const [sortField, setSortField] = useState<"name" | "size">("name");
+  const [sortField, setSortField] = useState<"name" | "size" | "date">("name");
   const [sortDirection, setSortDirection] = useState<"asc" | "desc">("asc");
   const [activeDownloads, setActiveDownloads] = useState<Record<string, DownloadProgress>>({});
   const [transcodeTarget, setTranscodeTarget] = useState<{ sourceInput: string; title: string } | null>(null);
@@ -76,7 +100,7 @@ export function CloudExplorerPage() {
   const [selectedBookForConvert, setSelectedBookForConvert] = useState<MediaItem[]>([]);
   const [folderConverting, setFolderConverting] = useState<string | null>(null);
   const [selectedItemNames, setSelectedItemNames] = useState<Set<string>>(new Set());
-  const [transferTarget, setTransferTarget] = useState<{ items: RcloneListItem[]; isSingle: boolean } | null>(null);
+  const [transferTarget, setTransferTarget] = useState<{ items: RcloneListItem[]; isSingle: boolean; isUrl?: boolean } | null>(null);
   const [showTransferDrawer, setShowTransferDrawer] = useState<boolean>(false);
   const navigate = useNavigate();
 
@@ -99,6 +123,92 @@ export function CloudExplorerPage() {
   const [imageBlobUrl, setImageBlobUrl] = useState<string | null>(null);
   const [textPreview, setTextPreview] = useState<{ content: string; title: string; loading: boolean } | null>(null);
   const [folderMatchTarget, setFolderMatchTarget] = useState<{ folderPath: string; folderName: string } | null>(null);
+  const [dropmbOffloadingItem, setDropmbOffloadingItem] = useState<string | null>(null);
+  const [dropmbProgress, setDropmbProgress] = useState<{ pct: number; msg: string } | null>(null);
+
+  const handleOffloadSingleDropmb = async (item: RcloneListItem) => {
+    if (!rcloneConfigPath) return;
+    const remoteFilePath = segments.length > 0
+      ? `${selectedRemote}:/${segments.join("/")}/${item.name}`
+      : `${selectedRemote}:${item.name}`;
+
+    setDropmbOffloadingItem(item.name);
+    setDropmbProgress({ pct: 5, msg: `Initializing DropMB offload for ${item.name}...` });
+
+    try {
+      if (item.is_dir) {
+        await offloadRemoteFolderToDropmb(
+          rcloneConfigPath,
+          selectedRemote,
+          remoteFilePath,
+          item.name,
+          (pct, msg) => setDropmbProgress({ pct, msg })
+        );
+      } else {
+        await offloadRemotePathToDropmb(
+          rcloneConfigPath,
+          selectedRemote,
+          remoteFilePath,
+          item.name,
+          item.size,
+          (pct, msg) => setDropmbProgress({ pct, msg })
+        );
+      }
+    } finally {
+      setDropmbOffloadingItem(null);
+      setTimeout(() => setDropmbProgress(null), 3500);
+    }
+  };
+
+  const handleOffloadBatchDropmb = async () => {
+    if (!rcloneConfigPath || selectedItemNames.size === 0) return;
+    const selectedList = items.filter((it) => selectedItemNames.has(it.name));
+    const eligibleList = selectedList.filter((it) => it.is_dir || isDropmbEligibleExtension(it.name));
+
+    if (eligibleList.length === 0) {
+      useToastStore.getState().addToast("No eligible files or folders selected for DropMB offload.", "info");
+      return;
+    }
+
+    setDropmbOffloadingItem("batch");
+    try {
+      for (let i = 0; i < eligibleList.length; i++) {
+        const item = eligibleList[i];
+        const remoteFilePath = segments.length > 0
+          ? `${selectedRemote}:/${segments.join("/")}/${item.name}`
+          : `${selectedRemote}:${item.name}`;
+
+        setDropmbProgress({
+          pct: Math.round((i / eligibleList.length) * 100),
+          msg: `[${i + 1}/${eligibleList.length}] Offloading "${item.name}" to DropMB...`,
+        });
+
+        if (item.is_dir) {
+          await offloadRemoteFolderToDropmb(
+            rcloneConfigPath,
+            selectedRemote,
+            remoteFilePath,
+            item.name,
+            (pct, msg) => setDropmbProgress({ pct: Math.round(((i + pct / 100) / eligibleList.length) * 100), msg })
+          );
+        } else {
+          await offloadRemotePathToDropmb(
+            rcloneConfigPath,
+            selectedRemote,
+            remoteFilePath,
+            item.name,
+            item.size,
+            (pct, msg) => setDropmbProgress({ pct: Math.round(((i + pct / 100) / eligibleList.length) * 100), msg })
+          );
+        }
+      }
+      useToastStore.getState().addToast(`Batch offload to DropMB completed for ${eligibleList.length} item(s)!`, "success");
+      setSelectedItemNames(new Set());
+    } finally {
+      setDropmbOffloadingItem(null);
+      setTimeout(() => setDropmbProgress(null), 3500);
+    }
+  };
 
   const cloudTransferJobs = useCloudTransferStore((s) => s.jobs);
   const activeTransferCount = useMemo(() => {
@@ -321,6 +431,10 @@ export function CloudExplorerPage() {
       let cmp = 0;
       if (sortField === "size") {
         cmp = (a.size || 0) - (b.size || 0);
+      } else if (sortField === "date") {
+        const timeA = a.mod_time ? new Date(a.mod_time).getTime() : 0;
+        const timeB = b.mod_time ? new Date(b.mod_time).getTime() : 0;
+        cmp = timeA - timeB;
       } else {
         cmp = a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" });
       }
@@ -430,6 +544,14 @@ export function CloudExplorerPage() {
     setTransferTarget({
       items: [],
       isSingle: false,
+    });
+  };
+
+  const handleOpenTransferUrl = () => {
+    setTransferTarget({
+      items: [],
+      isSingle: false,
+      isUrl: true,
     });
   };
 
@@ -722,6 +844,15 @@ export function CloudExplorerPage() {
           </button>
 
           <button
+            onClick={() => handleOpenTransferUrl()}
+            className="px-3 py-2 rounded-xl bg-accent/15 hover:bg-accent/25 text-accent border border-accent/30 font-body text-xs font-semibold flex items-center gap-1.5 transition-all shadow-sm"
+            title="Offload any direct HTTP/HTTPS web link off-device using cloud worker"
+          >
+            <Globe size={14} />
+            <span>Offload URL</span>
+          </button>
+
+          <button
             onClick={() => setShowTransferDrawer(true)}
             className="px-3 py-2 rounded-xl bg-panel border border-border text-subtle hover:text-bright hover:border-accent/40 font-body text-xs flex items-center gap-1.5 transition-all relative"
             title="Open Cloud Transfers Panel"
@@ -813,12 +944,22 @@ export function CloudExplorerPage() {
             >
               <span>Size</span>
             </button>
+            <button
+              type="button"
+              onClick={() => setSortField("date")}
+              className={`px-2 py-1 rounded-lg transition-colors flex items-center gap-1 ${
+                sortField === "date" ? "bg-accent/15 text-accent font-semibold" : "hover:text-bright"
+              }`}
+              title="Sort by Date Modified"
+            >
+              <span>Date</span>
+            </button>
             <div className="w-[1px] h-3.5 bg-border/60 mx-0.5" />
             <button
               type="button"
               onClick={() => setSortDirection((d) => (d === "asc" ? "desc" : "asc"))}
               className="px-2 py-1 rounded-lg transition-colors flex items-center gap-1 text-accent font-medium hover:bg-accent/10"
-              title={`Sort Direction: ${sortDirection === "asc" ? "Ascending (A-Z, Small-Large)" : "Descending (Z-A, Large-Small)"}`}
+              title={`Sort Direction: ${sortDirection === "asc" ? "Ascending (Old-New / A-Z)" : "Descending (New-Old / Z-A)"}`}
             >
               <ArrowUpDown size={12} />
               <span>{sortDirection === "asc" ? "Asc (↑)" : "Desc (↓)"}</span>
@@ -901,7 +1042,7 @@ export function CloudExplorerPage() {
           <div className="border border-border/80 rounded-2xl overflow-hidden bg-surface/30">
             {/* Table Header */}
             <div className="grid grid-cols-12 px-5 py-3 border-b border-border/60 bg-panel/60 text-subtle font-mono text-[11px] uppercase tracking-wider items-center select-none">
-              <div className="col-span-7 sm:col-span-8 flex items-center gap-3">
+              <div className="col-span-7 sm:col-span-5 flex items-center gap-3">
                 <input
                   type="checkbox"
                   checked={filteredItems.length > 0 && filteredItems.every((it) => selectedItemNames.has(it.name))}
@@ -929,6 +1070,25 @@ export function CloudExplorerPage() {
                 >
                   <span>Name</span>
                   {sortField === "name" && (
+                    <span className="text-accent">{sortDirection === "asc" ? "↑" : "↓"}</span>
+                  )}
+                </button>
+              </div>
+              <div className="hidden sm:block sm:col-span-3 text-right">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (sortField === "date") {
+                      setSortDirection((d) => (d === "asc" ? "desc" : "asc"));
+                    } else {
+                      setSortField("date");
+                      setSortDirection("desc");
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 hover:text-bright transition-colors uppercase tracking-wider font-mono text-[11px]"
+                >
+                  <span>Modified</span>
+                  {sortField === "date" && (
                     <span className="text-accent">{sortDirection === "asc" ? "↑" : "↓"}</span>
                   )}
                 </button>
@@ -968,7 +1128,7 @@ export function CloudExplorerPage() {
                     }`}
                   >
                     {/* Name, Checkbox & Icon */}
-                    <div className="col-span-7 sm:col-span-8 flex items-center gap-3 min-w-0">
+                    <div className="col-span-7 sm:col-span-5 flex items-center gap-3 min-w-0">
                       <input
                         type="checkbox"
                         checked={isSelected}
@@ -1014,6 +1174,11 @@ export function CloudExplorerPage() {
                           {item.name}
                         </span>
                       </div>
+                    </div>
+
+                    {/* Date Modified */}
+                    <div className="hidden sm:block sm:col-span-3 text-right font-mono text-xs text-subtle/80 truncate">
+                      {formatDate(item.mod_time)}
                     </div>
 
                     {/* Size */}
@@ -1069,6 +1234,22 @@ export function CloudExplorerPage() {
                           <button
                             onClick={(e) => {
                               e.stopPropagation();
+                              handleOffloadSingleDropmb(item);
+                            }}
+                            disabled={dropmbOffloadingItem === item.name}
+                            className="p-1.5 rounded-lg bg-panel hover:bg-cyan-500/20 text-subtle hover:text-cyan-400 border border-border/50 hover:border-cyan-500/30 transition-all flex items-center gap-1 text-[11px] font-mono px-2"
+                            title={`Offload folder "${item.name}" files to DropMB 5-Year Cloud Share`}
+                          >
+                            {dropmbOffloadingItem === item.name ? (
+                              <Loader2 size={13} className="animate-spin text-cyan-400" />
+                            ) : (
+                              <CloudUpload size={13} />
+                            )}
+                            <span className="hidden sm:inline">DropMB</span>
+                          </button>
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
                               handleDownloadFolder(item.name);
                             }}
                             className="p-1.5 rounded-lg bg-panel hover:bg-teal/20 text-subtle hover:text-teal border border-border/50 hover:border-teal/30 transition-all"
@@ -1118,6 +1299,24 @@ export function CloudExplorerPage() {
                             <ArrowRightLeft size={13} />
                             <span className="hidden sm:inline">Transfer</span>
                           </button>
+                          {isDropmbEligibleExtension(item.name) && (
+                            <button
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleOffloadSingleDropmb(item);
+                              }}
+                              disabled={dropmbOffloadingItem === item.name}
+                              className="p-1.5 rounded-lg bg-panel hover:bg-cyan-500/20 text-subtle hover:text-cyan-400 border border-border/50 hover:border-cyan-500/30 transition-all flex items-center gap-1 text-[11px] font-mono px-2"
+                              title={`Offload "${item.name}" to DropMB (5-Year Cloud Cache)`}
+                            >
+                              {dropmbOffloadingItem === item.name ? (
+                                <Loader2 size={13} className="animate-spin text-cyan-400" />
+                              ) : (
+                                <CloudUpload size={13} />
+                              )}
+                              <span className="hidden sm:inline">DropMB</span>
+                            </button>
+                          )}
                           {AUDIO_EXTS.includes(
                             item.name.split(".").pop()?.toLowerCase() || ""
                           ) && (
@@ -1248,6 +1447,20 @@ export function CloudExplorerPage() {
             </button>
 
             <button
+              onClick={handleOffloadBatchDropmb}
+              disabled={dropmbOffloadingItem === "batch"}
+              className="px-3.5 py-1.5 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-300 border border-cyan-500/40 font-semibold flex items-center gap-1.5 transition-all shadow-md disabled:opacity-50"
+              title="Offload selected eligible files and folders to DropMB (5-Year Cloud Cache)"
+            >
+              {dropmbOffloadingItem === "batch" ? (
+                <Loader2 size={13} className="animate-spin text-cyan-300" />
+              ) : (
+                <CloudUpload size={13} />
+              )}
+              <span>DropMB 5-Yr Offload</span>
+            </button>
+
+            <button
               onClick={() => {
                 const selectedList = items.filter((it) => selectedItemNames.has(it.name));
                 setDeleteTarget(selectedList);
@@ -1264,6 +1477,22 @@ export function CloudExplorerPage() {
             >
               Clear
             </button>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Floating DropMB Progress Notification */}
+      <AnimatePresence>
+        {dropmbProgress && (
+          <motion.div
+            initial={{ opacity: 0, y: 20 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 20 }}
+            className="fixed bottom-24 left-1/2 -translate-x-1/2 z-50 px-5 py-2.5 rounded-2xl bg-panel/95 border border-cyan-500/40 shadow-2xl backdrop-blur-xl flex items-center gap-3 text-xs font-mono text-bright"
+          >
+            <Loader2 size={14} className="animate-spin text-cyan-400" />
+            <span>{dropmbProgress.msg}</span>
+            <span className="text-cyan-400 font-bold ml-1">{dropmbProgress.pct}%</span>
           </motion.div>
         )}
       </AnimatePresence>
@@ -1287,6 +1516,7 @@ export function CloudExplorerPage() {
           sourcePath={currentPath}
           items={transferTarget.items}
           isSingleItem={transferTarget.isSingle}
+          initialUrlMode={transferTarget.isUrl}
           onDispatched={() => {
             setSelectedItemNames(new Set());
             setShowTransferDrawer(true);
@@ -1616,7 +1846,17 @@ export function CloudExplorerPage() {
           onClose={() => setFolderMatchTarget(null)}
           folderPath={folderMatchTarget.folderPath}
           folderName={folderMatchTarget.folderName}
-          defaultCategory="tv"
+          defaultCategory={
+            folderMatchTarget.folderPath.toLowerCase().includes("music") ||
+            folderMatchTarget.folderName.toLowerCase().includes("album")
+              ? "music"
+              : folderMatchTarget.folderPath.toLowerCase().includes("book") ||
+                folderMatchTarget.folderPath.toLowerCase().includes("audiobook")
+              ? "audiobooks"
+              : folderMatchTarget.folderPath.toLowerCase().includes("movie")
+              ? "movies"
+              : "tv"
+          }
           onMatchApplied={() => {
             fetchDirectory();
           }}

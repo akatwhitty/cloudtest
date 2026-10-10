@@ -74,6 +74,7 @@ pub fn run() {
                 if let Some(vlc) = window.app_handle().try_state::<VlcManager>() {
                     vlc.shutdown_all();
                 }
+                let _ = tauri::async_runtime::block_on(commands::alist::stop_alist_server());
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -183,6 +184,7 @@ pub fn run() {
             commands::kaggle::test_kaggle_connection,
             commands::kaggle::dispatch_kaggle_transcode,
             commands::kaggle::dispatch_kaggle_transfer,
+            commands::kaggle::dispatch_kaggle_align,
             commands::kaggle::get_kaggle_transcode_status,
             commands::kaggle::get_kaggle_transcode_output,
             commands::iptv::fetch_iptv_playlist,
@@ -202,6 +204,10 @@ pub fn run() {
             commands::cast::cast_load_media,
             commands::cast::cast_control,
             commands::cast::get_cast_status,
+            commands::alist::start_alist_daemon,
+            commands::alist::stop_alist_daemon,
+            commands::alist::get_alist_status,
+            commands::alist::configure_streamtape,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

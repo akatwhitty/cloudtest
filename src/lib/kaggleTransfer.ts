@@ -16,6 +16,12 @@ export type KaggleTransferRequest = {
   drive_server_side_copy?: boolean;
   dry_run?: boolean;
   rclone_config_snippet?: string;
+  telegram_bot_token?: string;
+  telegram_chat_id?: string;
+  telegram_api_id?: string;
+  telegram_api_hash?: string;
+  streamtape_api_login?: string;
+  streamtape_api_key?: string;
 };
 
 export type KaggleDispatchResult = {
@@ -47,6 +53,7 @@ export type CloudTransferJob = {
   transfers?: number;
   checkers?: number;
   dryRun?: boolean;
+  provider?: "kaggle" | "github_actions";
 };
 
 export async function dispatchKaggleTransfer(
@@ -128,7 +135,7 @@ export function initCloudTransferPoller() {
   transferPollerInterval = setInterval(async () => {
     const store = useCloudTransferStore.getState();
     const activeJobs = Object.values(store.jobs).filter(
-      (j) => j.status === "queued" || j.status === "running"
+      (j) => (j.status === "queued" || j.status === "running") && j.provider !== "github_actions"
     );
 
     if (activeJobs.length === 0) return;
@@ -168,10 +175,13 @@ export function initCloudTransferPoller() {
       } catch (err: any) {
         console.warn(`Error polling transfer status for job ${job.kernelSlug}:`, err);
         const errMsg = String(err?.message || err);
-        if (errMsg.includes("403") || errMsg.includes("404") || errMsg.includes("denied")) {
+        const jobAge = Date.now() - (job.createdAt || 0);
+
+        // Tolerate initial 404 / 403 while Kaggle provisions kernel in the first 3 minutes
+        if (jobAge > 3 * 60 * 1000 && (errMsg.includes("403") || errMsg.includes("404") || errMsg.includes("denied"))) {
           store.updateJob(job.id, {
             status: "error",
-            failureMessage: "Job slug not found on Kaggle (stale or mismatch)",
+            failureMessage: "Job slug not found on Kaggle after 3 min (stale or mismatch)",
             completedAt: Date.now(),
           });
         }

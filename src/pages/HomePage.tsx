@@ -13,7 +13,6 @@ import {
 import { MediaShelf } from "../components/library/MediaShelf";
 import { ScanBar } from "../components/common/ScanBar";
 import { scanAllLibraries } from "../lib/scanner";
-import { refreshTraktDiscovery } from "../lib/trakt";
 import { refreshSimklDiscovery } from "../lib/simkl";
 import { annotateWithLibraryMatch, resolveDiscoveryCardNavigation } from "../lib/discoveryMatching";
 
@@ -26,43 +25,41 @@ export function HomePage() {
     favorites,
     scanState,
     adultSettings,
-    traktSettings,
+    simklSettings: rawSimklSettings,
+    traktSettings: rawTraktSettings,
   } = useAppStore();
+
+  const simklSettings = rawSimklSettings || rawTraktSettings;
 
   const inProgress = selectInProgress(mediaItems, watchProgress);
   const favoriteItems = selectFavoriteItems(mediaItems, favorites);
 
   const annotatedTrendingMovies = useMemo(
-    () => annotateWithLibraryMatch(traktSettings?.trendingMovies, mediaItems),
-    [traktSettings?.trendingMovies, mediaItems]
+    () => annotateWithLibraryMatch(simklSettings?.trendingMovies, mediaItems),
+    [simklSettings?.trendingMovies, mediaItems]
   );
   const annotatedTrendingShows = useMemo(
-    () => annotateWithLibraryMatch(traktSettings?.trendingShows, mediaItems),
-    [traktSettings?.trendingShows, mediaItems]
+    () => annotateWithLibraryMatch(simklSettings?.trendingShows, mediaItems),
+    [simklSettings?.trendingShows, mediaItems]
   );
   const annotatedAnticipatedMovies = useMemo(
-    () => annotateWithLibraryMatch(traktSettings?.anticipatedMovies, mediaItems),
-    [traktSettings?.anticipatedMovies, mediaItems]
+    () => annotateWithLibraryMatch(simklSettings?.anticipatedMovies, mediaItems),
+    [simklSettings?.anticipatedMovies, mediaItems]
   );
   const annotatedAnticipatedShows = useMemo(
-    () => annotateWithLibraryMatch(traktSettings?.anticipatedShows, mediaItems),
-    [traktSettings?.anticipatedShows, mediaItems]
+    () => annotateWithLibraryMatch(simklSettings?.anticipatedShows, mediaItems),
+    [simklSettings?.anticipatedShows, mediaItems]
   );
 
-  // Check discovery window if clientId configured (Simkl 100% free or Trakt)
+  // Check discovery window (Simkl 100% free)
   useEffect(() => {
-    if (traktSettings?.clientId) {
+    if (simklSettings?.enabled || simklSettings?.discoveryShelvesEnabled !== false) {
       const needsFetch =
-        !traktSettings.trendingMovies ||
-        traktSettings.trendingMovies.length === 0;
-      (async () => {
-        const ok = await refreshSimklDiscovery(needsFetch);
-        if (!ok) {
-          await refreshTraktDiscovery(needsFetch);
-        }
-      })();
+        !simklSettings?.trendingMovies ||
+        simklSettings.trendingMovies.length === 0;
+      refreshSimklDiscovery(needsFetch);
     }
-  }, [traktSettings?.clientId, traktSettings?.enabled]);
+  }, [simklSettings?.clientId, simklSettings?.enabled]);
 
   // Filter out adult if hidden
   const visibleLibraries = libraries.filter(
@@ -221,8 +218,8 @@ export function HomePage() {
           );
         })}
 
-        {/* Discovery Shelves (Simkl / Trakt) */}
-        {traktSettings?.clientId && (traktSettings?.discoveryShelvesEnabled !== false) && (
+        {/* Discovery Shelves (Simkl 100% Free) */}
+        {(simklSettings?.discoveryShelvesEnabled !== false) && (
           <>
             {annotatedTrendingMovies && annotatedTrendingMovies.length > 0 && (
               <motion.div

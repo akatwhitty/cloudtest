@@ -14,6 +14,7 @@ import {
   AlertCircle,
   HardDrive,
 } from "lucide-react";
+import { fetch as tauriFetch } from "@tauri-apps/plugin-http";
 import { useAppStore, type LibraryType, type MediaItem } from "../../store/appStore";
 import { useToastStore } from "../../store/toastStore";
 import {
@@ -41,11 +42,19 @@ interface MatchCandidate {
   overview?: string;
   genres?: string[];
   creator?: string; // artist or author
-  source: "cinemeta" | "tmdb" | "deezer" | "openlibrary" | "googlebooks";
+  source: "cinemeta" | "tmdb" | "deezer" | "itunes" | "musicbrainz" | "openlibrary" | "googlebooks";
   rawMeta?: any;
 }
 
 async function safeFetch(url: string, init?: RequestInit): Promise<Response | null> {
+  if (typeof window !== "undefined" && (window as any).__TAURI_INTERNALS__) {
+    try {
+      const res = await tauriFetch(url as any, init as any);
+      return res as unknown as Response;
+    } catch {
+      // Fallback to fetch
+    }
+  }
   try {
     const res = await fetch(url, init);
     return res;
@@ -163,18 +172,79 @@ export function FolderMatchModal({
             }
           }
         } else if (cat === "music") {
-          // Deezer albums
-          const res = await safeFetch(`https://api.deezer.com/search/album?q=${encodeURIComponent(q)}`);
-          if (res && res.ok) {
-            const data = await res.json();
-            for (const alb of (data.data || []).slice(0, 10)) {
-              found.push({
-                id: `deezer:${alb.id}`,
-                title: alb.title,
-                creator: alb.artist?.name,
-                posterUrl: alb.cover_xl || alb.cover_big || alb.cover_medium,
-                source: "deezer",
-              });
+          // 1. iTunes Search API (fast, comprehensive, high-res artwork, CORS-free)
+          try {
+            const itunesRes = await safeFetch(
+              `https://itunes.apple.com/search?term=${encodeURIComponent(q)}&entity=album&limit=10`
+            );
+            if (itunesRes && itunesRes.ok) {
+              const itunesData = await itunesRes.json();
+              for (const r of itunesData.results || []) {
+                const year = r.releaseDate ? parseInt(r.releaseDate.split("-")[0], 10) : undefined;
+                const posterUrl = r.artworkUrl100
+                  ? r.artworkUrl100.replace("100x100bb.jpg", "600x600bb.jpg")
+                  : undefined;
+                found.push({
+                  id: `itunes:${r.collectionId}`,
+                  title: r.collectionName,
+                  creator: r.artistName,
+                  year: isNaN(year as number) ? undefined : year,
+                  posterUrl,
+                  genres: r.primaryGenreName ? [r.primaryGenreName] : undefined,
+                  source: "itunes",
+                });
+              }
+            }
+          } catch (e) {
+            console.warn("iTunes album search failed:", e);
+          }
+
+          // 2. Deezer Albums via native Tauri HTTP
+          try {
+            const res = await safeFetch(`https://api.deezer.com/search/album?q=${encodeURIComponent(q)}`);
+            if (res && res.ok) {
+              const data = await res.json();
+              for (const alb of (data.data || []).slice(0, 8)) {
+                if (found.some((f) => f.title.toLowerCase() === alb.title?.toLowerCase())) continue;
+                found.push({
+                  id: `deezer:${alb.id}`,
+                  title: alb.title,
+                  creator: alb.artist?.name,
+                  posterUrl: alb.cover_xl || alb.cover_big || alb.cover_medium,
+                  source: "deezer",
+                });
+              }
+            }
+          } catch (e) {
+            console.warn("Deezer album search failed:", e);
+          }
+
+          // 3. MusicBrainz Release fallback if few results
+          if (found.length < 3) {
+            try {
+              const mbRes = await safeFetch(
+                `https://musicbrainz.org/ws/2/release/?query=${encodeURIComponent(q)}&fmt=json&limit=5`,
+                { headers: { "User-Agent": "RcloneFlix/0.9.7 (https://github.com/rcloneflix)" } }
+              );
+              if (mbRes && mbRes.ok) {
+                const mbData = await mbRes.json();
+                for (const rel of mbData.releases || []) {
+                  if (found.some((f) => f.title.toLowerCase() === rel.title?.toLowerCase())) continue;
+                  const artist = rel["artist-credit"]?.[0]?.name || rel["artist-credit"]?.[0]?.artist?.name;
+                  const dateStr = rel.date || "";
+                  const y = dateStr ? parseInt(dateStr.split("-")[0], 10) : undefined;
+                  found.push({
+                    id: `mb:${rel.id}`,
+                    title: rel.title,
+                    creator: artist,
+                    year: isNaN(y as number) ? undefined : y,
+                    posterUrl: `https://coverartarchive.org/release/${rel.id}/front-500`,
+                    source: "musicbrainz",
+                  });
+                }
+              }
+            } catch (e) {
+              console.warn("MusicBrainz album search failed:", e);
             }
           }
         } else if (cat === "books" || cat === "audiobooks") {
@@ -375,7 +445,7 @@ export function FolderMatchModal({
             year: selectedCandidate.year || item.year,
             genres: selectedCandidate.genres || item.genres,
             metadataId: selectedCandidate.id,
-            metadataSource: "deezer",
+            metadataSource: selectedCandidate.source,
             metadataConfidence: "high",
           });
         } else if (category === "books" || category === "audiobooks") {

@@ -16,3 +16,4 @@ pub mod stream_proxy;
 pub mod dlna;
 pub mod cast;
 pub mod archive;
+pub mod alist;

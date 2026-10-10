@@ -21,7 +21,6 @@ import { scanLibrary, refreshLibraryMetadata } from "../lib/scanner";
 import { AUDIO_EXTENSIONS } from "../lib/mediaTypes";
 import { AudiobookConverterModal } from "../components/audiobooks/AudiobookConverterModal";
 import { refreshSimklDiscovery } from "../lib/simkl";
-import { refreshTraktDiscovery } from "../lib/trakt";
 import { annotateWithLibraryMatch, resolveDiscoveryCardNavigation } from "../lib/discoveryMatching";
 
 type SortKey = "addedAt" | "title" | "year" | "rating";
@@ -43,8 +42,11 @@ export function LibraryPage({ libraryType }: Props) {
     thePornDbApiKey,
     scanState,
     favorites,
-    traktSettings,
+    simklSettings: rawSimklSettings,
+    traktSettings: rawTraktSettings,
   } = useAppStore();
+
+  const simklSettings = rawSimklSettings || rawTraktSettings;
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const [search, setSearch] = useState("");
@@ -60,27 +62,22 @@ export function LibraryPage({ libraryType }: Props) {
   const [showAddBookmarkModal, setShowAddBookmarkModal] = useState(false);
 
   useEffect(() => {
-    if (traktSettings?.clientId && (libraryType === "movies" || libraryType === "tv")) {
+    if (libraryType === "movies" || libraryType === "tv") {
       const needsFetch =
-        (libraryType === "movies" && (!traktSettings.trendingMovies || traktSettings.trendingMovies.length === 0)) ||
-        (libraryType === "tv" && (!traktSettings.trendingShows || traktSettings.trendingShows.length === 0));
+        (libraryType === "movies" && (!simklSettings?.trendingMovies || simklSettings.trendingMovies.length === 0)) ||
+        (libraryType === "tv" && (!simklSettings?.trendingShows || simklSettings.trendingShows.length === 0));
 
-      (async () => {
-        const ok = await refreshSimklDiscovery(needsFetch);
-        if (!ok) {
-          await refreshTraktDiscovery(needsFetch);
-        }
-      })();
+      refreshSimklDiscovery(needsFetch);
     }
-  }, [traktSettings?.clientId, libraryType]);
+  }, [simklSettings?.clientId, libraryType]);
 
   const annotatedTrendingMovies = useMemo(
-    () => annotateWithLibraryMatch(traktSettings?.trendingMovies, mediaItems),
-    [traktSettings?.trendingMovies, mediaItems]
+    () => annotateWithLibraryMatch(simklSettings?.trendingMovies, mediaItems),
+    [simklSettings?.trendingMovies, mediaItems]
   );
   const annotatedTrendingShows = useMemo(
-    () => annotateWithLibraryMatch(traktSettings?.trendingShows, mediaItems),
-    [traktSettings?.trendingShows, mediaItems]
+    () => annotateWithLibraryMatch(simklSettings?.trendingShows, mediaItems),
+    [simklSettings?.trendingShows, mediaItems]
   );
 
   const matchingLibraries = useMemo(

@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { LibraryType, MediaItem } from "../store/appStore";
 import { isDebridResolvableUrl, resolveDebridLink } from "./debrid";
+import { isDropmbUrl, resolveDropmbStream } from "./dropmbOffload";
 
 export type WebStreamInfo = {
   original_url: string;
@@ -127,6 +128,26 @@ export async function getStreamProxyUrl(url: string, referer?: string): Promise<
 export async function fetchWebStreamInfo(url: string): Promise<WebStreamInfo> {
   const trimmed = url.trim();
 
+  // If DropMB share link, resolve audio stream directly
+  if (isDropmbUrl(trimmed)) {
+    try {
+      const dropmbRes = await resolveDropmbStream(trimmed);
+      if (dropmbRes) {
+        return {
+          original_url: trimmed,
+          direct_stream_url: dropmbRes.proxiedUrl,
+          raw_title: dropmbRes.filename,
+          clean_title: dropmbRes.title,
+          provider: "dropmb",
+          is_direct_media: true,
+          media_type: "music",
+        };
+      }
+    } catch (e) {
+      console.warn("DropMB resolution failed during fetchWebStreamInfo:", e);
+    }
+  }
+
   // If URL is a cyberlocker link or magnet link, resolve via Debrid (Real-Debrid, Premiumize, Offcloud)
   if (isDebridResolvableUrl(trimmed)) {
     try {
@@ -154,8 +175,11 @@ export async function fetchWebStreamInfo(url: string): Promise<WebStreamInfo> {
           media_type: detectedType as any,
         };
       }
-    } catch (e) {
+    } catch (e: any) {
       console.warn("Debrid resolution failed during fetchWebStreamInfo:", e);
+      if (trimmed.startsWith("magnet:?")) {
+        throw e;
+      }
     }
   }
 
@@ -451,13 +475,13 @@ export function isSpecificStreamOrFile(url: string): boolean {
     trimmed.includes("/watch/") ||
     trimmed.includes("/watch?") ||
     trimmed.includes("/episode-") ||
-    trimmed.includes("/details/") ||
     trimmed.includes("/view_video.php") ||
     trimmed.includes("/post/") ||
     trimmed.includes("/video/") ||
     trimmed.includes("/e/") ||
-    trimmed.includes("/v/") ||
-    trimmed.includes("pixeldrain.com/u/")
+    trimmed.includes("pixeldrain.com/u/") ||
+    trimmed.includes("pixeldrain.com/file/") ||
+    trimmed.includes("pixeldrain.com/api/file/")
   );
 }
 

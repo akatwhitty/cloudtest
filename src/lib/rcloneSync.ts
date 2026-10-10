@@ -29,9 +29,30 @@ import {
   persistPlaylists,
   persistFavorites,
 } from "./libraryDb";
+import { encryptBytes, decryptBytes } from "./crypto";
 
 export const BACKUP_DIR = "RcloneFlix";
 export const BACKUP_FILE = "rcloneflix-backup.json.gz";
+export const ENCRYPTED_BACKUP_PREFIX = "RFLIX_ENC1:";
+
+function uint8ArrayToBase64(bytes: Uint8Array): string {
+  let binary = "";
+  const len = bytes.byteLength;
+  for (let i = 0; i < len; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+}
+
+function base64ToUint8Array(base64: string): Uint8Array {
+  const binary = atob(base64);
+  const len = binary.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
 
 export type BackupPayload = {
   version: 2 | 3;
@@ -70,7 +91,7 @@ function deviceName(): string {
   return name;
 }
 
-export async function backupToRemote(remoteFolder: string): Promise<number> {
+export async function backupToRemote(remoteFolder: string, passphrase?: string): Promise<number> {
   const s = useAppStore.getState();
   if (!s.rcloneConfigPath) throw new Error("No rclone config loaded");
 
@@ -102,10 +123,17 @@ export async function backupToRemote(remoteFolder: string): Promise<number> {
       remotePath: remoteFolder.replace(/\/$/, ""),
     }).catch(() => {});
 
+    let contentToWrite = JSON.stringify(payload);
+    if (passphrase && passphrase.trim()) {
+      const plainBytes = new TextEncoder().encode(contentToWrite);
+      const cipherBytes = await encryptBytes(plainBytes, passphrase.trim());
+      contentToWrite = `${ENCRYPTED_BACKUP_PREFIX}${uint8ArrayToBase64(cipherBytes)}`;
+    }
+
     const bytes = await invoke<number>("rclone_write_backup", {
       configPath: s.rcloneConfigPath,
       remotePath: backupPathFor(remoteFolder),
-      content: JSON.stringify(payload),
+      content: contentToWrite,
     });
 
     s.setSyncState({ syncing: false, lastSyncAt: Date.now() });
@@ -136,17 +164,29 @@ export type RestoreSummary = {
  */
 export async function restoreFromRemote(
   remotePath: string,
-  options: { replaceLibraries?: boolean } = {}
+  options: { replaceLibraries?: boolean; passphrase?: string } = {}
 ): Promise<RestoreSummary> {
   const s = useAppStore.getState();
   if (!s.rcloneConfigPath) throw new Error("No rclone config loaded");
 
   s.setSyncState({ syncing: true, error: undefined });
   try {
-    const raw = await invoke<string>("rclone_read_backup", {
+    let raw = await invoke<string>("rclone_read_backup", {
       configPath: s.rcloneConfigPath,
       remotePath,
     });
+
+    if (raw.startsWith(ENCRYPTED_BACKUP_PREFIX)) {
+      if (!options.passphrase || !options.passphrase.trim()) {
+        throw new Error(
+          "ENCRYPTED_BACKUP: This backup is encrypted with AES-256-GCM. Please enter your backup passphrase."
+        );
+      }
+      const b64 = raw.slice(ENCRYPTED_BACKUP_PREFIX.length);
+      const cipherBytes = base64ToUint8Array(b64);
+      const plainBytes = await decryptBytes(cipherBytes, options.passphrase.trim());
+      raw = new TextDecoder().decode(plainBytes);
+    }
 
     const backup = JSON.parse(raw) as BackupPayload;
     if (!backup || typeof backup !== "object" || !backup.version) {

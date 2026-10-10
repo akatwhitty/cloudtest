@@ -17,6 +17,7 @@ export type SiteBookmark = {
   searchPlaceholder?: string;
   posterUrl?: string;
   mediaType?: string;
+  bookmarkType?: "site" | "stream"; // "site" = crawlable media portal/collection, "stream" = single direct stream
 };
 
 export const EXAMPLE_BOOKMARKS: SiteBookmark[] = [
@@ -35,6 +36,22 @@ export const EXAMPLE_BOOKMARKS: SiteBookmark[] = [
     category: "movies_tv",
     description: "Latest episodes, reality TV, and urban culture series",
     searchPlaceholder: "Search episodes or series on Baddies East (e.g. Midwest, Caribbean)...",
+  },
+  {
+    id: "plutotv",
+    title: "Pluto TV",
+    url: "https://pluto.tv",
+    category: "movies_tv",
+    description: "400+ free live TV channels, breaking news, live sports, and classic TV",
+    searchPlaceholder: "Search Pluto TV live channels...",
+  },
+  {
+    id: "tubitv",
+    title: "Tubi TV",
+    url: "https://tubitv.com",
+    category: "movies_tv",
+    description: "Free movies and TV shows on demand and live streaming channels",
+    searchPlaceholder: "Search Tubi TV movies, series, or live channels...",
   },
 
   // Anime

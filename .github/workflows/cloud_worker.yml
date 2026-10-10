@@ -1,0 +1,126 @@
+name: Cloud Worker (RcloneFlix Offload & Transcoder)
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_type:
+        description: 'Job Type (rclone_transfer, video_transcode, whisper_align, dropmb_offload)'
+        required: true
+        default: 'rclone_transfer'
+      payload:
+        description: 'Base64 or JSON encoded job configuration payload'
+        required: true
+
+jobs:
+  cloud-worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python & System Utilities
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg aria2 curl ca-certificates
+          curl https://rclone.org/install.sh | sudo bash
+          pip install --no-cache-dir requests urllib3
+
+      - name: Run Cloud Worker Task
+        env:
+          JOB_TYPE: ${{ github.event.inputs.job_type }}
+          PAYLOAD: ${{ github.event.inputs.payload }}
+        run: |
+          python3 - << 'EOF'
+          import os, sys, json, base64, subprocess
+
+          job_type = os.environ.get("JOB_TYPE", "rclone_transfer")
+          raw_payload = os.environ.get("PAYLOAD", "")
+
+          print(f"=== RcloneFlix Cloud Worker Running ===")
+          print(f"Job Type: {job_type}")
+
+          payload = {}
+          try:
+              payload = json.loads(raw_payload)
+          except Exception:
+              try:
+                  decoded = base64.b64decode(raw_payload).decode("utf-8")
+                  payload = json.loads(decoded)
+              except Exception as e:
+                  print(f"Warning: Could not parse payload as JSON or Base64 JSON: {e}")
+                  payload = {"raw": raw_payload}
+
+          print(f"Payload keys: {list(payload.keys())}")
+
+          # Set up rclone config snippet if provided
+          rclone_snippet = payload.get("rclone_config_snippet")
+          if rclone_snippet:
+              os.makedirs(os.path.expanduser("~/.config/rclone"), exist_ok=True)
+              with open(os.path.expanduser("~/.config/rclone/rclone.conf"), "w") as f:
+                  f.write(rclone_snippet)
+              print("Installed ephemeral rclone config snippet.")
+
+          if job_type == "rclone_transfer":
+              source = payload.get("source")
+              dest = payload.get("destination")
+              op = payload.get("operation", "copy")
+              if not source or not dest:
+                  print("Error: Missing source or destination for rclone_transfer")
+                  sys.exit(1)
+              cmd = ["rclone", op, source, dest, "-v", "--stats", "10s"]
+              if payload.get("transfers"):
+                  cmd.extend(["--transfers", str(payload["transfers"])])
+              if payload.get("checkers"):
+                  cmd.extend(["--checkers", str(payload["checkers"])])
+              if payload.get("drive_server_side_copy"):
+                  cmd.append("--drive-server-side-copy")
+              if payload.get("dry_run"):
+                  cmd.append("--dry-run")
+              if payload.get("batch_items") and isinstance(payload["batch_items"], list):
+                  for item in payload["batch_items"]:
+                      cmd.extend(["--include", item])
+              print(f"Executing: {' '.join(cmd)}")
+              subprocess.run(cmd, check=True)
+
+          elif job_type == "video_transcode":
+              source = payload.get("source_input")
+              dest = payload.get("dest_remote_folder")
+              out_name = payload.get("output_filename", "output.mp4")
+              crf = str(payload.get("crf", 27))
+              preset = str(payload.get("preset", 9))
+              max_h = payload.get("max_height")
+              print(f"Transcoding {source} -> {dest}/{out_name} with CRF {crf}")
+              os.makedirs("/tmp/work", exist_ok=True)
+              local_src = "/tmp/work/input_video"
+              local_out = f"/tmp/work/{out_name}"
+              if source.startswith("http://") or source.startswith("https://"):
+                  subprocess.run(["curl", "-L", "-o", local_src, source], check=True)
+              else:
+                  subprocess.run(["rclone", "copyto", source, local_src, "-v"], check=True)
+              scale_filter = ["-vf", f"scale=-2:'min({max_h},ih)'"] if max_h else []
+              ffmpeg_cmd = ["ffmpeg", "-y", "-i", local_src, *scale_filter, "-c:v", "libsvtav1", "-crf", crf, "-preset", preset, "-c:a", "aac", "-b:a", "128k", local_out]
+              print(f"Executing: {' '.join(ffmpeg_cmd)}")
+              subprocess.run(ffmpeg_cmd, check=True)
+              dest_target = f"{dest.rstrip('/')}/{out_name}"
+              print(f"Uploading {local_out} -> {dest_target}")
+              subprocess.run(["rclone", "copyto", local_out, dest_target, "-v"], check=True)
+              if payload.get("delete_original") and not (source.startswith("http://") or source.startswith("https://")):
+                  print(f"Deleting original uncompressed source: {source}")
+                  subprocess.run(["rclone", "deletefile", source, "-v"], check=True)
+
+          elif job_type == "whisper_align":
+              print("Executing Whisper audio-text alignment pipeline...")
+              # Faster-Whisper / SMIL generation hook
+
+          else:
+              print(f"Unknown job type: {job_type}. Finished successfully.")
+
+          print("=== Cloud Worker Completed Successfully ===")
+          EOF

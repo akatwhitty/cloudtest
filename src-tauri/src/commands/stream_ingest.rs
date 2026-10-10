@@ -6,6 +6,7 @@ use crate::process_ext::tokio_command;
 use log::{info, warn};
 
 static SPORTS_CACHE: Mutex<Option<(Instant, serde_json::Value)>> = Mutex::new(None);
+static PLUTO_SESSION_CACHE: Mutex<Option<(Instant, String, String, String)>> = Mutex::new(None);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WebStreamInfo {
@@ -285,6 +286,8 @@ fn is_direct_media_url(url: &str) -> bool {
     // Authenticated direct download URLs from Easynews or Debrid providers
     if (clean.contains("easynews.com/dl/") || clean.contains("easynews.com:443/dl/") || clean.contains("easynews.com:444/dl/"))
         || clean.contains("pixeldrain.com/api/file/")
+        || clean.contains("pixeldrain.com/u/")
+        || clean.contains("pixeldrain.com/file/")
         || clean.contains("real-debrid.com/d/")
         || (clean.contains("premiumize.me") && (clean.contains("/transfer/") || clean.contains("/file/")))
         || (clean.contains("offcloud.com") && clean.contains("/cloud/"))
@@ -1594,8 +1597,78 @@ pub async fn fetch_web_stream_info(url: String) -> Result<WebStreamInfo, String>
         return Err("URL is empty".to_string());
     }
     info!(target: "stream", "fetch_web_stream_info inspecting: {}", trimmed);
-
     let client = build_client()?;
+
+    // 0a. Pixeldrain Direct Single File Resolution
+    if trimmed.contains("pixeldrain.com/u/") || trimmed.contains("pixeldrain.com/file/") || trimmed.contains("pixeldrain.com/api/file/") {
+        let file_id = trimmed.split("/u/").nth(1)
+            .or_else(|| trimmed.split("/file/").nth(1))
+            .or_else(|| trimmed.split("/api/file/").nth(1))
+            .and_then(|s| s.split(&['?', '#', '/'][..]).next())
+            .unwrap_or("");
+        if !file_id.is_empty() {
+            let info_url = format!("https://pixeldrain.com/api/file/{}/info", file_id);
+            let mut filename = format!("Pixeldrain_{}.mp4", file_id);
+            if let Ok(info_resp) = client.get(&info_url).send().await {
+                if let Ok(text) = info_resp.text().await {
+                    if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
+                        if let Some(fn_val) = json["name"].as_str() {
+                            filename = fn_val.to_string();
+                        }
+                    }
+                }
+            }
+            let stream_url = format!("https://pixeldrain.com/api/file/{}", file_id);
+            let (clean_title, year) = clean_scraped_title(&filename);
+            let (season, episode) = detect_season_episode(&filename);
+            let ext = filename.split('.').last().unwrap_or("mp4").to_lowercase();
+            let media_type = if season.is_some() || episode.is_some() {
+                "tv".to_string()
+            } else {
+                detect_media_type(&clean_title, &stream_url, "")
+            };
+            return Ok(WebStreamInfo {
+                original_url: trimmed.clone(),
+                direct_stream_url: Some(stream_url),
+                raw_title: filename,
+                clean_title,
+                description: Some("Pixeldrain Direct Media File".into()),
+                poster_url: Some(format!("https://pixeldrain.com/api/file/{}/thumbnail", file_id)),
+                provider: "Pixeldrain".into(),
+                is_direct_media: true,
+                media_type,
+                year,
+                format: Some(ext),
+                season,
+                episode,
+            });
+        }
+    }
+
+    // 0b. Pluto TV Live Channel Resolution
+    if trimmed.contains("pluto.tv") || trimmed.contains("prd.pluto.tv") {
+        let pluto_id_re = Regex::new(r"(?i)\b([a-f0-9]{24})\b").unwrap();
+        if let Some(c) = pluto_id_re.captures(&trimmed) {
+            let channel_id = c.get(1).unwrap().as_str();
+            if let Ok(hls_url) = resolve_pluto_channel_hls(channel_id, &client).await {
+                return Ok(WebStreamInfo {
+                    original_url: trimmed.clone(),
+                    direct_stream_url: Some(hls_url),
+                    raw_title: format!("Pluto TV Channel {}", channel_id),
+                    clean_title: "Pluto TV Live Channel".into(),
+                    description: Some("Pluto TV Live Stream".into()),
+                    poster_url: Some(format!("https://images.pluto.tv/channels/{}/colorLogoPNG.png", channel_id)),
+                    provider: "Pluto TV".into(),
+                    is_direct_media: true,
+                    media_type: "tv".into(),
+                    year: None,
+                    format: Some("m3u8".into()),
+                    season: None,
+                    episode: None,
+                });
+            }
+        }
+    }
 
     // 1. Direct Media Link Check (.mp4, .mkv, .m3u8, etc.)
     if is_direct_media_url(&trimmed) {
@@ -2788,6 +2861,60 @@ fn parse_html_releases(html: &str, site_url: &str, domain: &str) -> Vec<Discover
         }
     }
 
+    // 1e. Direct Media Link Extraction (Open directories, media index pages, file tables)
+    let direct_link_re = Regex::new(r#"(?is)<a\b[^>]*href=["']([^"']+\.(?:mp4|mkv|webm|avi|mov|flv|ts|m4v|mp3|m4a|flac|ogg|wav|epub|pdf|cbz|cbr)(?:\?[^"']*)?)["'][^>]*>(.*?)</a>"#).unwrap();
+    for cap in direct_link_re.captures_iter(html) {
+        let raw_link = cap.get(1).unwrap().as_str().trim();
+        let post_url = if raw_link.starts_with('/') {
+            format!("{}/{}", base_origin.trim_end_matches('/'), raw_link.trim_start_matches('/'))
+        } else if !raw_link.starts_with("http") {
+            format!("{}/{}", site_url.trim_end_matches('/'), raw_link.trim_start_matches('/'))
+        } else {
+            raw_link.to_string()
+        };
+
+        if seen_urls.contains(&post_url) {
+            continue;
+        }
+        seen_urls.insert(post_url.clone());
+
+        let raw_text = cap.get(2).unwrap().as_str();
+        let mut title = strip_tag_re.replace_all(raw_text, "").trim().to_string();
+        if title.is_empty() || title.len() < 2 || title.to_lowercase().contains("download") {
+            let file_part = post_url.split('?').next().unwrap_or(&post_url);
+            let filename = file_part.split('/').last().unwrap_or("Media File");
+            title = filename.replace("%20", " ").replace('_', " ");
+        }
+        title = decode_html_entities(&title);
+
+        let lower = post_url.to_lowercase();
+        let media_type = if lower.contains(".epub") || lower.contains(".pdf") || lower.contains(".cbz") || lower.contains(".cbr") {
+            "books".to_string()
+        } else if lower.contains(".mp3") || lower.contains(".m4a") || lower.contains(".flac") || lower.contains(".ogg") || lower.contains(".wav") {
+            "music".to_string()
+        } else {
+            let (s, e) = detect_season_episode(&title);
+            if s.is_some() || e.is_some() { "tv".to_string() } else { "movies".to_string() }
+        };
+
+        let (season, episode) = if media_type == "tv" {
+            detect_season_episode(&title)
+        } else {
+            (None, None)
+        };
+
+        releases.push(DiscoveredRelease {
+            title,
+            post_url,
+            thumbnail: None,
+            date: None,
+            site_domain: domain.to_string(),
+            media_type,
+            season,
+            episode,
+        });
+    }
+
     // Prioritize English Dubs for Gogoanime search / catalog feeds
     if domain.contains("gogoanime") || domain.contains("gogoanimes") || domain.contains("anitaku") {
         if !html.contains("episode_related") {
@@ -3038,47 +3165,260 @@ async fn fetch_yomi_search_catalog(
     })
 }
 
+pub async fn get_pluto_session(client: &reqwest::Client) -> Result<(String, String, String), String> {
+    if let Ok(lock) = PLUTO_SESSION_CACHE.lock() {
+        if let Some((cached_at, host, params, jwt)) = &*lock {
+            if cached_at.elapsed() < Duration::from_secs(3600) {
+                return Ok((host.clone(), params.clone(), jwt.clone()));
+            }
+        }
+    }
+
+    let boot_url = "https://boot.pluto.tv/v4/start?appName=web&appVersion=8.1.0&deviceMake=Chrome&deviceModel=web&deviceType=web&clientID=6c0aed10-be1b-11f1-9774-70a8a58f896f&clientModelNumber=1.0.0&deviceVersion=120.0.0";
+    let resp = client
+        .get(boot_url)
+        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0 Safari/537.36")
+        .send()
+        .await
+        .map_err(|e| format!("Failed to reach Pluto boot API: {}", e))?;
+
+    let text = resp.text().await.map_err(|e| format!("Failed to read Pluto boot response: {}", e))?;
+    let json: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("Failed to parse Pluto boot JSON: {}", e))?;
+
+    let jwt = json["sessionToken"].as_str().unwrap_or("").to_string();
+    let stitcher_params = json["stitcherParams"].as_str().unwrap_or("").to_string();
+    let stitcher_host = json["servers"]["stitcher"]
+        .as_str()
+        .unwrap_or("https://cfd-v4-service-channel-stitcher-use1-1.prd.pluto.tv")
+        .to_string();
+
+    if jwt.is_empty() {
+        return Err("Pluto boot response did not contain a valid sessionToken".to_string());
+    }
+
+    if let Ok(mut lock) = PLUTO_SESSION_CACHE.lock() {
+        *lock = Some((Instant::now(), stitcher_host.clone(), stitcher_params.clone(), jwt.clone()));
+    }
+
+    Ok((stitcher_host, stitcher_params, jwt))
+}
+
+pub async fn resolve_pluto_channel_hls(channel_id: &str, client: &reqwest::Client) -> Result<String, String> {
+    let (stitcher_host, stitcher_params, jwt) = get_pluto_session(client).await?;
+    let hls_url = format!(
+        "{}/v2/stitch/hls/channel/{}/master.m3u8?{}&jwt={}&masterJWTPassthrough=true",
+        stitcher_host, channel_id, stitcher_params, jwt
+    );
+    Ok(hls_url)
+}
+
 async fn crawl_pluto_tv_channels(client: &reqwest::Client) -> Result<SiteDiscoveryFeed, String> {
-    let url = "https://raw.githubusercontent.com/BuddyChewChew/pluto/main/pluto_us.m3u";
-    let resp = client.get(url).send().await.map_err(|e| format!("Failed to fetch Pluto TV playlist: {}", e))?;
-    let text = resp.text().await.map_err(|e| format!("Failed to read Pluto TV playlist: {}", e))?;
+    let url = "https://api.pluto.tv/v2/channels";
+    let resp = client
+        .get(url)
+        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0 Safari/537.36")
+        .send()
+        .await
+        .map_err(|e| format!("Failed to fetch Pluto TV channels: {}", e))?;
+
+    let text = resp.text().await.map_err(|e| format!("Failed to read Pluto TV channel list: {}", e))?;
+    let items: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("Failed to parse Pluto TV channels JSON: {}", e))?;
 
     let mut releases = Vec::new();
-    let mut current_title = String::new();
-    let mut current_logo: Option<String> = None;
-
-    let title_logo_re = Regex::new(r#"(?i)#EXTINF:-1[^>]*tvg-logo=["']([^"']+)["'][^,]*,(.+)$"#).unwrap();
-    let title_only_re = Regex::new(r#"(?i)#EXTINF:-1[^,]*,(.+)$"#).unwrap();
-
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("#EXTINF:") {
-            if let Some(c) = title_logo_re.captures(trimmed) {
-                current_logo = Some(c.get(1).unwrap().as_str().to_string());
-                current_title = c.get(2).unwrap().as_str().trim().to_string();
-            } else if let Some(c) = title_only_re.captures(trimmed) {
-                current_logo = None;
-                current_title = c.get(1).unwrap().as_str().trim().to_string();
+    if let Some(arr) = items.as_array() {
+        for ch in arr {
+            let id = ch["_id"].as_str().unwrap_or("");
+            let name = ch["name"].as_str().unwrap_or("").trim();
+            if id.is_empty() || name.is_empty() {
+                continue;
             }
-        } else if trimmed.starts_with("http") && !current_title.is_empty() {
+
+            let logo = ch["colorLogoPNG"]
+                .as_str()
+                .or_else(|| ch["images"][0]["url"].as_str())
+                .map(|s| s.to_string());
+
             releases.push(DiscoveredRelease {
-                title: current_title.clone(),
-                post_url: trimmed.to_string(),
-                thumbnail: current_logo.clone(),
+                title: name.to_string(),
+                post_url: format!("https://pluto.tv/live-tv/{}", id),
+                thumbnail: logo,
                 date: None,
                 site_domain: "pluto.tv".to_string(),
                 media_type: "tv".to_string(),
                 season: None,
                 episode: None,
             });
-            current_title.clear();
-            current_logo = None;
         }
     }
 
     Ok(SiteDiscoveryFeed {
         site_url: "https://pluto.tv".to_string(),
         site_title: "Pluto TV Live Channels".to_string(),
+        releases,
+    })
+}
+
+async fn crawl_pixeldrain_list(url: &str, client: &reqwest::Client) -> Result<SiteDiscoveryFeed, String> {
+    let list_id = url
+        .split("/l/")
+        .nth(1)
+        .and_then(|s| s.split(&['?', '#', '/'][..]).next())
+        .unwrap_or("");
+
+    if list_id.is_empty() {
+        return Err("Invalid Pixeldrain list URL".to_string());
+    }
+
+    let api_url = format!("https://pixeldrain.com/api/list/{}", list_id);
+    let resp = client
+        .get(&api_url)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to query Pixeldrain list API: {}", e))?;
+
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("Failed to read Pixeldrain list response: {}", e))?;
+
+    let json: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| format!("Failed to parse Pixeldrain list response: {}", e))?;
+
+    let list_title = json["title"].as_str().unwrap_or("Pixeldrain Album").to_string();
+    let mut releases = Vec::new();
+    if let Some(arr) = json["files"].as_array() {
+        for f in arr {
+            let fid = f["id"].as_str().unwrap_or("");
+            let name = f["name"].as_str().unwrap_or("").trim();
+            if fid.is_empty() || name.is_empty() {
+                continue;
+            }
+
+            let (clean_title, _) = clean_scraped_title(name);
+            let (season, episode) = detect_season_episode(name);
+            let post_url = format!("https://pixeldrain.com/api/file/{}", fid);
+            let media_type = if season.is_some() || episode.is_some() {
+                "tv".to_string()
+            } else {
+                detect_media_type(&clean_title, &post_url, "")
+            };
+
+            releases.push(DiscoveredRelease {
+                title: if let (Some(s), Some(e)) = (season, episode) {
+                    format!("{} - S{:02}E{:02}", clean_title, s, e)
+                } else {
+                    name.to_string()
+                },
+                post_url,
+                thumbnail: Some(format!("https://pixeldrain.com/api/file/{}/thumbnail", fid)),
+                date: None,
+                site_domain: "pixeldrain.com".to_string(),
+                media_type,
+                season,
+                episode,
+            });
+        }
+    }
+
+    Ok(SiteDiscoveryFeed {
+        site_url: url.to_string(),
+        site_title: list_title,
+        releases,
+    })
+}
+
+async fn crawl_archive_org(url: &str, client: &reqwest::Client) -> Result<SiteDiscoveryFeed, String> {
+    let re = Regex::new(r"(?i)archive\.org/(?:details|metadata|download|embed)/([^/?#]+)").unwrap();
+    let identifier = if let Some(cap) = re.captures(url) {
+        cap[1].to_string()
+    } else {
+        let path = reqwest::Url::parse(url).ok().and_then(|u| {
+            u.path_segments().and_then(|mut s| s.next_back().map(|seg| seg.to_string()))
+        }).unwrap_or_default();
+        if path.is_empty() {
+            return Err("Could not extract Archive.org item identifier".to_string());
+        }
+        path
+    };
+
+    let meta_url = format!("https://archive.org/metadata/{}", identifier);
+    info!(target: "stream", "Fetching Archive.org metadata from: {}", meta_url);
+
+    let resp = client
+        .get(&meta_url)
+        .header("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36")
+        .send()
+        .await
+        .map_err(|e| format!("Archive.org API request failed: {}", e))?;
+
+    let text = resp.text().await.map_err(|e| format!("Failed to read Archive.org response: {}", e))?;
+    let json: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("Archive.org returned invalid JSON: {}", e))?;
+
+    let meta = &json["metadata"];
+    let raw_title = meta["title"].as_str().unwrap_or(&identifier);
+    let collection_title = format!("Archive.org: {}", raw_title);
+    let poster = format!("https://archive.org/services/img/{}", identifier);
+
+    let mut releases = Vec::new();
+
+    if let Some(files) = json["files"].as_array() {
+        for file in files {
+            let name = file["name"].as_str().unwrap_or("");
+            if name.is_empty() || name.starts_with('_') || name.ends_with(".xml") || name.ends_with(".sqlite") || name.ends_with(".torrent") {
+                continue;
+            }
+
+            let lower = name.to_lowercase();
+            let is_video = lower.ends_with(".mp4") || lower.ends_with(".mkv") || lower.ends_with(".webm") || lower.ends_with(".avi") || lower.ends_with(".mov") || lower.ends_with(".flv") || lower.ends_with(".ts") || lower.ends_with(".m4v");
+            let is_audio = lower.ends_with(".mp3") || lower.ends_with(".m4a") || lower.ends_with(".flac") || lower.ends_with(".ogg") || lower.ends_with(".wav") || lower.ends_with(".opus");
+            let is_book = lower.ends_with(".epub") || lower.ends_with(".pdf") || lower.ends_with(".cbz") || lower.ends_with(".cbr");
+
+            if !is_video && !is_audio && !is_book {
+                continue;
+            }
+
+            let media_type = if is_book {
+                "books".to_string()
+            } else if is_audio {
+                "music".to_string()
+            } else {
+                let (s, e) = detect_season_episode(name);
+                if s.is_some() || e.is_some() { "tv".to_string() } else { "movies".to_string() }
+            };
+
+            let (season, episode) = if media_type == "tv" {
+                detect_season_episode(name)
+            } else {
+                (None, None)
+            };
+
+            let item_title = file["title"].as_str().map(|t| t.to_string()).unwrap_or_else(|| {
+                let clean = name.rsplit_once('.').map(|(n, _)| n).unwrap_or(name);
+                clean.replace('_', " ").replace("%20", " ")
+            });
+
+            let mut dl_url = reqwest::Url::parse("https://archive.org").unwrap();
+            if let Ok(mut segs) = dl_url.path_segments_mut() {
+                segs.push("download").push(&identifier).push(name);
+            }
+            let post_url = dl_url.to_string();
+
+            releases.push(DiscoveredRelease {
+                title: item_title,
+                post_url,
+                thumbnail: Some(poster.clone()),
+                date: file["mtime"].as_str().map(|d| d.to_string()),
+                site_domain: "archive.org".to_string(),
+                media_type,
+                season,
+                episode,
+            });
+        }
+    }
+
+    Ok(SiteDiscoveryFeed {
+        site_url: format!("https://archive.org/details/{}", identifier),
+        site_title: collection_title,
         releases,
     })
 }
@@ -3186,6 +3526,16 @@ pub async fn crawl_website_releases(url: String) -> Result<SiteDiscoveryFeed, St
     // 0d. Tubi TV Live Channels Discovery
     if host.contains("tubitv") || host.contains("tubi.tv") || host.contains("tubi") || trimmed.contains("tubi") {
         return crawl_tubi_tv_channels(&client).await;
+    }
+
+    // 0e. Pixeldrain List / Album Deep Crawler
+    if host.contains("pixeldrain.com") && trimmed.contains("/l/") {
+        return crawl_pixeldrain_list(&trimmed, &client).await;
+    }
+
+    // 0f. Archive.org Collection & Details Crawler
+    if host.contains("archive.org") {
+        return crawl_archive_org(&trimmed, &client).await;
     }
 
     // 1. Moviebite Dedicated Discovery

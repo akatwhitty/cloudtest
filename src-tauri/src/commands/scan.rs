@@ -1,8 +1,6 @@
 use serde::{Deserialize, Serialize};
 use crate::process_ext::tokio_command;
-use std::path::PathBuf;
 use tauri::{AppHandle, Emitter};
-use tauri::Manager;
 use regex::Regex;
 use std::sync::OnceLock;
 
@@ -36,14 +34,7 @@ pub struct ParsedTitle {
     pub is_episode: bool,
 }
 
-fn rclone_binary(app: &AppHandle) -> PathBuf {
-    let resource_dir = app
-        .path()
-        .resource_dir()
-        .unwrap_or_else(|_| PathBuf::from("."));
-    let sidecar = resource_dir.join("rclone");
-    if sidecar.exists() { sidecar } else { PathBuf::from("rclone") }
-}
+use crate::commands::player::rclone_binary;
 
 /// Recursively list all files in a remote path using rclone lsjson --recursive
 /// Returns only files (not directories) that look like media
@@ -58,13 +49,24 @@ pub async fn scan_library_files(
 ) -> Result<LibraryScanResult, String> {
     let rclone = rclone_binary(&app);
     let started = std::time::Instant::now();
-    crate::log_info!(&app, "scan", "listing {} (rclone: {})", remote_path, rclone.display());
+    let target_remote = if !remote_path.contains(':')
+        && !remote_path.starts_with('/')
+        && !remote_path.starts_with('.')
+        && !remote_path.starts_with('\\')
+    {
+        format!("{}:", remote_path.trim())
+    } else {
+        remote_path.clone()
+    };
+
+    crate::log_info!(&app, "scan", "listing {} (rclone: {})", target_remote, rclone.display());
 
     // Emit progress event
     let _ = app.emit("scan-progress", serde_json::json!({
         "libraryId": library_id,
         "stage": "listing",
-        "message": format!("Listing files in {}...", remote_path)
+        "remote": target_remote,
+        "message": format!("Listing files in {}...", target_remote)
     }));
 
     let rclone_settings = crate::commands::store::get_rclone_settings_sync(&app);
@@ -75,8 +77,8 @@ pub async fn scan_library_files(
     // the async runtime so other commands stay responsive.
     let mut cmd = tokio_command(&rclone);
     cmd.arg("lsjson");
-    if !config_path.is_empty() && std::path::Path::new(&config_path).exists() {
-        cmd.args(["--config", &config_path]);
+    if let Some(cfg) = crate::commands::rclone_sync::resolve_config_arg(&config_path) {
+        cmd.args(["--config", &cfg]);
     }
     cmd.args([
         "--recursive",
@@ -86,7 +88,7 @@ pub async fn scan_library_files(
         &tps_limit_str,
         "--tpslimit-burst",
         &tps_burst_str,
-        &remote_path,
+        &target_remote,
     ]);
     let output = cmd
         .output()
@@ -97,7 +99,7 @@ pub async fn scan_library_files(
         let stderr = String::from_utf8_lossy(&output.stderr);
         crate::log_error!(
             &app, "scan", "rclone lsjson failed for {} (exit {:?}): {}",
-            remote_path, output.status.code(), stderr.trim()
+            target_remote, output.status.code(), stderr.trim()
         );
         return Err(format!("rclone error: {}", stderr));
     }
@@ -105,7 +107,7 @@ pub async fn scan_library_files(
     let stdout = String::from_utf8_lossy(&output.stdout);
     crate::log_info!(
         &app, "scan", "listed {} in {:.1}s ({} bytes of json)",
-        remote_path, started.elapsed().as_secs_f32(), stdout.len()
+        target_remote, started.elapsed().as_secs_f32(), stdout.len()
     );
 
     #[derive(Deserialize)]
@@ -165,7 +167,7 @@ pub async fn scan_library_files(
 
         if !is_media { continue; }
 
-        let full_path = format!("{}/{}", remote_path.trim_end_matches('/'), item.path);
+        let full_path = format!("{}/{}", target_remote.trim_end_matches('/'), item.path);
         found_paths.insert(full_path.clone());
 
         if !known_set.contains(&full_path) {
@@ -180,10 +182,10 @@ pub async fn scan_library_files(
     }
 
     // Find removed files (only among files in known_set that belong to the remote_path being scanned)
-    let prefix = format!("{}/", remote_path.trim_end_matches('/'));
+    let prefix = format!("{}/", target_remote.trim_end_matches('/'));
     let removed_paths: Vec<String> = known_set
         .iter()
-        .filter(|p| (p.starts_with(&prefix) || *p == &remote_path) && !found_paths.contains(*p))
+        .filter(|p| (p.starts_with(&prefix) || *p == &target_remote || *p == &remote_path) && !found_paths.contains(*p))
         .cloned()
         .collect();
 
@@ -191,7 +193,7 @@ pub async fn scan_library_files(
 
     crate::log_info!(
         &app, "scan", "{}: {} files found, {} new, {} removed",
-        remote_path, total_found, new_files.len(), removed_paths.len()
+        target_remote, total_found, new_files.len(), removed_paths.len()
     );
 
     let _ = app.emit("scan-progress", serde_json::json!({

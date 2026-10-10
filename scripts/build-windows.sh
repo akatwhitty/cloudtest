@@ -11,10 +11,16 @@ echo "==> Building RcloneFlix for Windows (x86_64-pc-windows-gnu)..."
 # Use safe job concurrency to protect against system memory pressure
 JOBS=${CARGO_BUILD_JOBS:-4}
 
+CONFIG_ARGS=("-c" "src-tauri/tauri.windows.conf.json")
+if [ -f "dist/index.html" ]; then
+  echo "==> Existing dist/ detected, reusing built frontend..."
+  CONFIG_ARGS+=("-c" '{"build":{"beforeBuildCommand":""}}')
+fi
+
 npx tauri build \
   --target x86_64-pc-windows-gnu \
   --bundles nsis \
-  -c src-tauri/tauri.windows.conf.json \
+  "${CONFIG_ARGS[@]}" \
   -- --jobs "$JOBS"
 
 VERSION=$(node -p "require('./package.json').version")

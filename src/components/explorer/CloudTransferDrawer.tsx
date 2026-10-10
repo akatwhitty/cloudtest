@@ -48,10 +48,16 @@ export function CloudTransferDrawer({ isOpen, onClose }: Props) {
 
   // Fetch logs for the selected job
   const fetchLogs = useCallback(
-    async (slug: string) => {
+    async (job: CloudTransferJob) => {
       setLoadingLogs(true);
       try {
-        const out = await getKaggleTransferOutput(slug);
+        if (job.provider === "github_actions") {
+          setLogsText(
+            `=== GitHub Actions Cloud Worker Runner ===\nJob ID: ${job.id}\nOperation: ${job.operation.toUpperCase()}\nStatus: ${job.status.toUpperCase()}\nCreated: ${new Date(job.createdAt).toLocaleString()}\n\nLive step-by-step logs, runner output, and status are streaming directly on GitHub Actions:\n${job.kernelUrl}\n\nTip: Click the "GitHub Actions" link button below to open your runner dashboard.`
+          );
+          return;
+        }
+        const out = await getKaggleTransferOutput(job.kernelSlug);
         setLogsText(out || "No stdout output recorded yet. Execution may still be queuing or preparing environment.");
       } catch (err: any) {
         setLogsText(`Error fetching Kaggle logs: ${err?.message || String(err)}`);
@@ -65,7 +71,7 @@ export function CloudTransferDrawer({ isOpen, onClose }: Props) {
   // When selectedJobForLogs changes, fetch logs
   useEffect(() => {
     if (selectedJobForLogs) {
-      fetchLogs(selectedJobForLogs.kernelSlug);
+      fetchLogs(selectedJobForLogs);
     } else {
       setLogsText("");
     }
@@ -75,9 +81,10 @@ export function CloudTransferDrawer({ isOpen, onClose }: Props) {
   useEffect(() => {
     if (!selectedJobForLogs || !autoRefreshLogs) return;
     if (selectedJobForLogs.status !== "running" && selectedJobForLogs.status !== "queued") return;
+    if (selectedJobForLogs.provider === "github_actions") return;
 
     const interval = setInterval(() => {
-      fetchLogs(selectedJobForLogs.kernelSlug);
+      fetchLogs(selectedJobForLogs);
     }, 6000);
 
     return () => clearInterval(interval);
@@ -182,6 +189,15 @@ export function CloudTransferDrawer({ isOpen, onClose }: Props) {
                         >
                           {job.operation}
                         </span>
+                        {job.provider === "github_actions" ? (
+                          <span className="px-1.5 py-0.5 rounded font-mono text-[9px] bg-purple-500/15 text-purple-400 border border-purple-500/30 font-semibold">
+                            GHA
+                          </span>
+                        ) : (
+                          <span className="px-1.5 py-0.5 rounded font-mono text-[9px] bg-teal/15 text-teal border border-teal/30 font-semibold">
+                            Kaggle
+                          </span>
+                        )}
                         {job.dryRun && (
                           <span className="px-1.5 py-0.5 rounded font-mono text-[10px] bg-amber-500/15 text-amber-400 border border-amber-500/30">
                             DRY RUN
@@ -264,7 +280,7 @@ export function CloudTransferDrawer({ isOpen, onClose }: Props) {
                           className="px-2.5 py-1 rounded-lg bg-surface hover:bg-surface/80 border border-border/60 text-subtle hover:text-bright flex items-center gap-1.5 font-mono text-[11px] transition-all"
                         >
                           <ExternalLink size={12} />
-                          <span>Kaggle Notebook</span>
+                          <span>{job.provider === "github_actions" ? "GitHub Actions" : "Kaggle Notebook"}</span>
                         </a>
                       )}
                     </div>
@@ -297,14 +313,16 @@ export function CloudTransferDrawer({ isOpen, onClose }: Props) {
               <div className="px-5 py-3.5 bg-[#161b22] border-b border-border/60 flex items-center justify-between">
                 <div className="flex items-center gap-2.5 font-mono text-xs">
                   <Terminal size={15} className="text-accent" />
-                  <span className="text-bright font-bold">Kaggle Execution Log:</span>
+                  <span className="text-bright font-bold">
+                    {selectedJobForLogs.provider === "github_actions" ? "GitHub Actions Log:" : "Kaggle Execution Log:"}
+                  </span>
                   <span className="text-subtle truncate max-w-xs">{selectedJobForLogs.title}</span>
                 </div>
 
                 <div className="flex items-center gap-3">
                   <button
                     type="button"
-                    onClick={() => fetchLogs(selectedJobForLogs.kernelSlug)}
+                    onClick={() => fetchLogs(selectedJobForLogs)}
                     disabled={loadingLogs}
                     className="p-1.5 rounded-lg text-subtle hover:text-bright hover:bg-[#21262d] transition-all flex items-center gap-1.5 font-mono text-[11px]"
                     title="Refresh logs now"

@@ -1,8 +1,10 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import { AUDIO_EXTENSIONS } from "../lib/mediaTypes";
+import { type MediaSourceVersion, mergeItemVersions } from "../lib/multiVersion";
 
 export { AUDIO_EXTENSIONS };
+export type { MediaSourceVersion };
 export type LibraryType = "movies" | "tv" | "music" | "audiobooks" | "books" | "adult" | "photos";
 
 // ─── Photo Vault ─────────────────────────────────────────────────────────────
@@ -137,6 +139,9 @@ export type MediaItem = {
   streamUrl?: string;
   inLibrary?: boolean;
   matchedLibraryId?: string;
+  dropmbExpiresAt?: number;
+  // Multi-version Plex-style duplicate grouping
+  versions?: MediaSourceVersion[];
 };
 
 // ─── TV Show grouping ─────────────────────────────────────────────────────────
@@ -253,13 +258,30 @@ export type AppConfig = {
   artworkRemoteMirrorEnabled: boolean; // mirror covers to remote
   photoSettings: PhotoSettings;
   issuedPasses: IssuedPass[];
-  traktSettings: TraktSettings;
+  simklSettings: SimklSettings;
+  traktSettings: SimklSettings;
   kaggleUsername: string;
   kaggleKey: string;
   iptvConfig: IptvConfig;
   easynewsConfig: EasynewsConfig;
   debridConfig: DebridConfig;
   rcloneSettings: RcloneSettings;
+  streamtapeConfig: StreamtapeConfig;
+  telegramConfig: TelegramConfig;
+  storytellerConfig?: {
+    serverUrl: string;
+    apiKey?: string;
+    autoSync?: boolean;
+  };
+  ghaConfig?: GhaConfig;
+};
+
+export type GhaConfig = {
+  enabled: boolean;
+  token: string;
+  owner: string;
+  repo: string;
+  workflowFile?: string;
 };
 
 export type RcloneSettings = {
@@ -295,6 +317,38 @@ export type DebridConfig = {
   offcloudApiKey: string;
 };
 
+export type StreamtapeConfig = {
+  enabled: boolean;
+  apiLogin: string;
+  apiKey: string;
+  autoOffload: boolean;
+  autoOffloadLibraries: string[];
+};
+
+export const defaultStreamtapeConfig: StreamtapeConfig = {
+  enabled: false,
+  apiLogin: "",
+  apiKey: "",
+  autoOffload: false,
+  autoOffloadLibraries: [],
+};
+
+export type TelegramConfig = {
+  enabled: boolean;
+  botToken: string;
+  chatId: string;
+  apiId?: string;
+  apiHash?: string;
+};
+
+export const defaultTelegramConfig: TelegramConfig = {
+  enabled: false,
+  botToken: "",
+  chatId: "",
+  apiId: "",
+  apiHash: "",
+};
+
 export type IptvConfig = {
   provider: "apollo" | "generic" | "xtream";
   username?: string;
@@ -307,7 +361,7 @@ export type IptvConfig = {
   favoriteChannels: string[];
 };
 
-export type TraktSettings = {
+export type SimklSettings = {
   enabled: boolean;
   clientId: string;
   clientSecret?: string;
@@ -320,6 +374,8 @@ export type TraktSettings = {
   trendingShows?: MediaItem[];
   anticipatedShows?: MediaItem[];
 };
+
+export type TraktSettings = SimklSettings;
 
 export type PhotoSettings = {
   configured: boolean;
@@ -371,7 +427,15 @@ type AppStore = AppConfig & {
   setLocalStorageCapMb: (mb: number) => void;
   setArtworkRemoteMirrorEnabled: (enabled: boolean) => void;
   setPhotoSettings: (settings: PhotoSettings) => void;
-  setTraktSettings: (settings: Partial<TraktSettings>) => void;
+  setSimklSettings: (settings: Partial<SimklSettings>) => void;
+  setSimklDiscoveryData: (data: {
+    trendingMovies?: MediaItem[];
+    anticipatedMovies?: MediaItem[];
+    trendingShows?: MediaItem[];
+    anticipatedShows?: MediaItem[];
+    lastDiscoveryFetchAt?: number;
+  }) => void;
+  setTraktSettings: (settings: Partial<SimklSettings>) => void;
   setTraktDiscoveryData: (data: {
     trendingMovies?: MediaItem[];
     anticipatedMovies?: MediaItem[];
@@ -382,6 +446,9 @@ type AppStore = AppConfig & {
   setEasynewsConfig: (updates: Partial<EasynewsConfig>) => void;
   setDebridConfig: (updates: Partial<DebridConfig>) => void;
   setRcloneSettings: (updates: Partial<RcloneSettings>) => void;
+  setStreamtapeConfig: (updates: Partial<StreamtapeConfig>) => void;
+  setTelegramConfig: (updates: Partial<TelegramConfig>) => void;
+  setStorytellerConfig: (updates: Partial<{ serverUrl: string; apiKey?: string; autoSync?: boolean }>) => void;
   resetConfig: () => void;
   importConfig: (config: Partial<AppConfig> & {
     mediaItems?: Record<string, MediaItem>;
@@ -413,6 +480,8 @@ type AppStore = AppConfig & {
   updateWatchProgress: (progress: WatchProgress) => void;
   markCompleted: (itemId: string) => void;
   clearProgress: (itemId: string) => void;
+  toggleWatchCompleted: (itemId: string, completed?: boolean) => boolean;
+  markMultipleCompleted: (itemIds: string[], completed: boolean) => void;
 
   // Playlists
   createPlaylist: (
@@ -450,6 +519,9 @@ type AppStore = AppConfig & {
   setKaggleUsername: (username: string) => void;
   setKaggleKey: (key: string) => void;
 
+  // Cloud Worker Rotation (GitHub Actions Fallback)
+  setGhaConfig: (config: Partial<GhaConfig>) => void;
+
   // IPTV & Live TV
   setIptvConfig: (config: Partial<IptvConfig>) => void;
   toggleIptvFavorite: (channelId: string) => void;
@@ -483,6 +555,17 @@ const defaultConfig: AppConfig = {
     isEncrypted: false,
   },
   issuedPasses: [],
+  simklSettings: {
+    enabled: false,
+    clientId: "",
+    scrobbleEnabled: false,
+    discoveryShelvesEnabled: true,
+    lastDiscoveryFetchAt: 0,
+    trendingMovies: [],
+    anticipatedMovies: [],
+    trendingShows: [],
+    anticipatedShows: [],
+  },
   traktSettings: {
     enabled: false,
     clientId: "",
@@ -515,6 +598,20 @@ const defaultConfig: AppConfig = {
     offcloudApiKey: "",
   },
   rcloneSettings: defaultRcloneSettings,
+  streamtapeConfig: defaultStreamtapeConfig,
+  telegramConfig: defaultTelegramConfig,
+  storytellerConfig: {
+    serverUrl: "",
+    apiKey: "",
+    autoSync: false,
+  },
+  ghaConfig: {
+    enabled: false,
+    token: "",
+    owner: "",
+    repo: "",
+    workflowFile: "cloud_worker.yml",
+  },
 };
 
 const defaultIptvConfig: IptvConfig = {
@@ -531,7 +628,7 @@ const defaultIptvConfig: IptvConfig = {
 
 export const useAppStore = create<AppStore>()(
   persist(
-    (set) => ({
+    (set, get) => ({
       ...defaultConfig,
       mediaItems: {},
       watchProgress: {},
@@ -624,16 +721,58 @@ export const useAppStore = create<AppStore>()(
       setLocalStorageCapMb: (localStorageCapMb) => set({ localStorageCapMb }),
       setArtworkRemoteMirrorEnabled: (artworkRemoteMirrorEnabled) => set({ artworkRemoteMirrorEnabled }),
       setPhotoSettings: (photoSettings) => set({ photoSettings }),
+      setSimklSettings: (updates) =>
+        set((s) => {
+          const merged = { ...(s.simklSettings || s.traktSettings), ...updates };
+          return { simklSettings: merged, traktSettings: merged };
+        }),
+      setSimklDiscoveryData: (data) =>
+        set((s) => {
+          const merged = { ...(s.simklSettings || s.traktSettings), ...data };
+          return { simklSettings: merged, traktSettings: merged };
+        }),
       setTraktSettings: (updates) =>
-        set((s) => ({ traktSettings: { ...s.traktSettings, ...updates } })),
+        set((s) => {
+          const merged = { ...(s.simklSettings || s.traktSettings), ...updates };
+          return { simklSettings: merged, traktSettings: merged };
+        }),
       setTraktDiscoveryData: (data) =>
-        set((s) => ({ traktSettings: { ...s.traktSettings, ...data } })),
+        set((s) => {
+          const merged = { ...(s.simklSettings || s.traktSettings), ...data };
+          return { simklSettings: merged, traktSettings: merged };
+        }),
       setEasynewsConfig: (updates) =>
         set((s) => ({ easynewsConfig: { ...s.easynewsConfig, ...updates } })),
       setDebridConfig: (updates) =>
         set((s) => ({ debridConfig: { ...s.debridConfig, ...updates } })),
       setRcloneSettings: (updates) =>
         set((s) => ({ rcloneSettings: { ...(s.rcloneSettings || defaultRcloneSettings), ...updates } })),
+      setStreamtapeConfig: (updates) =>
+        set((s) => ({ streamtapeConfig: { ...(s.streamtapeConfig || defaultStreamtapeConfig), ...updates } })),
+      setTelegramConfig: (updates) =>
+        set((s) => ({ telegramConfig: { ...(s.telegramConfig || defaultTelegramConfig), ...updates } })),
+      setStorytellerConfig: (updates) =>
+        set((s) => ({
+          storytellerConfig: {
+            serverUrl: "",
+            apiKey: "",
+            autoSync: false,
+            ...(s.storytellerConfig || {}),
+            ...updates,
+          },
+        })),
+      setGhaConfig: (updates) =>
+        set((s) => ({
+          ghaConfig: {
+            enabled: false,
+            token: "",
+            owner: "",
+            repo: "",
+            workflowFile: "cloud_worker.yml",
+            ...(s.ghaConfig || {}),
+            ...updates,
+          },
+        })),
       resetConfig: () => set({
         ...defaultConfig,
         mediaItems: {},
@@ -807,10 +946,29 @@ export const useAppStore = create<AppStore>()(
               }
             }
           }
+          const now = Date.now();
           for (const id of matchingIds) {
-            if (next[id]) {
-              next[id] = { ...next[id], completed: true };
-            }
+            const it = s.mediaItems[id] || item;
+            const dur =
+              next[id]?.duration && next[id].duration > 0
+                ? next[id].duration
+                : it?.duration && it.duration > 0
+                ? it.duration
+                : 100;
+            next[id] = {
+              ...(next[id] || { itemId: id }),
+              itemId: id,
+              position: dur,
+              duration: dur,
+              percentage: 1.0,
+              completed: true,
+              lastWatchedAt: now,
+            };
+          }
+          if (item) {
+            import("../lib/simkl")
+              .then(({ simklScrobble }) => simklScrobble("stop", item, 100))
+              .catch(() => {});
           }
           return { watchProgress: next };
         }),
@@ -829,6 +987,58 @@ export const useAppStore = create<AppStore>()(
           }
           for (const id of matchingIds) {
             delete next[id];
+          }
+          return { watchProgress: next };
+        }),
+      toggleWatchCompleted: (itemId, forceCompleted) => {
+        const s = get();
+        const existing = s.watchProgress[itemId];
+        const isCurrentlyCompleted = !!(existing?.completed || (existing?.duration && existing.position / existing.duration >= 0.9));
+        const targetCompleted = typeof forceCompleted === "boolean" ? forceCompleted : !isCurrentlyCompleted;
+        if (targetCompleted) {
+          s.markCompleted(itemId);
+        } else {
+          s.clearProgress(itemId);
+        }
+        return targetCompleted;
+      },
+      markMultipleCompleted: (itemIds, completed) =>
+        set((s) => {
+          const next = { ...s.watchProgress };
+          const now = Date.now();
+          for (const itemId of itemIds) {
+            const item = s.mediaItems[itemId];
+            const key = item ? getMediaItemDeduplicationKey(item) : null;
+            const matchingIds = [itemId];
+            if (key) {
+              for (const other of Object.values(s.mediaItems)) {
+                if (other.id !== itemId && getMediaItemDeduplicationKey(other) === key) {
+                  matchingIds.push(other.id);
+                }
+              }
+            }
+            for (const id of matchingIds) {
+              if (completed) {
+                const it = s.mediaItems[id] || item;
+                const dur =
+                  next[id]?.duration && next[id].duration > 0
+                    ? next[id].duration
+                    : it?.duration && it.duration > 0
+                    ? it.duration
+                    : 100;
+                next[id] = {
+                  ...(next[id] || { itemId: id }),
+                  itemId: id,
+                  position: dur,
+                  duration: dur,
+                  percentage: 1.0,
+                  completed: true,
+                  lastWatchedAt: now,
+                };
+              } else {
+                delete next[id];
+              }
+            }
           }
           return { watchProgress: next };
         }),
@@ -1034,6 +1244,7 @@ export const useAppStore = create<AppStore>()(
           watchProgress: _progress,
           playlists: _playlists,
           favorites: _favorites,
+          audioState: _audioState,
           ...rest
         } = s;
         // Cast: persist() types partialize as returning the full state, but
@@ -1153,9 +1364,11 @@ export function getMediaItemDeduplicationKey(item: MediaItem): string {
  * any richer metadata present in `secondary`.
  */
 export function mergeMediaItems(preferred: MediaItem, secondary: MediaItem): MediaItem {
+  const mergedVersions = mergeItemVersions(preferred, secondary).versions;
   return {
     ...secondary,
     ...preferred,
+    versions: mergedVersions,
     posterUrl: preferred.posterUrl || secondary.posterUrl,
     backdropUrl: preferred.backdropUrl || secondary.backdropUrl,
     thumbUrl: preferred.thumbUrl || secondary.thumbUrl,

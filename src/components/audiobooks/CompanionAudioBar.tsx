@@ -44,6 +44,7 @@ type Props = {
   alignment: WhispersyncAlignment | null;
   onReScanAlignment?: () => void;
   isScanningAlignment?: boolean;
+  onOpenKaggleAlign?: () => void;
 };
 
 const SPEED_OPTIONS = [0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
@@ -71,6 +72,7 @@ export function CompanionAudioBar({
   alignment,
   onReScanAlignment,
   isScanningAlignment = false,
+  onOpenKaggleAlign,
 }: Props) {
   const { rcloneConfigPath, libraries, updateWatchProgress, watchProgress } = useAppStore();
 
@@ -361,6 +363,7 @@ export function CompanionAudioBar({
           onReScanAlignment?.();
         }}
         isScanning={isScanningAlignment}
+        onOpenKaggleAlign={onOpenKaggleAlign}
         onJumpToChapter={(ch) => {
           if (audioRef.current) {
             audioRef.current.currentTime = ch.audioStartSec;

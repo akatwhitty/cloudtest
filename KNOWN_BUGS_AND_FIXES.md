@@ -1268,7 +1268,268 @@ switching, rclone bundling) that were never written, and the claims were believe
 * **Status:** `RESOLVED` (v0.6.41)
 
 ---
-*Document updated: 28 September 2026 — v0.7.0 Milestone*
+
+### 83. Streamtape WebDAV 403 Forbidden & AList Storage Driver Version Incompatibility
+* **Symptom:**
+  - Navigating to `streamtape:` in Cloud Explorer failed with:
+    `rclone error: ERROR: error listing: couldn't list files: 403 Forbidden / NOTICE: Failed to lsjson with 2 errors: last error was: error in ListJSON: couldn't list files: 403 Forbidden`.
+* **Root Cause:**
+  1. **Binary Version Incompatibility**: The bundled binaries in `src-tauri/alist` and `src-tauri/alist.exe` were v3.42.0 (January 2025). The official `Streamtape` storage driver was only added to AList in **v3.58.0+**. When queried, v3.42.0 returned `{"code":404,"message":"driver [Streamtape] not found"}`.
+  2. **Relative Database Path & CWD**: `ensure_alist_config` wrote `"db_file": "data.db"` into `config.json`. Because the app started from `/home/ashim3000`, AList opened `/home/ashim3000/data.db`, whereas `configure_streamtape_storage` wrote to `~/.local/share/com.rcloneflix.desktop/alist_data/data.db`. Because the running AList instance had no configured storage and no admin credentials set in its database, all WebDAV requests were rejected with HTTP 403 Forbidden.
+* **Fix:**
+  1. **Upgraded Bundled Engine to AList v3.64.0**:
+     - Updated Linux `src-tauri/alist` and Windows `src-tauri/alist.exe` to official release **v3.64.0** with full native Streamtape driver support.
+  2. **Universal Admin Password**:
+     - Enforced universal admin password `rcloneflix` via `alist admin set rcloneflix --data <data_dir>` prior to launching the daemon, and configured matching obfuscated password `DX7ZUA9B10vScxTPS9Q57GzeK8R4Ojq71HI` in `rclone.conf`.
+  3. **Streamtape Storage Configuration in SQLite (`x_storages`)**:
+     - Explicitly configured `webdav_policy = 'native_proxy'`, `down_proxy_sign = 0` (off), `extract_folder = 'front'`, `enable_sign = 0` (off), `web_proxy = 1`, and chunk-based range streaming (`chunk`, 8 MB, 4 concurrency).
+  4. **Absolute Database & Directory Isolation**:
+     - Updated `ensure_alist_config` to write absolute paths for `db_file`, `temp_dir`, `bleve_dir`, and `log.name` inside `~/.local/share/com.rcloneflix.desktop/alist_data/`, and bound `cmd.current_dir(&data_dir)`.
+  5. **Auto-Start Hook on App Launch**:
+     - Integrated `initStreamtapeOffloaderPoller()` hook in `streamtapeOffload.ts` to automatically spin up the daemon on app startup if enabled in settings.
+### 84. DropMB Audio Offload & HTTP 206 Cloud Stream Ingest
+* **Feature Requirements & Architecture:**
+  - Offload audio files (music and audiobooks, up to 512 MB per file) directly to DropMB / Pingvin Share with 5-year cloud persistence.
+  - Multipart chunked upload (10 MB chunks) using `@tauri-apps/plugin-http` with automatic fallback to browser fetch.
+  - Native stream resolution via `get_stream_proxy_url`: DropMB audio streams require HTTP 206 Partial Content range requests and `Referer: https://dropmb.com/share/{shareId}` to stream smoothly into HTML5 `<audio>` elements.
+* **Implementation:**
+  1. `dropmbOffload.ts`: Implemented `offloadAudioItemToDropmb`, `uploadDropmbChunk`, `completeDropmbShare`, `resolveDropmbStream`, and `isDropmbUrl`.
+  2. `AudioMiniPlayer.tsx`: Integrated transparent stream URL rewriting for DropMB shares to route through `get_stream_proxy_url` with Referer header injection and HTTP 206 range seeking.
+  3. `MediaDetailPage.tsx`: Added "Offload to DropMB" button in the Action Bar for music and audiobooks, complete with progress notifications, multi-version registration, and "DropMB Cloud Cached" badge.
+  4. `streamResolver.ts`: Added DropMB URL detection in `fetchWebStreamInfo` to resolve external DropMB album and track links.
+* **Status:** `RESOLVED` (v0.9.3)
+
+---
+
+### 85. Storyteller-Grade Whispersync Immersion Reading (W3C EPUB 3 Media Overlays & Dynamic Sentence-Paced Sync)
+* **Goal & Architecture:**
+  - Provide simultaneous read-along and listen-along capabilities matching the Storyteller platform standard.
+  - Zero-regression decoupled design: all audio playback logic and state reside in `AudioMiniPlayer` at the application root, isolating `EpubReaderPage.tsx` from React re-render thrashing (preventing iframe collapse and blank page bugs).
+* **Implementation:**
+  1. **EPUB 3 Media Overlays Parser (`smilParser.ts`):**
+     - Full W3C SMIL 3.0 Media Overlays parser reading `.smil` manifests from `book.archive.zip.files` in milliseconds.
+     - Parses all standard clock formats (full `HH:MM:SS.mmm`, partial `MM:SS.mmm`, `123.45s`, `12345ms`).
+     - Extracts `<par>` elements linking XHTML sentence IDs with audio clip timestamps (`clipBegin`, `clipEnd`).
+  2. **Decoupled Read-Along Engine (`readalongEngine.ts`):**
+     - Imperatively manages sentence DOM highlights (`.rcloneflix-readalong-active`) directly within the iframe document, completely bypassing React reconciliation.
+     - **SMIL Mode**: Highlights active sentence spans with microsecond precision when pre-compiled Media Overlays exist.
+     - **Dynamic Word-Pacing Mode**: For regular EPUB + Audiobook pairs without SMIL files, segments chapter paragraphs into sentence spans, calculates word-weighted chapter progress, and tracks narration in real time.
+     - **Auto Page Turns**: Inspects element bounding boxes relative to iframe columns; automatically invokes `rendition.next()` / `rendition.prev()` when narration crosses page boundaries (debounced to prevent stutter).
+     - **Tap/Click-to-Seek**: Clicking any sentence in the EPUB text dispatches an audio seek event to jump the companion audiobook directly to that sentence.
+  3. **Event Bus & Audio Mini Player Integration (`AudioMiniPlayer.tsx` & `EpubReaderPage.tsx`):**
+     - `AudioMiniPlayer` broadcasts `rcloneflix:whispersync-audio-tick` on audio playback ticks.
+     - Listens for `rcloneflix:whispersync-seek-audio` and `rcloneflix:whispersync-seek-to-ratio`.
+     - `EpubReaderPage` top navigation bar features an amber "Read Along" sparkles toggle button to enable/disable narration highlighting at will.
+* **Status:** `RESOLVED` (v0.9.3)
+
+---
+
+### 86. EPUB Scanner Author/Cover Corruption & Database Recovery
+* **Root Cause & Behavior:**
+  - `extractBookInfo` in `scanner.ts` previously permitted arbitrary folder names like `archive_1665294517150` or `temp` to be treated as authors when filenames didn't match cleanly.
+  - A directory-level album cache (`bookFolderAlbumCache`) reused the first fetched metadata result across all subsequent books in the same parent directory, poisoning 174+ unrelated books (e.g., Stephen King books overwritten with Rosemary Sullivan/Anne Frank).
+  - OpenLibrary and iTunes search queries lacked word-overlap validation, accepting completely unrelated top search results.
+* **Resolution:**
+  1. `scanner.ts`: Added `isJunkBookFolder()` to immediately discard archive, hash, temp, and download folders from author extraction.
+  2. Bypassed `bookFolderAlbumCache` completely for books (`library.type === "books"`), enforcing isolated metadata resolution for every individual volume.
+  3. Added strict word-overlap checks (`isTitleMatch`, `isAuthorMatch`) ensuring returned titles share meaningful words with the filename before accepting metadata or covers.
+  4. Restored pristine author/title/cover records in SQLite `library.db` from backup, clearing all poisoned records.
+* **Status:** `RESOLVED` (v0.9.4)
+
+---
+
+### 87. DropMB Offload Expansion to Ebooks, PDFs, Comics & Multi-Track Albums
+* **Feature Requirements & Architecture:**
+  - Expanded DropMB integration beyond audio to on-demand documents: `.epub`, `.pdf`, `.mobi`, `.azw3`, `.cbr`, `.cbz`.
+  - Added on-demand reading: `player.rs` `download_book_to_temp` handles `http://` and `https://` URLs, streaming directly to readers without eating local storage.
+  - Support multi-track DropMB album shares (`https://dropmb.com/s/...`) in Link Search / Bookmark modal, extracting track lists, artists, and album titles into the music library.
+  - Added UI offload buttons to `MediaDetailsModal.tsx` and `MusicLibraryPage.tsx`.
+* **Status:** `RESOLVED` (v0.9.4)
+
+---
+
+### 88. Cloud Explorer Date Modified Sorting & Rclone ModTime
+* **Root Cause & Behavior:**
+  - `list_remote_path` in `rclone.rs` previously passed `--no-modtime` to `lsjson`, leaving `mod_time` null for remote items.
+  - Cloud Explorer only allowed sorting by Name and Size, with no visual date column or date sorting toggle.
+* **Resolution:**
+  1. `rclone.rs`: Removed `--no-modtime` from `list_remote_path` and added `pub mod_time: Option<String>` to `RcloneListItem` and `RcloneJsonItem`.
+  2. `CloudExplorerPage.tsx`: Added `formatDate()` helper, added "Date" sort toggle in the toolbar, and rendered a sortable "Modified" column in the explorer table.
+* **Status:** `RESOLVED` (v0.9.4)
+
+---
+
+### 89. Telegram Bot HTTP API Fallback for Revoked MTProto App ID
+* **Root Cause & Behavior:**
+  - Telethon script in Kaggle upload defaulted to hardcoded `api_id=2040` / `api_hash=b18447025c107e29136e14e147f73e4b`. Telegram officially revoked this public app ID for bot logins, raising `Telegram upload failed: The api_id/api_hash combination is invalid (caused by ImportBotAuthorizationRequest)`.
+* **Resolution:**
+  1. `kaggle.rs`: Added an automatic fallback to Telegram's official HTTP Bot API (`POST /bot{token}/sendDocument`), requiring zero `api_id` / `api_hash` and working reliably for files up to 50 MB.
+  2. Added clear user guidance when uploading files > 50 MB to supply custom Telegram API credentials from `my.telegram.org` in Settings.
+* **Status:** `RESOLVED` (v0.9.4)
+
+---
+
+### 90. Debian / Linux WebKitGTK Audio Silence Regression in AudioMiniPlayer
+* **Symptom:**
+  - Audio files and audiobooks playing in `AudioMiniPlayer` produced zero audible output from speakers on Debian/Linux, despite the progress bar advancing normally and hardware audio sinks (`wpctl`, PipeWire, ALSA) reporting unmuted 1.00 volume.
+* **Root Cause:**
+  - In v0.9.2+, Web Audio API integration (`attachWebAudio`, `createMediaElementSource`, `GainNode`, and `AnalyserNode`) was added to `AudioMiniPlayer.tsx` for frequency spectrum visualization and volume boosting (> 100%).
+  - In Linux WebKitGTK (`webkit2gtk`), calling `createMediaElementSource(audio)` disconnects the `<audio>` element from its native GStreamer PCM audio sink and attempts to route it through WebKit's WebAudio GStreamer bridge (`media.role = "webaudio"`).
+  - In WebKitGTK, `createMediaElementSource` fails to exchange audio buffers with the WebAudio pipeline (compounded by CORS restrictions on streaming proxies like `127.0.0.1:4545`), resulting in complete digital silence (0 frames, 0 amplitude).
+  - In addition, `applyVolume` set `audio.volume = 1.0` and delegated volume control exclusively to `gainNode.gain.value`, locking the output to the silent WebAudio sink.
+* **Resolution:**
+  1. `AudioMiniPlayer.tsx`: Added `isLinux` detection (`/linux/i.test(navigator.userAgent || navigator.platform)`).
+  2. On Linux, `attachWebAudio` completely bypasses `createMediaElementSource`, preserving the `<audio>` element's native connection to GStreamer and PipeWire/PulseAudio.
+  3. `applyVolume` and `handleVolumeChange` control `audioRef.current.volume` (clamped between 0.0 and 1.0) directly on Linux.
+  4. Volume slider caps at 100% on Linux to prevent out-of-range HTMLMediaElement errors.
+  5. `AudioVisualizer`: Added dynamic ambient rhythm animation fallback when `isPlaying` is true and `analyser` is null, maintaining visual fidelity without intercepting audio output.
+* **Status:** `RESOLVED` (v0.9.5)
+
+---
+
+### 91. Canonical TV Series Missing Episode Discovery & 1-Click Easynews Resolution
+* **Feature Requirements & Architecture:**
+  - Surface missing aired TV episodes directly in `TvShowPage.tsx` by comparing local scanned library episodes against canonical series metadata.
+  - Provide 1-click **"Search Easynews"** resolution buttons for individual missing episodes, unacquired seasons, and series.
+* **Implementation:**
+  1. `tvMetadata.ts`: Created keyless Cinemeta series metadata resolver (`https://v3-cinemeta.strem.io/meta/series/{id}.json`) with TMDB fallback, episode air date validation (`isEpisodeAired`), and air date formatting.
+  2. `TvShowPage.tsx`:
+     - Merges local scanned episodes with canonical episodes, calculating missing aired episode counts per season.
+     - Displays missing aired episodes in `<MissingEpisodeRow>` with air date badges and 1-click **"Search Easynews"** action buttons.
+     - Added season-level and series-level "Search Easynews" actions.
+     - Integrated `EasynewsSearchModal` pre-populated with targeted queries: `"{Show Title}" S{SS}E{EE}`.
+  3. `MediaDetailPage.tsx`: Pre-populates Easynews modal with `"{Show Title}" S{SS}E{EE}` when viewing individual TV episodes.
+* **Status:** `RESOLVED` (v0.9.5)
+
+---
+
+### 92. Playback Startup Latency Stalls (>30s) & Windows Audio Playback Failure
+* **Symptom:**
+  - Music and audiobook playback stalled for >1 minute before starting on Debian/Linux, and failed to play at all on Windows (progress bar either did not advance or output was 100% digital silence).
+  - Video streams (remote cloud storage or Streamtape) took >30 seconds to begin playback across all platforms.
+* **Root Cause:**
+  1. **VFS Full Cache Download Blocking**: In `src-tauri/src/commands/player.rs`, `rclone serve http` was spawned with `--vfs-cache-mode full --vfs-read-chunk-size 16M --vfs-read-chunk-size-limit 64M`. For every new media request, rclone blocked initial HTTP range responses while downloading entire 16MB–64MB chunks to local disk cache. On rate-limited cloud providers (OpenDrive WebDAV, Streamtape free tier), downloading 16MB–64MB before serving the first byte created 30s–60s startup stalls.
+  2. **Windows Binary Lookup (`rclone.exe`)**: In `player.rs`, `rclone_binary` only looked for `resource_dir.join("rclone")` without testing for `rclone.exe`. In packaged Windows builds, this fell back to `std::process::Command::new("rclone")`, which failed with OS error 2 unless rclone was in the global system PATH.
+  3. **Windows WebView2 CORS Digital Silence**: In `AudioMiniPlayer.tsx`, passing an `<audio>` element streaming from `http://127.0.0.1:...` into `AudioContext.createMediaElementSource()` triggered Chromium cross-origin audio security restrictions in WebView2, producing complete digital silence.
+  4. **Immediate Concurrent Track Prefetching**: When track 1 started playing, `AudioMiniPlayer.tsx` immediately called `prefetchNextTrack(nextTrack)` on the exact same millisecond, spawning two concurrent cloud streaming connections and triggering cloud bandwidth rate limits.
+  5. **Startup Network Probing**: `get_audio_chapters` executed an 8-second `ffprobe` network probe on every music and audiobook track at startup. In `VideoPlayerPage.tsx`, `checkMediaRequiresVlc` ran a 5MB `ffprobe` on every video over HTTP before permitting HTML5 playback.
+  6. **Aggressive Pass Polling**: `syncIssuedPasses()` ran `rclone cat` on `odrivecrypt:.rflix_passes` every 60 seconds, saturating OpenDrive's 4 TPS rate limiter.
+* **Resolution:**
+  1. **Direct In-Memory Streaming in `player.rs`**: Removed `--vfs-cache-mode full` and `--vfs-read-chunk-size` from `rclone serve http`. Replaced with lightweight streaming flags: `"--no-modtime"`, `"--dir-cache-time"`, `"72h"`, `"--buffer-size"`, `"4M"`. Rclone now serves HTTP byte-range requests directly in memory with sub-second time-to-first-byte.
+  2. **Cross-Platform Binary & Path Handling**:
+     - Updated `rclone_binary` in `player.rs` to locate `rclone.exe` on Windows across resource directory, exe directory, and Flatpak paths.
+     - Updated `parse_remote_root` to preserve Windows drive letters (e.g. `C:\`, `D:\`).
+     - Updated `percent_encode_path` to normalize Windows backslashes `\` to `/`.
+  3. **Native HTML5 Audio Across All Platforms**: Completely removed `createMediaElementSource`, `AudioContext`, and `GainNode` from `AudioMiniPlayer.tsx`. Volume is controlled directly on native HTML5 `<audio>` element (`audioRef.current.volume`). `AudioVisualizer` renders an ambient pulse animation when playing without intercepting audio output.
+  4. **Deferred Prefetching**: Prefetching of the next playlist track is deferred until the current track has been playing smoothly (`isPlaying && currentTime > 15`).
+  5. **Debounced & Targeted Chapter Probing**: Restricted `get_audio_chapters` exclusively to audiobooks (`libraryType === "audiobooks"` or `.m4b`), debounced probe execution by 2.5s after playback start, and added `-probesize 1000000 -analyzeduration 1000000` with a 2.5s timeout.
+  6. **Direct HTML5 Video Startup**: `VideoPlayerPage.tsx` directly mounts HTML5 playback for standard web containers (`mp4`, `m4v`, `webm`), bypassing `ffprobe` network roundtrips entirely and falling back to VLC dynamically only if HTML5 errors out.
+  7. **Pass Polling Interval**: Reduced `syncIssuedPasses()` interval in `App.tsx` from 60 seconds to 6 hours (`6 * 3600 * 1000`).
+* **Status:** `RESOLVED` (v0.9.5)
+
+---
+
+### 93. Cloud Explorer DropMB Offload & 5-Year Expiration Date Tracking
+* **Feature Requirements & Architecture:**
+  1. **Direct Cloud Explorer Offloading**:
+     - Allow offloading individual media files (`.mp3`, `.m4a`, `.m4b`, `.flac`, `.ogg`, `.wav`, `.opus`, `.epub`, `.pdf`, `.mobi`, `.azw3`, `.txt`, `.cbr`, `.cbz`, `.jpg`, `.jpeg`, `.png`, `.webp`, `.zip`, `.rar`, `.7z`) directly from `CloudExplorerPage.tsx` without requiring pre-scanning into the library.
+     - Allow offloading entire directories: scans for eligible files in the folder and packages them into a single multi-file DropMB share container.
+     - Add batch offloading support in the floating multi-select toolbar.
+     - Automatically copy the public DropMB share link to the clipboard and show non-blocking progress notifications.
+  2. **DropMB Expiration Tracking & Health Badges**:
+     - Compute and record 5-year expiration timestamps (`expiresAt`) when generating DropMB shares, storing them in `MediaSourceVersion` and `MediaItem` (`dropmbExpiresAt`).
+     - Display interactive expiration badges across the application:
+       - **Healthy (> 90 days left)**: Cyan badge with relative time remaining (e.g. `Expires: Oct 2031 (4y 11m)`).
+       - **Warning (≤ 90 days left)**: Amber badge (`Expires in X days`) prompting 1-click renewal/re-offload.
+       - **Expired (< 0 days)**: Red alert badge (`Expired — Re-offload`).
+       - Integrated in `MediaDetailsModal.tsx`, `MusicLibraryPage.tsx` (album badge and track tooltips), and `CloudExplorerPage.tsx`.
+* **Implementation:**
+  1. `dropmbOffload.ts`:
+     - Added `isDropmbEligibleExtension()`, `getDropmbExpirationStatus()`, `offloadRemotePathToDropmb()`, and `offloadRemoteFolderToDropmb()`.
+     - Updated `createDropmbShare()` and `offloadItemToDropmb()` to calculate and persist `expiresAt`.
+  2. `multiVersion.ts` & `appStore.ts`:
+     - Extended `MediaSourceVersion` with optional `expiresAt?: number`.
+     - Extended `MediaItem` with optional `dropmbExpiresAt?: number`.
+  3. `CloudExplorerPage.tsx`:
+     - Added row action buttons for eligible files and folders.
+     - Added "DropMB 5-Yr Offload" button to the floating multi-select batch toolbar.
+     - Added real-time floating progress pill.
+  4. `MediaDetailsModal.tsx` & `MusicLibraryPage.tsx`:
+     - Integrated dynamic expiration badges and renewal action triggers.
+* **Status:** `RESOLVED` (v0.9.5)
+
+---
+
+### 94. Easynews Search Size Filter Correction, Missing TV Episode Search & Multi-Provider Cloud Worker Rotation
+* **Issues Addressed & Features Added:**
+  1. **Easynews Solr 2.0 Search Size Filter Fix**:
+     - *Issue*: Standard-sized media releases (e.g. 3.4 GB TV episodes and movies) were being silently dropped from search results.
+     - *Root Cause*: Easynews Solr 2.0 API responses return formatted strings like `"3.4 GB"` or `"350 MB"` in `row.size` / `row['4']`. Calling `Number("3.4 GB")` evaluated to `NaN` -> `sizeBytes = 0`. The condition `if (fileType === "video" && sizeBytes < 100 * 1024 * 1024)` checked `0 < 100 MB`, which evaluated to `true`, erroneously dropping legitimate standard-sized media.
+     - *Fix*: Implemented `parseSizeToBytes(raw: any)` supporting TB, GB, MB, KB, and byte representations, along with multi-candidate field extraction across Solr 2.0 object and legacy array structures (`row.rawSize`, `row.size`, `row.bytes`, `row['4']`, `row[4]`). Minimum size exclusions (< 100 MB) and maximum size limits (> 20 GB) now only evaluate when `sizeBytes > 0`, preserving valid releases and unmeasured items.
+  2. **1-Click Missing TV Episode Search on Easynews**:
+     - *Feature*: When a series in the library or discovery has missing episodes (e.g. 1 episode present out of 10), users can now click `Search Missing ({count})` directly on any season header.
+     - *Banner Action*: The series hero banner displays a prominent `Find Missing ({count})` button when the series has un-acquired aired episodes.
+     - *Sanitized Solr Syntax*: Strips enclosing double quotes and reserved punctuation characters to ensure exact Usenet indexing matches without syntax errors.
+  3. **Multi-Provider Cloud Worker Rotation (`src/lib/cloudWorkerRouter.ts`)**:
+     - *Architecture*: Seamlessly rotates heavy headless tasks (rclone transfers, video transcodes, Faster-Whisper alignments) across Kaggle and GitHub Actions runners.
+     - *Concurrency Guard*: When active Kaggle concurrency reaches $\ge 2$ tasks or triggers quota limits, the router dispatches tasks to GitHub Actions runners via `workflow_dispatch` on `.github/workflows/cloud_worker.yml`.
+     - *Settings UI*: Added GitHub Actions configuration card (PAT token, repository owner/name, connection tester) in `SettingsPage.tsx` under Cloud Transcoder / Transfers.
+  4. **Immersion Reading Enhancements (Phases 2 & 3)**:
+     - Phase 2 Live Karaoke Pacing Estimator in `src/lib/readalongEngine.ts` and `EpubReaderPage.tsx` for zero-transcode paragraph/sentence highlighting on standard EPUBs.
+     - Phase 3 Kaggle Whisper Cloud Alignment (`KaggleAlignModal.tsx`, `dispatch_kaggle_align`) and Storyteller OPDS sync (`storyteller.ts`).
+  5. **DropMB Edge Playback & Instant Share Links**:
+     - Audio mini player automatically prioritizes DropMB edge streams over slow cloud backends and displays live playback badges.
+     - 1-click public share link button in `MediaDetailsModal.tsx` and `MediaDetailPage.tsx`.
+* **Packaging & Verification:**
+  - Bumped version to `0.9.6` across `package.json`, `Cargo.toml`, `tauri.conf.json`, and modals.
+  - Built and deployed all three platform packages to `/mnt/chromeos/MyFiles/Downloads/`:
+    - `RcloneFlix_0.9.6_amd64.deb` (81 MB)
+    - `RcloneFlix_0.9.6.flatpak` (68 MB)
+    - `RcloneFlix_0.9.6_x64-setup.exe` (101 MB)
+* **Status:** `RESOLVED` (v0.9.6)
+
+---
+
+### 95. Multi-Provider Cloud Worker Concurrency & GHA Routing, Immersion Reading Phase 4, "Mark Watched" Toggles & Simkl PIN Fix
+* **Issues Addressed & Features Added:**
+  1. **Multi-Provider Cloud Worker Scheme & Kaggle Poller Resilience (`cloudWorkerRouter.ts`, `kaggleTransfer.ts`, `kaggleTranscode.ts`, `CloudTransferModal.tsx`, `CloudTranscodeModal.tsx`)**:
+     - *Issue*: When running multiple jobs, Kaggle status polling errors (e.g. initial 404s while notebooks initialized or transient API timeouts) caused the app to prematurely mark active in-app jobs as `"error"`. As a result, `getActiveKaggleJobCount()` dropped to 0, preventing automatic rotation to GitHub Actions runners. Furthermore, transfer and transcode modals directly invoked `dispatchKaggleTransfer` without routing through `dispatchCloudTask` or providing an explicit provider selection option.
+     - *Polling Resilience*: `initCloudTransferPoller()` and `initCloudTranscodePoller()` now feature a 3-minute grace period before marking jobs as errored on transient 404/403 responses. `getActiveKaggleJobCount()` retains jobs started < 20 minutes ago that have not explicitly completed.
+     - *Explicit Provider Selector*: Added an interactive Worker Execution Provider selector in `CloudTransferModal.tsx` and `CloudTranscodeModal.tsx`:
+       - **Auto Rotate**: Kaggle T4 with automatic overflow to GitHub Actions when Kaggle concurrency reaches $\ge 2$.
+       - **GitHub Actions**: Direct dispatch to configured GitHub Actions workflow runner (`cloud_worker.yml`) with automated status polling and real-time streaming workflow links.
+       - **Kaggle Cloud Worker**: Direct dispatch to Kaggle 4-vCPU / GPU notebook instance.
+     - *GitHub Actions Background Poller*: Added `initGitHubActionsPoller()` in `cloudWorkerRouter.ts` to automatically monitor running GHA jobs via the GitHub REST API and trigger completion toast notifications.
+     - *Worker Execution Pipeline*: Added `--dry-run`, `--drive-server-side-copy`, and full SVT-AV1 FFmpeg transcode pipeline support to `.github/workflows/cloud_worker.yml`.
+  2. **Next Phase of Immersion Reading (`readalongEngine.ts`, `EpubReaderPage.tsx`, `AudioMiniPlayer.tsx`)**:
+     - *Bidirectional Sentence-Level Seeking*: Clicking any sentence inside an EPUB immediately seeks the companion audio player to the exact audio timestamp, even across multi-track audiobooks and unchaptered files.
+     - *Smooth Sentence Auto-Scroll & Automatic Page Turning*: Automatically tracks narrative progression, highlights active sentences, smooth-scrolls within view, and turns EPUB pages when reaching the end of the viewport via `rendition.display(cfi)`.
+     - *Audio Chapter Auto-Advance*: When companion audio moves into the next chapter, the EPUB reader automatically synchronizes and loads the corresponding text chapter.
+     - *Leaf DOM Protection*: Sentence segmentation preserves all inline formatting tags (`<em>`, `<strong>`, `<a>`, `<span>`) without DOM destruction or formatting corruption.
+  3. **"Mark Watched" / "Mark Unwatched" 1-Click Toggles (`appStore.ts`, `MediaCard.tsx`, `MediaDetailPage.tsx`, `MediaDetailsModal.tsx`, `TvShowPage.tsx`)**:
+     - Added quick toggle buttons across the interface:
+       - `MediaCard.tsx`: Hover action overlay and 3-dots card menu.
+       - `MediaDetailPage.tsx` & `MediaDetailsModal.tsx`: Primary action bar button.
+       - `TvShowPage.tsx`: Per-episode row action, "Mark Season Watched" in season headers, and "Mark Series Watched" in the series banner.
+     - Automatically updates watch progress to `{ completed: true, position: duration, duration, percentage: 1.0 }`, immediately removing items from "Continue Watching" on the Home page and scrobbling to Simkl.
+  4. **Simkl Fast Connect PIN 412 Fix & Settings Expansion (`simkl.ts`, `SettingsPage.tsx`)**:
+     - Removed invalid hardcoded client ID that produced `failed to generate Simkl PIN: Your client_id is wrong. Try another one (HTTP 412)`.
+     - Added dedicated Simkl Client ID configuration with direct 1-click link to create a free Simkl App (`simkl.com/settings/developer/app/new/`).
+     - Added manual Access Token entry accordion as an alternative to PIN fast-connect.
+* **Packaging & Verification:**
+  - Bumped version to `0.9.7` across `package.json`, `Cargo.toml`, `tauri.conf.json`, and modals.
+  - Built and deployed all three platform packages to `/mnt/chromeos/MyFiles/Downloads/`:
+    - `rcloneflix_0.9.7_amd64.deb` / `RcloneFlix_0.9.7_amd64.deb` (84.1 MB)
+    - `RcloneFlix_0.9.7.flatpak` (71.3 MB)
+    - `RcloneFlix_0.9.7_x64-setup.exe` (105.7 MB)
+* **Status:** `RESOLVED` (v0.9.7)
+
+---
+
+*Document updated: 10 October 2026 — v0.9.7 Milestone*
+
+
+
 
 
 

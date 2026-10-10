@@ -11,6 +11,7 @@ import { checkPassExpiry, syncIssuedPasses } from "./lib/accessPass";
 import { loadLibrary, startLibrarySync, pruneLegacyLocalStorage } from "./lib/libraryDb";
 import { initCloudTranscodePoller } from "./lib/kaggleTranscode";
 import { initCloudTransferPoller } from "./lib/kaggleTransfer";
+import { initStreamtapeOffloaderPoller } from "./lib/streamtapeOffload";
 import { SetupPage } from "./pages/SetupPage";
 import { AppShell } from "./components/layout/AppShell";
 import { HomePage } from "./pages/HomePage";
@@ -42,8 +43,15 @@ export default function App() {
       const { playlist, playlistIndex } = (e as CustomEvent).detail;
       setAudioState({ playlist, playlistIndex, playToken: Date.now() });
     };
+    const stopHandler = () => {
+      setAudioState(null);
+    };
     window.addEventListener("rcloneflix:play-audio", handler);
-    return () => window.removeEventListener("rcloneflix:play-audio", handler);
+    window.addEventListener("rcloneflix:stop-audio", stopHandler);
+    return () => {
+      window.removeEventListener("rcloneflix:play-audio", handler);
+      window.removeEventListener("rcloneflix:stop-audio", stopHandler);
+    };
   }, [setAudioState]);
 
   // Secrets live in the Tauri store, not localStorage, so they arrive
@@ -58,7 +66,7 @@ export default function App() {
       // otherwise an empty store would look like an empty library.
       await loadLibrary().catch(() => {});
       await pruneLegacyLocalStorage();
-      stops.push(startSecretSync(), startLibrarySync());
+      stops.push(startSecretSync(), startLibrarySync(), initStreamtapeOffloaderPoller());
       initCloudTranscodePoller();
       initCloudTransferPoller();
       setSecretsReady(true);
@@ -106,7 +114,7 @@ export default function App() {
     const interval = setInterval(() => {
       checkPassExpiry().catch(() => {});
       syncIssuedPasses().catch(() => {});
-    }, 60_000);
+    }, 6 * 3600 * 1000);
     return () => clearInterval(interval);
   }, [secretsReady, setupComplete]);
 
@@ -146,7 +154,7 @@ export default function App() {
         </Route>
       </Routes>
       <AnimatePresence>
-        {audioState && location.pathname !== "/play/video" && (
+        {audioState && (
           <AudioMiniPlayer
             key={audioState.playToken}
             playlist={audioState.playlist}
