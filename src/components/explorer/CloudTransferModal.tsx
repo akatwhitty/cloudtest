@@ -721,7 +721,7 @@ export function CloudTransferModal({
                   <span>Auto Rotate</span>
                 </div>
                 <p className="text-[10px] text-subtle font-body leading-tight">
-                  Kaggle T4 ({activeKaggleJobs}/2 active) with automatic overflow to GitHub Actions.
+                  Kaggle CPU ({activeKaggleJobs}/2 active) with automatic overflow to GitHub Actions.
                 </p>
               </button>
 
@@ -746,7 +746,7 @@ export function CloudTransferModal({
                 </p>
               </button>
 
-              {/* Kaggle T4 */}
+              {/* Kaggle CPU */}
               <button
                 type="button"
                 onClick={() => setWorkerProvider("kaggle")}
@@ -758,11 +758,11 @@ export function CloudTransferModal({
               >
                 <div className="flex items-center gap-1.5 mb-1 font-semibold text-bright">
                   <Cpu size={14} className="text-teal" />
-                  <span>Kaggle T4</span>
+                  <span>Kaggle CPU</span>
                 </div>
                 <p className="text-[10px] text-subtle font-body leading-tight">
                   {isKaggleConfigured
-                    ? `@${kaggleUsername} (${activeKaggleJobs}/2 active).`
+                    ? `@${kaggleUsername} (${activeKaggleJobs}/2 active, zero GPU quota).`
                     : "Missing credentials in Settings."}
                 </p>
               </button>

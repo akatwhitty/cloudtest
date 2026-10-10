@@ -1063,7 +1063,7 @@ export function CloudTranscodeModal({
                   <span>Auto Rotate</span>
                 </div>
                 <p className="text-[10px] text-subtle font-body leading-tight">
-                  Kaggle T4 ({activeKaggleJobs}/2 active) with automatic overflow to GitHub Actions.
+                  Kaggle 4-vCPU ({activeKaggleJobs}/2 active) with automatic overflow to GitHub Actions.
                 </p>
               </button>
 
@@ -1088,7 +1088,7 @@ export function CloudTranscodeModal({
                 </p>
               </button>
 
-              {/* Kaggle T4 */}
+              {/* Kaggle 4-vCPU */}
               <button
                 type="button"
                 onClick={() => setWorkerProvider("kaggle")}
@@ -1104,7 +1104,7 @@ export function CloudTranscodeModal({
                 </div>
                 <p className="text-[10px] text-subtle font-body leading-tight">
                   {isKaggleConfigured
-                    ? `@${kaggleUsername} (${activeKaggleJobs}/2 active).`
+                    ? `@${kaggleUsername} (${activeKaggleJobs}/2 active, zero GPU quota).`
                     : "Missing credentials."}
                 </p>
               </button>

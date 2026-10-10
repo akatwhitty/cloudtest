@@ -1496,9 +1496,9 @@ switching, rclone bundling) that were never written, and the claims were believe
      - *Issue*: When running multiple jobs, Kaggle status polling errors (e.g. initial 404s while notebooks initialized or transient API timeouts) caused the app to prematurely mark active in-app jobs as `"error"`. As a result, `getActiveKaggleJobCount()` dropped to 0, preventing automatic rotation to GitHub Actions runners. Furthermore, transfer and transcode modals directly invoked `dispatchKaggleTransfer` without routing through `dispatchCloudTask` or providing an explicit provider selection option.
      - *Polling Resilience*: `initCloudTransferPoller()` and `initCloudTranscodePoller()` now feature a 3-minute grace period before marking jobs as errored on transient 404/403 responses. `getActiveKaggleJobCount()` retains jobs started < 20 minutes ago that have not explicitly completed.
      - *Explicit Provider Selector*: Added an interactive Worker Execution Provider selector in `CloudTransferModal.tsx` and `CloudTranscodeModal.tsx`:
-       - **Auto Rotate**: Kaggle T4 with automatic overflow to GitHub Actions when Kaggle concurrency reaches $\ge 2$.
+       - **Auto Rotate**: Kaggle (CPU for transfers, 4-vCPU for AV1 transcoding, GPU T4 for Whisper alignment) with automatic overflow to GitHub Actions when Kaggle concurrency reaches $\ge 2$.
        - **GitHub Actions**: Direct dispatch to configured GitHub Actions workflow runner (`cloud_worker.yml`) with automated status polling and real-time streaming workflow links.
-       - **Kaggle Cloud Worker**: Direct dispatch to Kaggle 4-vCPU / GPU notebook instance.
+       - **Kaggle Cloud Worker**: Direct dispatch to Kaggle CPU instance (zero GPU quota consumed for transfers/transcoding).
      - *GitHub Actions Background Poller*: Added `initGitHubActionsPoller()` in `cloudWorkerRouter.ts` to automatically monitor running GHA jobs via the GitHub REST API and trigger completion toast notifications.
      - *Worker Execution Pipeline*: Added `--dry-run`, `--drive-server-side-copy`, and full SVT-AV1 FFmpeg transcode pipeline support to `.github/workflows/cloud_worker.yml`.
   2. **Next Phase of Immersion Reading (`readalongEngine.ts`, `EpubReaderPage.tsx`, `AudioMiniPlayer.tsx`)**:
