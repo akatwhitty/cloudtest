@@ -950,46 +950,71 @@ elif IS_DEST_STREAMTAPE:
             for f in files:
                 staged_files.append(os.path.join(root, f))
 
-    print(f"\n📋 Total items to upload to Streamtape: {{len(staged_files)}}")
-    subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "requests"], check=False)
+    print(f"\n📋 Total items staged for Streamtape: {{len(staged_files)}}")
+    subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "requests", "urllib3"], check=False)
     import requests
+    import socket
+    import urllib3.util.connection as urllib3_conn
 
-    for fp in staged_files:
+    # Force IPv4 routing on Kaggle containers to prevent [Errno 101] Network is unreachable on dual-stack CDN endpoints
+    try:
+        def allowed_gai_family():
+            return socket.AF_INET
+        urllib3_conn.allowed_gai_family = allowed_gai_family
+    except Exception as e:
+        print(f"⚠️ Failed to force IPv4: {{e}}")
+
+    VIDEO_EXTS = {{".mp4", ".mkv", ".avi", ".mov", ".webm", ".ts", ".m4v", ".flv", ".wmv"}}
+    video_files = [fp for fp in staged_files if os.path.splitext(fp)[1].lower() in VIDEO_EXTS]
+    skipped_count = len(staged_files) - len(video_files)
+    if skipped_count > 0:
+        print(f"ℹ️ Skipping {{skipped_count}} non-video metadata files (.nfo, subtitles, artwork) for Streamtape.")
+
+    for fp in video_files:
         fn = os.path.basename(fp)
         sz_mb = round(os.path.getsize(fp) / (1024 * 1024), 2)
         print(f"\n📼 Requesting Streamtape upload ticket for {{fn}} ({{sz_mb}} MB)...")
 
-        st_ticket_url = f"https://api.streamtape.com/file/ul?login={{ST_LOGIN}}&key={{ST_KEY}}"
-        if ST_FOLDER:
-            st_ticket_url += f"&folder={{ST_FOLDER}}"
-        ul_res = requests.get(st_ticket_url).json()
-        if ul_res.get("status") != 200 or "result" not in ul_res:
-            print(f"❌ Failed to acquire Streamtape upload ticket: {{ul_res}}")
-            sys.exit(1)
+        upload_success = False
+        for attempt in range(1, 4):
+            try:
+                st_ticket_url = f"https://api.streamtape.com/file/ul?login={{ST_LOGIN}}&key={{ST_KEY}}"
+                if ST_FOLDER:
+                    st_ticket_url += f"&folder={{ST_FOLDER}}"
+                ul_res = requests.get(st_ticket_url, timeout=30).json()
+                if ul_res.get("status") != 200 or "result" not in ul_res:
+                    print(f"⚠️ Ticket acquisition attempt {{attempt}}/3 error: {{ul_res}}")
+                    time.sleep(3)
+                    continue
 
-        upload_url = ul_res["result"]["url"]
-        print(f"🚀 Uploading {{fn}} to Streamtape cloud edge...")
+                upload_url = ul_res["result"]["url"]
+                print(f"🚀 Uploading {{fn}} to Streamtape cloud edge (attempt {{attempt}}/3)...")
 
-        with open(fp, "rb") as f_data:
-            post_res = requests.post(upload_url, files={{"file": (fn, f_data)}})
+                with open(fp, "rb") as f_data:
+                    post_res = requests.post(upload_url, files={{"file": (fn, f_data)}}, timeout=600)
 
-        try:
-            resp_json = post_res.json()
-            if resp_json.get("status") == 200 and "result" in resp_json:
-                res_data = resp_json["result"]
-                v_url = res_data.get("url") or f"https://streamtape.com/v/{{res_data.get('id')}}"
-                print(f"🎉 Streamtape Upload Success! Watch Link: {{v_url}}")
-            else:
-                print(f"⚠️ Streamtape API response: {{resp_json}}")
-        except Exception:
-            print(f"Streamtape raw response: {{post_res.text}}")
+                resp_json = post_res.json()
+                if resp_json.get("status") == 200 and "result" in resp_json:
+                    res_data = resp_json["result"]
+                    v_url = res_data.get("url") or f"https://streamtape.com/v/{{res_data.get('id')}}"
+                    print(f"🎉 Streamtape Upload Success! Watch Link: {{v_url}}")
+                    upload_success = True
+                    break
+                else:
+                    print(f"⚠️ Streamtape API response warning: {{resp_json}}")
+            except Exception as up_err:
+                print(f"⚠️ Streamtape upload attempt {{attempt}}/3 error: {{up_err}}")
+                time.sleep(4)
+
+        if not upload_success:
+            print(f"❌ Failed uploading {{fn}} after 3 attempts. Continuing remaining files...")
 
         try:
             os.remove(fp)
         except:
             pass
 
-    print("\n🎉 Cloud-to-Streamtape Transfer Completed Successfully!")
+    print("\n🎉 Cloud-to-Streamtape Transfer Pipeline Completed!")
     sys.exit(0)
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1332,6 +1357,16 @@ print("Allocating Free Kaggle GPU Environment...")
 
 # 1. Install prerequisites
 subprocess.run([sys.executable, "-m", "pip", "install", "-q", "faster-whisper", "beautifulsoup4"], check=True)
+
+def ensure_rclone():
+    if not shutil.which("rclone"):
+        print("⚙️ Installing Rclone binary on Kaggle container...")
+        subprocess.run("curl -fsSL https://rclone.org/install.sh | bash", shell=True, check=True)
+        print("✅ Rclone installed successfully!")
+    else:
+        print("✅ Rclone already available.")
+
+ensure_rclone()
 
 # 2. Configure Rclone
 os.makedirs("/root/.config/rclone", exist_ok=True)

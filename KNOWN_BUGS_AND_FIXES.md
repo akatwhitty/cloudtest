@@ -1526,7 +1526,30 @@ switching, rclone bundling) that were never written, and the claims were believe
 
 ---
 
-*Document updated: 10 October 2026 — v0.9.7 Milestone*
+### 96. Stabilization & Bug Fixes: Kaggle Whisper Rclone Binary Missing, Streamtape Upload IPv4 Routing & Non-Video Filtering, GHA Workflow Dispatch 404 Explanation
+* **Issues Addressed & Fixes Implemented:**
+  1. **Kaggle Whisper Alignment Worker Missing Rclone (`src-tauri/src/commands/kaggle.rs`)**:
+     - *Issue*: Running Whisper SMIL alignment on Kaggle GPU threw `FileNotFoundError: [Errno 2] No such file or directory: 'rclone'` when executing `subprocess.run(["rclone", "copyto", ...])`. Kaggle base container images do not have the `rclone` binary preinstalled.
+     - *Fix*: Injected `ensure_rclone()` into `generate_align_script` to check `shutil.which("rclone")` and install the official rclone binary via `curl -fsSL https://rclone.org/install.sh | bash` before attempting to download the EPUB or audiobook from cloud storage.
+  2. **Streamtape Kaggle Cloud Copy Connection Failure (`src-tauri/src/commands/kaggle.rs`)**:
+     - *Issue*: During Kaggle cloud transfers to Streamtape, uploads failed with `requests.exceptions.ConnectionError: HTTPSConnectionPool(host='861603694.tapecontent.net', port=443): Failed to establish a new connection: [Errno 101] Network is unreachable`. 
+     - *Root Causes*:
+       - Kaggle VM containers have IPv4-only egress routing; `urllib3` attempted to connect to dual-stack `tapecontent.net` upload hosts using IPv6, throwing `Errno 101`.
+       - Non-video metadata files (e.g., `.nfo`, subtitles, `.txt`) were staged and sent to Streamtape's video upload edge, which rejects non-video streams.
+       - A single network blip or upload timeout crashed the entire Kaggle execution pipeline because each file lacked a retry loop and exception handler.
+     - *Fix*:
+       - Forced IPv4 address resolution in `urllib3` (`urllib3_conn.allowed_gai_family = lambda: socket.AF_INET`).
+       - Added video extension filter (`VIDEO_EXTS`) to skip non-video metadata files like `.nfo` and artwork with informative log notices.
+       - Implemented a 3-attempt exponential backoff retry loop per file with 10-minute timeout so transient edge drops do not abort remaining transfers.
+  3. **GitHub Actions Workflow Dispatch 404 Diagnostic (`src/lib/cloudWorkerRouter.ts`)**:
+     - *Issue*: User received `Failed to dispatch GitHub Action (HTTP 404): {"message":"Not Found"}` when testing GHA runner dispatch.
+     - *Root Cause*: GitHub's REST API `/actions/workflows/{workflow_file}/dispatches` requires that `.github/workflows/cloud_worker.yml` exists on the target branch of the remote repository on GitHub. Because of local development safeguards prohibiting automated `git push`, the workflow file only existed locally and on local commit history.
+     - *Fix*: Enhanced error handling in `dispatchGitHubAction` to detect HTTP 404 and provide a clear, actionable diagnostic explaining that `.github/workflows/cloud_worker.yml` must be pushed to the remote repository on GitHub before workflow dispatch events can be triggered. Added support for configurable default branch (`branch` setting).
+
+---
+
+*Document updated: 10 October 2026 — v0.9.7 Stabilization Pass*
+
 
 
 

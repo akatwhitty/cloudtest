@@ -173,8 +173,9 @@ export async function dispatchGitHubAction(params: {
   const workflowFile = ghaConfig.workflowFile?.trim() || "cloud_worker.yml";
   const dispatchUrl = `https://api.github.com/repos/${owner}/${repo}/actions/workflows/${workflowFile}/dispatches`;
 
+  const ref = (ghaConfig as any).branch?.trim() || "main";
   const body = {
-    ref: "main",
+    ref,
     inputs: {
       job_type: params.jobType,
       payload: typeof params.payload === "string" ? params.payload : JSON.stringify(params.payload),
@@ -194,6 +195,11 @@ export async function dispatchGitHubAction(params: {
 
   if (!res.ok && res.status !== 204) {
     const errorBody = await res.text();
+    if (res.status === 404) {
+      throw new Error(
+        `Failed to dispatch GitHub Action (HTTP 404): Workflow '${workflowFile}' not found in '${owner}/${repo}' on branch '${ref}'. Please verify that '.github/workflows/${workflowFile}' is committed and pushed to your remote repository with 'workflow_dispatch' trigger enabled.`
+      );
+    }
     throw new Error(`Failed to dispatch GitHub Action (HTTP ${res.status}): ${errorBody}`);
   }
 
