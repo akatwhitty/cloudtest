@@ -8,6 +8,7 @@ import {
 import { invoke } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
 import { runAutoStreamtapeOffload } from "../lib/streamtapeOffload";
+import { runKeepAliveHealthCheck, getKeepAliveMetrics, type KeepAliveStats } from "../lib/cyberlockerKeepAlive";
 import {
   startDlnaServer,
   stopDlnaServer,
@@ -1040,7 +1041,7 @@ export function SettingsPage() {
               section === "streamtape" ? "bg-panel text-accent font-semibold" : "text-subtle hover:text-text"
             }`}
           >
-            <Film size={16} /> Streamtape &amp; AList
+            <Film size={16} /> Cyberlocker Relay &amp; Offload
           </button>
           <button
             onClick={() => setSection("telegram")}
@@ -4144,6 +4145,10 @@ function StreamtapeSettingsSection() {
   const {
     streamtapeConfig,
     setStreamtapeConfig,
+    doodstreamConfig,
+    setDoodstreamConfig,
+    keepAliveConfig,
+    setKeepAliveConfig,
     libraries,
     rcloneConfigPath,
   } = useAppStore();
@@ -4160,6 +4165,17 @@ function StreamtapeSettingsSection() {
   const [connecting, setConnecting] = useState(false);
   const [status, setStatus] = useState<{ running: boolean; port: number; streamtape_configured: boolean; error?: string } | null>(null);
   const [manualOffloading, setManualOffloading] = useState(false);
+
+  // DoodStream Tier 2 Relay State
+  const [doodEnabled, setDoodEnabled] = useState(doodstreamConfig?.enabled ?? false);
+  const [doodApiKey, setDoodApiKey] = useState(doodstreamConfig?.apiKey ?? "");
+  const [doodAutoMirror, setDoodAutoMirror] = useState(doodstreamConfig?.autoMirror ?? true);
+  const [doodSaved, setDoodSaved] = useState(false);
+
+  // Autonomous Keep-Alive Bot State
+  const [botEnabled, setBotEnabled] = useState(keepAliveConfig?.enabled ?? true);
+  const [botMetrics, setBotMetrics] = useState<KeepAliveStats>(() => getKeepAliveMetrics());
+  const [runningBot, setRunningBot] = useState(false);
 
   const checkStatus = async () => {
     try {
@@ -4224,6 +4240,39 @@ function StreamtapeSettingsSection() {
       setManualOffloading(false);
     }
   };
+
+  const handleSaveDoodstream = () => {
+    setDoodstreamConfig({
+      enabled: doodEnabled,
+      apiKey: doodApiKey.trim(),
+      autoMirror: doodAutoMirror,
+    });
+    setDoodSaved(true);
+    addToast("DoodStream relay settings saved!", "success");
+    setTimeout(() => setDoodSaved(false), 2500);
+  };
+
+  const handleRunBotNow = async () => {
+    setRunningBot(true);
+    try {
+      addToast("Scanning cyberlocker files and pinging keep-alive beacons...", "info");
+      const res = await runKeepAliveHealthCheck({ forceCheck: true });
+      setBotMetrics(getKeepAliveMetrics());
+      addToast(`Keep-Alive Bot: Verified ${res.eligibleTotal} files. Pinged beacons for ${res.visitedCount} streams!`, "success");
+    } catch (err: any) {
+      addToast(`Keep-Alive Bot check failed: ${err?.message || err}`, "error");
+    } finally {
+      setRunningBot(false);
+    }
+  };
+
+  useEffect(() => {
+    setBotMetrics(getKeepAliveMetrics());
+    const interval = setInterval(() => {
+      setBotMetrics(getKeepAliveMetrics());
+    }, 5000);
+    return () => clearInterval(interval);
+  }, []);
 
   const toggleLibrary = (libId: string) => {
     setSelectedLibraries((prev) =>
@@ -4434,6 +4483,172 @@ function StreamtapeSettingsSection() {
               <span>{manualOffloading ? "Offloading..." : "Run Offload Now"}</span>
             </button>
           )}
+        </div>
+      </div>
+
+      {/* Card 2: DoodStream CDN Relay (Tier 2 Rolling Relay & Cloud Clone) */}
+      <div className="bg-panel border border-border rounded-xl p-5 space-y-4">
+        <div className="flex items-center justify-between pb-3 border-b border-border">
+          <div>
+            <div className="flex items-center gap-2">
+              <span className="text-sm font-semibold text-white">DoodStream CDN Relay (Tier 2)</span>
+              <span className="text-[10px] uppercase font-bold px-2 py-0.5 rounded bg-cyan-500/20 text-cyan-400 border border-cyan-500/30">
+                60-Day Expiry Relay
+              </span>
+            </div>
+            <p className="text-xs text-subtle mt-0.5">
+              Pairs with Streamtape as a dual-host rolling relay. Supports cloud-to-cloud remote URL cloning with 0 MB local bandwidth.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setDoodEnabled(!doodEnabled)}
+            className={`w-11 h-6 rounded-full transition-colors relative ${
+              doodEnabled ? "bg-accent" : "bg-white/10"
+            }`}
+          >
+            <div
+              className={`w-4 h-4 rounded-full bg-white absolute top-1 transition-transform ${
+                doodEnabled ? "translate-x-6" : "translate-x-1"
+              }`}
+            />
+          </button>
+        </div>
+
+        <div className="space-y-4">
+          <div>
+            <div className="flex items-center justify-between mb-1.5">
+              <span className="text-xs font-medium text-subtle">DoodStream API Key</span>
+              <a
+                href="https://doodapi.co"
+                target="_blank"
+                rel="noreferrer"
+                className="text-[11px] text-accent hover:underline flex items-center gap-1"
+              >
+                <span>doodapi.co / doodstream.com</span>
+                <ExternalLink size={10} />
+              </a>
+            </div>
+            <input
+              type="password"
+              value={doodApiKey}
+              onChange={(e) => setDoodApiKey(e.target.value)}
+              placeholder="Paste your DoodStream / DoodAPI key"
+              className="input-field text-xs font-mono w-full"
+            />
+          </div>
+
+          <div className="pt-2 border-t border-border flex items-center justify-between">
+            <div>
+              <span className="text-xs font-semibold text-white">Automatic Cloud-to-Cloud Mirror</span>
+              <p className="text-[11px] text-subtle mt-0.5 max-w-md">
+                When videos are pushed to Streamtape, automatically clones them to DoodStream servers with 0 MB local bandwidth consumption.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setDoodAutoMirror(!doodAutoMirror)}
+              className={`w-11 h-6 rounded-full transition-colors relative ${
+                doodAutoMirror ? "bg-accent" : "bg-white/10"
+              }`}
+            >
+              <div
+                className={`w-4 h-4 rounded-full bg-white absolute top-1 transition-transform ${
+                  doodAutoMirror ? "translate-x-6" : "translate-x-1"
+                }`}
+              />
+            </button>
+          </div>
+
+          <div className="pt-3 border-t border-border flex justify-end">
+            <button
+              type="button"
+              onClick={handleSaveDoodstream}
+              className="btn-accent text-xs py-2 px-4 flex items-center gap-1.5"
+            >
+              {doodSaved ? <Check size={14} /> : <Save size={14} />}
+              <span>{doodSaved ? "Saved" : "Save DoodStream Settings"}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Card 3: Autonomous Keep-Alive Bot Engine */}
+      <div className="bg-panel border border-border rounded-xl p-5 space-y-4">
+        <div className="flex items-center justify-between pb-3 border-b border-border">
+          <div>
+            <div className="flex items-center gap-2">
+              <span className="text-sm font-semibold text-white">Autonomous Keep-Alive Bot</span>
+              <span className="text-[10px] uppercase font-bold px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">
+                Ad Beacon Engine
+              </span>
+            </div>
+            <p className="text-xs text-subtle mt-0.5">
+              Performs silent, audio-muted sandboxed iframe pings on Day 25–28 to execute host JavaScript and analytics beacons, resetting the inactivity timer to Day 0.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              const next = !botEnabled;
+              setBotEnabled(next);
+              setKeepAliveConfig({ enabled: next });
+              addToast(next ? "Keep-Alive Bot enabled" : "Keep-Alive Bot disabled", "info");
+            }}
+            className={`w-11 h-6 rounded-full transition-colors relative ${
+              botEnabled ? "bg-accent" : "bg-white/10"
+            }`}
+          >
+            <div
+              className={`w-4 h-4 rounded-full bg-white absolute top-1 transition-transform ${
+                botEnabled ? "translate-x-6" : "translate-x-1"
+              }`}
+            />
+          </button>
+        </div>
+
+        {/* Live Metrics Grid */}
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 bg-surface/50 rounded-lg p-3 border border-border text-center">
+          <div>
+            <span className="text-[11px] text-subtle block">Active Relays</span>
+            <span className="text-base font-bold font-mono text-white">{botMetrics.totalCyberlockerItems}</span>
+          </div>
+          <div>
+            <span className="text-[11px] text-subtle block">Nearing Day 25+</span>
+            <span className={`text-base font-bold font-mono ${botMetrics.nearingExpiryCount > 0 ? "text-amber-400" : "text-emerald-400"}`}>
+              {botMetrics.nearingExpiryCount}
+            </span>
+          </div>
+          <div>
+            <span className="text-[11px] text-subtle block">Beacons Fired</span>
+            <span className="text-base font-bold font-mono text-accent">{botMetrics.totalKeptAlive}</span>
+          </div>
+          <div>
+            <span className="text-[11px] text-subtle block">Last Run</span>
+            <span className="text-xs font-mono text-subtle">
+              {botMetrics.lastRunAt ? new Date(botMetrics.lastRunAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : "Never"}
+            </span>
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between pt-2 border-t border-border">
+          <p className="text-[11px] text-subtle italic">
+            Popups, sound, and navigation are strictly blocked by iframe sandboxing.
+          </p>
+          <button
+            type="button"
+            onClick={handleRunBotNow}
+            disabled={runningBot}
+            className="btn-secondary text-xs py-2 px-3 flex items-center gap-1.5 text-emerald-400 border-emerald-500/30 hover:border-emerald-400"
+            title="Scan cyberlocker files and silently refresh any nearing inactivity expiry"
+          >
+            {runningBot ? (
+              <Loader2 size={14} className="animate-spin text-emerald-400" />
+            ) : (
+              <RefreshCw size={14} />
+            )}
+            <span>{runningBot ? "Pinging Beacons..." : "Run Health Check Now"}</span>
+          </button>
         </div>
       </div>
     </div>

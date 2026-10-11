@@ -267,6 +267,8 @@ export type AppConfig = {
   debridConfig: DebridConfig;
   rcloneSettings: RcloneSettings;
   streamtapeConfig: StreamtapeConfig;
+  doodstreamConfig: DoodstreamConfig;
+  keepAliveConfig: KeepAliveConfig;
   telegramConfig: TelegramConfig;
   storytellerConfig?: {
     serverUrl: string;
@@ -331,6 +333,41 @@ export const defaultStreamtapeConfig: StreamtapeConfig = {
   apiKey: "",
   autoOffload: false,
   autoOffloadLibraries: [],
+};
+
+export type DoodstreamConfig = {
+  enabled: boolean;
+  apiKey: string;
+  autoOffload: boolean;
+  autoOffloadLibraries: string[];
+  autoMirror: boolean;
+};
+
+export const defaultDoodstreamConfig: DoodstreamConfig = {
+  enabled: false,
+  apiKey: "",
+  autoOffload: false,
+  autoOffloadLibraries: [],
+  autoMirror: true,
+};
+
+export type KeepAliveConfig = {
+  enabled: boolean;
+  checkIntervalHours: number;
+  maxDaysBeforeExpiry: number;
+  maxBatchSize: number;
+  visitDwellMs: number;
+  lastRunAt?: number;
+  totalKeptAlive: number;
+};
+
+export const defaultKeepAliveConfig: KeepAliveConfig = {
+  enabled: true,
+  checkIntervalHours: 12,
+  maxDaysBeforeExpiry: 25,
+  maxBatchSize: 5,
+  visitDwellMs: 12000,
+  totalKeptAlive: 0,
 };
 
 export type TelegramConfig = {
@@ -447,6 +484,8 @@ type AppStore = AppConfig & {
   setDebridConfig: (updates: Partial<DebridConfig>) => void;
   setRcloneSettings: (updates: Partial<RcloneSettings>) => void;
   setStreamtapeConfig: (updates: Partial<StreamtapeConfig>) => void;
+  setDoodstreamConfig: (updates: Partial<DoodstreamConfig>) => void;
+  setKeepAliveConfig: (updates: Partial<KeepAliveConfig>) => void;
   setTelegramConfig: (updates: Partial<TelegramConfig>) => void;
   setStorytellerConfig: (updates: Partial<{ serverUrl: string; apiKey?: string; autoSync?: boolean }>) => void;
   resetConfig: () => void;
@@ -599,6 +638,8 @@ const defaultConfig: AppConfig = {
   },
   rcloneSettings: defaultRcloneSettings,
   streamtapeConfig: defaultStreamtapeConfig,
+  doodstreamConfig: defaultDoodstreamConfig,
+  keepAliveConfig: defaultKeepAliveConfig,
   telegramConfig: defaultTelegramConfig,
   storytellerConfig: {
     serverUrl: "",
@@ -749,6 +790,10 @@ export const useAppStore = create<AppStore>()(
         set((s) => ({ rcloneSettings: { ...(s.rcloneSettings || defaultRcloneSettings), ...updates } })),
       setStreamtapeConfig: (updates) =>
         set((s) => ({ streamtapeConfig: { ...(s.streamtapeConfig || defaultStreamtapeConfig), ...updates } })),
+      setDoodstreamConfig: (updates) =>
+        set((s) => ({ doodstreamConfig: { ...(s.doodstreamConfig || defaultDoodstreamConfig), ...updates } })),
+      setKeepAliveConfig: (updates) =>
+        set((s) => ({ keepAliveConfig: { ...(s.keepAliveConfig || defaultKeepAliveConfig), ...updates } })),
       setTelegramConfig: (updates) =>
         set((s) => ({ telegramConfig: { ...(s.telegramConfig || defaultTelegramConfig), ...updates } })),
       setStorytellerConfig: (updates) =>

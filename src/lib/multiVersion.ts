@@ -11,17 +11,21 @@ export type MediaSourceVersion = {
   sizeBytes?: number;
   container?: string;
   isLocal: boolean;
-  priority: number; // 1 = Local, 2 = Streamtape CDN, 3 = Primary Cloud Remote
+  priority: number; // 1 = Local, 2 = Streamtape CDN, 3 = DoodStream CDN, 4 = Primary Cloud Remote
   addedAt?: number;
-  sourceType?: "local" | "streamtape" | "remote";
+  sourceType?: "local" | "streamtape" | "doodstream" | "remote";
   expiresAt?: number;
+  lastKeepAliveAt?: number;
+  shareUrl?: string;
+  iteration?: number;
 };
 
 /**
- * Strict 3-tier rule-based priority:
+ * Strict 4-tier rule-based priority:
  * Priority 1: True Local Disk
- * Priority 2: Streamtape CDN Edge Cache (offloads cloud API & bandwidth)
- * Priority 3: Primary Cloud Remote (OpenDrive, GDrive, OneDrive, Seedbox)
+ * Priority 2: Streamtape CDN Edge Cache (Tier 1 offload)
+ * Priority 3: DoodStream CDN Rolling Relay (Tier 2 fallback)
+ * Priority 4: Primary Cloud Remote (OpenDrive, GDrive, OneDrive, Seedbox)
  */
 export function calculateVersionPriority(
   remoteName: string,
@@ -34,14 +38,23 @@ export function calculateVersionPriority(
   if (rn.includes("streamtape") || rp.includes("streamtape")) {
     return 2;
   }
-  return 3;
+  if (rn.includes("dood") || rp.includes("dood")) {
+    return 3;
+  }
+  return 4;
 }
 
 export function createVersionFromItem(item: MediaItem, isLocal = false): MediaSourceVersion {
   const remoteName =
     item.remotePath.includes(":") ? item.remotePath.split(":")[0] : "remote";
   const priority = calculateVersionPriority(remoteName, item.remotePath, isLocal);
-  const sourceType = isLocal ? "local" : priority === 2 ? "streamtape" : "remote";
+  const sourceType = isLocal
+    ? "local"
+    : priority === 2
+    ? "streamtape"
+    : priority === 3
+    ? "doodstream"
+    : "remote";
 
   return {
     id: `${item.id}-${remoteName}-${priority}`,

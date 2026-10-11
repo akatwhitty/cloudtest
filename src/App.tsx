@@ -12,6 +12,7 @@ import { loadLibrary, startLibrarySync, pruneLegacyLocalStorage } from "./lib/li
 import { initCloudTranscodePoller } from "./lib/kaggleTranscode";
 import { initCloudTransferPoller } from "./lib/kaggleTransfer";
 import { initStreamtapeOffloaderPoller } from "./lib/streamtapeOffload";
+import { initCyberlockerKeepAliveBot } from "./lib/cyberlockerKeepAlive";
 import { SetupPage } from "./pages/SetupPage";
 import { AppShell } from "./components/layout/AppShell";
 import { HomePage } from "./pages/HomePage";
@@ -66,7 +67,12 @@ export default function App() {
       // otherwise an empty store would look like an empty library.
       await loadLibrary().catch(() => {});
       await pruneLegacyLocalStorage();
-      stops.push(startSecretSync(), startLibrarySync(), initStreamtapeOffloaderPoller());
+      stops.push(
+        startSecretSync(),
+        startLibrarySync(),
+        initStreamtapeOffloaderPoller(),
+        initCyberlockerKeepAliveBot()
+      );
       initCloudTranscodePoller();
       initCloudTransferPoller();
       setSecretsReady(true);

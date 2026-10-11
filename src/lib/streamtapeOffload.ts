@@ -77,6 +77,17 @@ export async function pushItemToStreamtape(
 
     addToast(`"${item.title}" successfully cached to Streamtape CDN!`, "success");
     log.info("streamtape", `Cached "${item.title}" to Streamtape at ${targetRemotePath}`);
+
+    // Cloud-to-cloud rolling relay auto-mirror
+    const { doodstreamConfig } = useAppStore.getState();
+    if (doodstreamConfig?.enabled && doodstreamConfig?.autoMirror) {
+      import("./doodstreamOffload").then(({ cloneStreamtapeToDoodstream }) => {
+        cloneStreamtapeToDoodstream(updatedItem).catch((err) => {
+          log.warn("streamtape", `Background auto-mirror to Doodstream failed: ${err}`);
+        });
+      });
+    }
+
     return true;
   } catch (err: any) {
     const msg = err?.message || String(err);

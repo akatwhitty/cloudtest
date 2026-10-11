@@ -109,7 +109,13 @@ export function MediaDetailsModal({
   const toggleFavorite = useAppStore((s) => s.toggleFavorite);
   const toggleWatchCompleted = useAppStore((s) => s.toggleWatchCompleted);
   const removeMediaItem = useAppStore((s) => s.removeMediaItem);
+  const libraries = useAppStore((s) => s.libraries);
   const addToast = useToastStore((s) => s.addToast);
+
+  const isGuest = useMemo(
+    () => libraries.some((l) => l.id === item.libraryId && l.isSharedPass),
+    [libraries, item.libraryId]
+  );
 
   const downloads = useDownloadStore((s) => s.downloads);
   const isDownloading = Object.values(downloads).some(
@@ -510,7 +516,7 @@ export function MediaDetailsModal({
                   )}
 
                   {/* DropMB Cloud Offload / Cached Badge (Music, Audiobooks, Books, PDFs) */}
-                  {(item.libraryType === "music" ||
+                  {!isGuest && (item.libraryType === "music" ||
                     item.libraryType === "audiobooks" ||
                     item.libraryType === "books" ||
                     item.filename.toLowerCase().endsWith(".epub") ||
@@ -752,28 +758,39 @@ export function MediaDetailsModal({
 
               {/* Full File Path with 1-click Copy */}
               {tech.fullPath && (
-                <div className="pt-2 border-t border-border/40 flex items-center justify-between gap-2">
-                  <div className="min-w-0 flex-1">
-                    <span className="text-subtle/70 text-[10px] uppercase font-mono block">Full Remote Path</span>
-                    <p className="text-text font-mono text-xs truncate" title={tech.fullPath}>
-                      {tech.fullPath}
-                    </p>
+                isGuest ? (
+                  <div className="pt-2 border-t border-border/40 flex items-center justify-between gap-2">
+                    <div className="min-w-0 flex-1">
+                      <span className="text-subtle/70 text-[10px] uppercase font-mono block">Media Source</span>
+                      <p className="text-text font-mono text-xs truncate">
+                        Cloud Fast Stream
+                      </p>
+                    </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      navigator.clipboard.writeText(tech.fullPath);
-                      setCopiedPath(true);
-                      addToast("Copied full file path to clipboard", "success");
-                      setTimeout(() => setCopiedPath(false), 2000);
-                    }}
-                    className="btn-secondary text-xs py-1.5 px-2.5 flex items-center gap-1.5 shrink-0"
-                    title="Copy full remote path"
-                  >
-                    {copiedPath ? <Check size={12} className="text-emerald-400" /> : <Copy size={12} />}
-                    <span>{copiedPath ? "Copied" : "Copy Path"}</span>
-                  </button>
-                </div>
+                ) : (
+                  <div className="pt-2 border-t border-border/40 flex items-center justify-between gap-2">
+                    <div className="min-w-0 flex-1">
+                      <span className="text-subtle/70 text-[10px] uppercase font-mono block">Full Remote Path</span>
+                      <p className="text-text font-mono text-xs truncate" title={tech.fullPath}>
+                        {tech.fullPath}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard.writeText(tech.fullPath);
+                        setCopiedPath(true);
+                        addToast("Copied full file path to clipboard", "success");
+                        setTimeout(() => setCopiedPath(false), 2000);
+                      }}
+                      className="btn-secondary text-xs py-1.5 px-2.5 flex items-center gap-1.5 shrink-0"
+                      title="Copy full remote path"
+                    >
+                      {copiedPath ? <Check size={12} className="text-emerald-400" /> : <Copy size={12} />}
+                      <span>{copiedPath ? "Copied" : "Copy Path"}</span>
+                    </button>
+                  </div>
+                )
               )}
             </div>
           </div>

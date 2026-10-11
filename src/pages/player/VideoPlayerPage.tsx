@@ -251,6 +251,20 @@ export function VideoPlayerPage() {
       if (fallback) {
         console.warn(`[multiVersion] Fallback triggered from ${failedRemotePath} to ${fallback.remoteName} (${fallback.remotePath})`);
         setActiveVersion(fallback);
+
+        // When Streamtape fails and we fall back to DoodStream (Tier 2),
+        // auto-heal Streamtape in the background with an iterated DMCA filename
+        if (
+          failedRemotePath.toLowerCase().includes("streamtape") &&
+          (fallback.sourceType === "doodstream" || fallback.remoteName.toLowerCase().includes("dood"))
+        ) {
+          import("../../lib/doodstreamOffload").then(({ cloneDoodstreamToStreamtape }) => {
+            cloneDoodstreamToStreamtape(item).catch((err) => {
+              console.warn("Background auto-healing to Streamtape failed:", err);
+            });
+          });
+        }
+
         return true;
       }
       return false;
@@ -264,10 +278,14 @@ export function VideoPlayerPage() {
     window.dispatchEvent(new CustomEvent("rcloneflix:stop-audio"));
   }, [setAudioState]);
 
+  const parentLib = useMemo(
+    () => libraries.find((l) => l.id === item?.libraryId),
+    [libraries, item?.libraryId]
+  );
+
   // Guard: If this item belongs to an expired shared pass library, immediately block playback
   useEffect(() => {
     if (!item?.libraryId) return;
-    const parentLib = libraries.find((l) => l.id === item.libraryId);
     if (
       parentLib?.isSharedPass &&
       (parentLib.isExpired || (parentLib.expiresAt && Date.now() >= parentLib.expiresAt))
@@ -1384,9 +1402,17 @@ export function VideoPlayerPage() {
                       <span className="text-[10px] uppercase font-bold tracking-wider px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">
                         Local File
                       </span>
+                    ) : parentLib?.isSharedPass ? (
+                      <span className="text-[10px] uppercase font-bold tracking-wider px-2 py-0.5 rounded bg-amber-500/20 text-amber-400 border border-amber-500/30">
+                        Cloud Fast Stream
+                      </span>
                     ) : activeVersion?.sourceType === "streamtape" ? (
                       <span className="text-[10px] uppercase font-bold tracking-wider px-2 py-0.5 rounded bg-amber-500/20 text-amber-400 border border-amber-500/30">
                         Streamtape CDN
+                      </span>
+                    ) : activeVersion?.sourceType === "doodstream" ? (
+                      <span className="text-[10px] uppercase font-bold tracking-wider px-2 py-0.5 rounded bg-cyan-500/20 text-cyan-400 border border-cyan-500/30">
+                        DoodStream CDN
                       </span>
                     ) : activeVersion?.remoteName ? (
                       <span className="text-[10px] uppercase font-bold tracking-wider px-2 py-0.5 rounded bg-blue-500/20 text-blue-400 border border-blue-500/30">

@@ -20,6 +20,7 @@ import { AddToPlaylistButton } from "../../components/playlist/AddToPlaylistButt
 import { useArtwork } from "../../lib/artwork";
 import { extractMediaTechnicalSpecs } from "../../lib/mediaInfo";
 import { pushItemToStreamtape } from "../../lib/streamtapeOffload";
+import { pushItemToDoodstream } from "../../lib/doodstreamOffload";
 import {
   offloadAudioItemToDropmb,
   isDropmbUrl,
@@ -39,9 +40,10 @@ import { KaggleAlignModal } from "../../components/audiobooks/KaggleAlignModal";
 export function MediaDetailPage() {
   const location = useLocation();
   const navigate = useNavigate();
-  const { mediaItems, watchProgress, whispersyncPairs, setAudioState, toggleWatchCompleted } = useAppStore();
+  const { mediaItems, watchProgress, whispersyncPairs, setAudioState, toggleWatchCompleted, libraries } = useAppStore();
   const [showPairModal, setShowPairModal] = useState(false);
   const [showKaggleAlign, setShowKaggleAlign] = useState(false);
+  const [pushingToDoodstream, setPushingToDoodstream] = useState(false);
 
   const rawItem = (location.state?.item ?? {}) as MediaItem;
 
@@ -64,6 +66,11 @@ export function MediaDetailPage() {
     }
     return rawItem;
   }, [rawItem, mediaItems]);
+
+  const isGuest = useMemo(
+    () => libraries.some((l) => l.id === item.libraryId && l.isSharedPass),
+    [libraries, item.libraryId]
+  );
 
   const isBookOrAudio = isEbookItem(item) || isAudiobookItem(item);
   const isEbook = isEbookItem(item);
@@ -345,7 +352,21 @@ export function MediaDetailPage() {
                         >
                           <div className="flex items-center gap-2 w-full justify-between">
                             <span className="text-sm font-medium text-white truncate">
-                              {ver.isLocal ? "Local Storage" : ver.sourceType === "streamtape" ? "Streamtape CDN" : ver.remoteName}
+                              {isGuest
+                                ? ver.isLocal
+                                  ? "Local Storage"
+                                  : ver.sourceType === "streamtape" || ver.remoteName === "streamtape"
+                                  ? "Fast Cloud Stream"
+                                  : ver.sourceType === "doodstream" || ver.remoteName === "doodstream"
+                                  ? "Standard Cloud Stream"
+                                  : "Cloud Stream"
+                                : ver.isLocal
+                                ? "Local Storage"
+                                : ver.sourceType === "streamtape"
+                                ? "Streamtape CDN"
+                                : ver.sourceType === "doodstream"
+                                ? "DoodStream CDN"
+                                : ver.remoteName}
                             </span>
                             {ver.isLocal && (
                               <span className="text-[10px] bg-emerald-500/20 text-emerald-400 px-1.5 py-0.5 rounded font-mono font-bold shrink-0">
@@ -357,14 +378,19 @@ export function MediaDetailPage() {
                                 Priority 2
                               </span>
                             )}
-                            {!ver.isLocal && ver.sourceType !== "streamtape" && (
-                              <span className="text-[10px] bg-blue-500/20 text-blue-400 px-1.5 py-0.5 rounded font-mono font-bold shrink-0">
+                            {ver.sourceType === "doodstream" && (
+                              <span className="text-[10px] bg-cyan-500/20 text-cyan-400 px-1.5 py-0.5 rounded font-mono font-bold shrink-0">
                                 Priority 3
+                              </span>
+                            )}
+                            {!ver.isLocal && ver.sourceType !== "streamtape" && ver.sourceType !== "doodstream" && (
+                              <span className="text-[10px] bg-blue-500/20 text-blue-400 px-1.5 py-0.5 rounded font-mono font-bold shrink-0">
+                                Priority 4
                               </span>
                             )}
                           </div>
                           <span className="text-xs text-subtle font-mono truncate max-w-full mt-0.5">
-                            {ver.remotePath}
+                            {isGuest ? "Cloud Optimized Stream" : ver.remotePath}
                           </span>
                         </button>
                       ))}
@@ -481,44 +507,101 @@ export function MediaDetailPage() {
                 </button>
               )}
 
-              {/* Streamtape Push or Cached Badge */}
+              {/* Cyberlocker Push or Cached Badges */}
               {(item.libraryType === "movies" || item.libraryType === "tv") && (
-                item.versions?.some(
-                  (v) =>
-                    v.sourceType === "streamtape" ||
-                    v.remoteName === "streamtape" ||
-                    v.remotePath.toLowerCase().startsWith("streamtape:")
-                ) ? (
-                  <div
-                    className="btn-secondary opacity-80 cursor-default flex items-center gap-2 px-4 py-3 text-amber-400 border border-amber-500/30"
-                    title="Cached on Streamtape CDN for zero cloud remote API consumption"
-                  >
-                    <CheckCircle2 size={16} />
-                    <span>Streamtape Cached</span>
-                  </div>
+                isGuest ? (
+                  item.versions?.some(
+                    (v) =>
+                      v.sourceType === "streamtape" ||
+                      v.sourceType === "doodstream" ||
+                      v.remoteName === "streamtape" ||
+                      v.remoteName === "doodstream" ||
+                      v.remotePath.toLowerCase().startsWith("streamtape:") ||
+                      v.remotePath.toLowerCase().startsWith("doodstream:")
+                  ) ? (
+                    <div
+                      className="btn-secondary opacity-80 cursor-default flex items-center gap-2 px-4 py-3 text-amber-400 border border-amber-500/30"
+                      title="Optimized Cloud Fast Stream ready"
+                    >
+                      <CheckCircle2 size={16} />
+                      <span>Cloud Fast Stream</span>
+                    </div>
+                  ) : null
                 ) : (
-                  <button
-                    onClick={async () => {
-                      setPushingToStreamtape(true);
-                      await pushItemToStreamtape(item);
-                      setPushingToStreamtape(false);
-                    }}
-                    disabled={pushingToStreamtape}
-                    className="btn-secondary flex items-center gap-2 px-4 py-3 text-amber-400 border border-amber-500/30 hover:border-amber-400 transition-colors"
-                    title="Offload video streaming to Streamtape CDN cache"
-                  >
-                    {pushingToStreamtape ? (
-                      <Loader2 size={16} className="animate-spin text-amber-400" />
+                  <>
+                    {/* Streamtape Tier 1 Offload */}
+                    {item.versions?.some(
+                      (v) =>
+                        v.sourceType === "streamtape" ||
+                        v.remoteName === "streamtape" ||
+                        v.remotePath.toLowerCase().startsWith("streamtape:")
+                    ) ? (
+                      <div
+                        className="btn-secondary opacity-80 cursor-default flex items-center gap-2 px-4 py-3 text-amber-400 border border-amber-500/30"
+                        title="Cached on Streamtape CDN for zero cloud remote API consumption"
+                      >
+                        <CheckCircle2 size={16} />
+                        <span>Streamtape Cached</span>
+                      </div>
                     ) : (
-                      <CloudUpload size={16} />
+                      <button
+                        onClick={async () => {
+                          setPushingToStreamtape(true);
+                          await pushItemToStreamtape(item);
+                          setPushingToStreamtape(false);
+                        }}
+                        disabled={pushingToStreamtape}
+                        className="btn-secondary flex items-center gap-2 px-4 py-3 text-amber-400 border border-amber-500/30 hover:border-amber-400 transition-colors"
+                        title="Offload video streaming to Streamtape CDN cache"
+                      >
+                        {pushingToStreamtape ? (
+                          <Loader2 size={16} className="animate-spin text-amber-400" />
+                        ) : (
+                          <CloudUpload size={16} />
+                        )}
+                        <span>{pushingToStreamtape ? "Pushing to CDN…" : "Push to Streamtape"}</span>
+                      </button>
                     )}
-                    <span>{pushingToStreamtape ? "Pushing to CDN…" : "Push to Streamtape"}</span>
-                  </button>
+
+                    {/* DoodStream Tier 2 Rolling Relay */}
+                    {item.versions?.some(
+                      (v) =>
+                        v.sourceType === "doodstream" ||
+                        v.remoteName === "doodstream" ||
+                        v.remotePath.toLowerCase().startsWith("doodstream:")
+                    ) ? (
+                      <div
+                        className="btn-secondary opacity-80 cursor-default flex items-center gap-2 px-4 py-3 text-cyan-400 border border-cyan-500/30"
+                        title="Mirrored to DoodStream CDN for 60-day fallback relay"
+                      >
+                        <CheckCircle2 size={16} />
+                        <span>DoodStream Cached</span>
+                      </div>
+                    ) : (
+                      <button
+                        onClick={async () => {
+                          setPushingToDoodstream(true);
+                          await pushItemToDoodstream(item);
+                          setPushingToDoodstream(false);
+                        }}
+                        disabled={pushingToDoodstream}
+                        className="btn-secondary flex items-center gap-2 px-4 py-3 text-cyan-400 border border-cyan-500/30 hover:border-cyan-400 transition-colors"
+                        title="Mirror video streaming to DoodStream CDN relay"
+                      >
+                        {pushingToDoodstream ? (
+                          <Loader2 size={16} className="animate-spin text-cyan-400" />
+                        ) : (
+                          <CloudUpload size={16} />
+                        )}
+                        <span>{pushingToDoodstream ? "Mirroring to CDN…" : "Push to DoodStream"}</span>
+                      </button>
+                    )}
+                  </>
                 )
               )}
 
-              {/* DropMB Audio/Book Offload, Share Link & Expiration */}
-              {(item.libraryType === "music" || item.libraryType === "audiobooks" || item.libraryType === "books") && (
+              {/* DropMB Audio/Book Offload, Share Link & Expiration (Hidden for Guests) */}
+              {!isGuest && (item.libraryType === "music" || item.libraryType === "audiobooks" || item.libraryType === "books") && (
                 (() => {
                   const dropmbVer = item.versions?.find(
                     (v) =>

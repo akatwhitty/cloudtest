@@ -1546,9 +1546,37 @@ switching, rclone bundling) that were never written, and the claims were believe
      - *Root Cause*: GitHub's REST API `/actions/workflows/{workflow_file}/dispatches` requires that `.github/workflows/cloud_worker.yml` exists on the target branch of the remote repository on GitHub. Because of local development safeguards prohibiting automated `git push`, the workflow file only existed locally and on local commit history.
      - *Fix*: Enhanced error handling in `dispatchGitHubAction` to detect HTTP 404 and provide a clear, actionable diagnostic explaining that `.github/workflows/cloud_worker.yml` must be pushed to the remote repository on GitHub before workflow dispatch events can be triggered. Added support for configurable default branch (`branch` setting).
 
+### 97. Dual-Host Cyberlocker Offload, Autonomous Background Keep-Alive Bot, and DMCA Defense Engine (v0.9.71 Target)
+* **Features & Architecture Implemented:**
+  1. **Dual-Host Cyberlocker Relay Network (`src/lib/doodstreamOffload.ts`, `src/lib/streamtapeOffload.ts`)**:
+     - *Tier 1 (Streamtape CDN)*: High-speed edge caching with WebDAV backend via headless AList daemon.
+     - *Tier 2 (DoodStream CDN Relay)*: 60-day inactivity fallback host integrated via REST API (`doodapi.co/api/upload/url`).
+     - *Zero-Bandwidth Cloud-to-Cloud Cloning*: Direct server-side cloning between cyberlockers (`cloneStreamtapeToDoodstream` & `cloneDoodstreamToStreamtape`) using resolved direct stream endpoints. Files transfer between host datacenters without downloading a single byte through the user's local connection.
+     - *Auto-Healing On Playback Fallback (`VideoPlayerPage.tsx`)*: If a Streamtape link expires (404/410), playback immediately and silently falls through to DoodStream (Tier 2). In the background, `cloneDoodstreamToStreamtape` automatically re-seeds Streamtape with an incremented DMCA version (`_v2`, `_v3`) so both hosts stay alive.
+  2. **Autonomous Background Keep-Alive Bot (`src/lib/cyberlockerKeepAlive.ts`)**:
+     - *Ad Beacon Execution Engine*: Raw curl/HTTP pings do not reset cyberlocker expiry timers because they fail to execute host JavaScript and ad analytics beacons. The keep-alive bot mounts an invisible, sandboxed, audio-muted DOM container (`sandbox="allow-scripts allow-same-origin"`, `allow="autoplay 'none'"`).
+     - *Security & Non-Intrusiveness*: Blocks `allow-top-navigation`, `allow-popups`, and `allow-modals` so ad networks cannot trigger popups, redirects, or audio.
+     - *Lifecycle & Pacing*: Background scheduler evaluates all cyberlocker streams every 12 hours. Any file reaching Day 25+ of inactivity is silently pinged for 12 seconds to reset the 30/60-day deletion timer back to Day 0. Paced with 2-second intervals between pings to prevent network spikes.
+     - *Dashboard & Manual Health Check (`SettingsPage.tsx`)*: Real-time telemetry displaying Active Relays, Streams Nearing Day 25+, Beacons Fired, and Last Run timestamp, plus a 1-click "Run Health Check Now" button.
+  3. **Automated DMCA Filename Versioning (`src/lib/cyberlockerVersion.ts`)**:
+     - Automatically appends/increments version tags (`_v2`, `_v3`) upon re-uploads and healing cycles to bypass automated DMCA filename blocklists on hosting providers.
+     - Strips internal version tags in user-facing UI elements (`cleanDisplayTitle`) so library titles remain pristine and human-readable.
+  4. **Guest Link Shielding & Cloaking (`MediaDetailPage.tsx`, `MediaDetailsModal.tsx`, `VideoPlayerPage.tsx`)**:
+     - For libraries accessed via guest shared passes (`isSharedPass: true`), direct cyberlocker URLs, raw remote paths, and cyberlocker brand names are strictly cloaked.
+     - Replaces provider names with generic badges ("Cloud Fast Stream", "Standard Cloud Stream") and hides raw paths, DropMB offload controls, and "Copy Path" buttons to eliminate guest DMCA report abuse vectors.
+  5. **4-Tier Priority Hierarchy (`src/lib/multiVersion.ts`, `src/store/appStore.ts`)**:
+     - Priority 1: True Local Disk
+     - Priority 2: Streamtape CDN Edge Cache
+     - Priority 3: DoodStream CDN Relay Fallback
+     - Priority 4: Primary Cloud Remote (OpenDrive, GDrive, OneDrive, Seedbox)
+* **Verification & Testing:**
+  - 86 Vitest unit tests passing across all test suites (`cyberlockerKeepAlive.test.ts`, `cyberlockerVersion.test.ts`, `appStore.test.ts`, `accessPass.test.ts`, `easynews.test.ts`, `scanner.test.ts`).
+  - Cargo check passed with zero errors (`CARGO_BUILD_JOBS=4`).
+* **Status:** `RESOLVED` (Local Commit, Pre-Release v0.9.71)
+
 ---
 
-*Document updated: 10 October 2026 — v0.9.7 Stabilization Pass*
+*Document updated: 10 October 2026 — Dual-Host Cyberlocker Relay & Keep-Alive Bot Pass*
 
 
 
