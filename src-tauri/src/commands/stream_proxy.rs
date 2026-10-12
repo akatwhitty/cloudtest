@@ -10,14 +10,16 @@ static PROXY_INIT: OnceCell<u16> = OnceCell::const_new();
 /// Infers the required Referer header for CDNs that restrict playback by referrer domain.
 pub fn infer_referer(target_url: &str) -> String {
     let lower = target_url.to_lowercase();
-    if lower.contains("vidmoly") {
+    if lower.contains("vidmoly") || lower.contains("vmpx.online") {
         "https://vidmoly.biz/".to_string()
-    } else if lower.contains("saturn.") || lower.contains("jupiter.") || lower.contains("moviebite") {
+    } else if lower.contains("saturn.") || lower.contains("jupiter.") || lower.contains("moviebite") || lower.contains("tnmr.org") || lower.contains("hakunaymatata") || lower.contains("bright67") {
         "https://moviebite.org/".to_string()
     } else if lower.contains("pornhub") || lower.contains("phncdn") {
         "https://www.pornhub.com/".to_string()
-    } else if lower.contains("cinextream") || lower.contains("workers.dev") || lower.contains("dramahot") {
+    } else if lower.contains("cinextream") || lower.contains("workers.dev") || lower.contains("dramahot") || lower.contains("drama1") {
         "https://cinextream.cc/".to_string()
+    } else if lower.contains("vidara.to") || lower.contains("gosbagotui.com") {
+        "https://vidara.to/".to_string()
     } else if lower.contains("ok.ru") || lower.contains("vkuser.net") || lower.contains("okcdn.ru") {
         "https://ok.ru/".to_string()
     } else if lower.contains("vk.com") || lower.contains("vk.ru") || lower.contains("vkvideo.ru") {
@@ -47,14 +49,16 @@ pub fn infer_referer(target_url: &str) -> String {
 /// Infers the matching Origin header (without trailing slash) for CDNs enforcing origin protection.
 pub fn infer_origin(referer_or_url: &str) -> String {
     let lower = referer_or_url.to_lowercase();
-    if lower.contains("vidmoly") {
+    if lower.contains("vidmoly") || lower.contains("vmpx.online") {
         "https://vidmoly.biz".to_string()
-    } else if lower.contains("saturn.") || lower.contains("jupiter.") || lower.contains("moviebite") {
+    } else if lower.contains("saturn.") || lower.contains("jupiter.") || lower.contains("moviebite") || lower.contains("tnmr.org") || lower.contains("hakunaymatata") || lower.contains("bright67") {
         "https://moviebite.org".to_string()
     } else if lower.contains("pornhub") || lower.contains("phncdn") {
         "https://www.pornhub.com".to_string()
-    } else if lower.contains("cinextream") || lower.contains("workers.dev") || lower.contains("dramahot") {
+    } else if lower.contains("cinextream") || lower.contains("workers.dev") || lower.contains("dramahot") || lower.contains("drama1") {
         "https://cinextream.cc".to_string()
+    } else if lower.contains("vidara.to") || lower.contains("gosbagotui.com") {
+        "https://vidara.to".to_string()
     } else if lower.contains("ok.ru") || lower.contains("vkuser.net") || lower.contains("okcdn.ru") {
         "https://ok.ru".to_string()
     } else if lower.contains("vk.com") || lower.contains("vk.ru") || lower.contains("vkvideo.ru") {
@@ -270,13 +274,14 @@ Upstream error: {}",
     let status = upstream_resp.status();
     let headers = upstream_resp.headers().clone();
 
-    let content_type = headers
+    let mut content_type = headers
         .get("content-type")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("application/octet-stream")
         .to_string();
 
     let is_m3u8 = target_url.contains(".m3u8")
+        || path.contains(".m3u8")
         || content_type.contains("mpegurl")
         || content_type.contains("application/x-mpegurl")
         || content_type.contains("application/vnd.apple.mpegurl");
@@ -302,6 +307,24 @@ Connection: close\r\n\r\n",
         socket.write_all(rewritten.as_bytes()).await?;
     } else {
         // Stream media chunk / video bytes
+        let lower_target = target_url.to_lowercase();
+        let lower_path = path.to_lowercase();
+        if lower_path.contains("segment.ts")
+            || lower_target.contains(".ts")
+            || lower_target.contains(".ts.jpg")
+            || lower_target.contains(".ts.png")
+            || content_type.contains("video/mp2t")
+            || content_type.contains("image/")
+        {
+            content_type = "video/mp2t".to_string();
+        } else if lower_path.contains("segment.mp4")
+            || lower_target.contains(".mp4")
+            || lower_target.contains(".m4s")
+            || content_type.contains("video/mp4")
+        {
+            content_type = "video/mp4".to_string();
+        }
+
         let mut header_str = format!(
             "HTTP/1.1 {} {}\r\n\
 Access-Control-Allow-Origin: *\r\n\
@@ -372,7 +395,6 @@ fn rewrite_m3u8_playlist(
     };
 
     let mut out = String::with_capacity(content.len() + 1024);
-    let proxy_base = format!("http://127.0.0.1:{}/stream", proxy_port);
 
     for line in content.lines() {
         let trimmed = line.trim();
@@ -389,9 +411,15 @@ fn rewrite_m3u8_playlist(
                 if let Some(uri_end) = after.find('"') {
                     let raw_uri = &after[..uri_end];
                     if let Ok(resolved) = base.join(raw_uri) {
+                        let endpoint = if resolved.as_str().contains(".m4s") || resolved.as_str().contains(".mp4") {
+                            "segment.mp4"
+                        } else {
+                            "segment.ts"
+                        };
                         let proxied = format!(
-                            "http://127.0.0.1:{}/stream?url={}&referer={}",
+                            "http://127.0.0.1:{}/{}?url={}&referer={}",
                             proxy_port,
+                            endpoint,
                             url_encode(resolved.as_str()),
                             url_encode(referer)
                         );
@@ -412,10 +440,20 @@ fn rewrite_m3u8_playlist(
         } else {
             // Line is a media segment URL or child playlist URL
             if let Ok(resolved) = base.join(trimmed) {
+                let resolved_str = resolved.as_str();
+                let lower_resolved = resolved_str.to_lowercase();
+                let endpoint = if lower_resolved.contains(".m3u8") {
+                    "playlist.m3u8"
+                } else if lower_resolved.contains(".mp4") || lower_resolved.contains(".m4s") {
+                    "segment.mp4"
+                } else {
+                    "segment.ts"
+                };
                 let proxied_url = format!(
-                    "{}?url={}&referer={}",
-                    proxy_base,
-                    url_encode(resolved.as_str()),
+                    "http://127.0.0.1:{}/{}?url={}&referer={}",
+                    proxy_port,
+                    endpoint,
+                    url_encode(resolved_str),
                     url_encode(referer)
                 );
                 out.push_str(&proxied_url);

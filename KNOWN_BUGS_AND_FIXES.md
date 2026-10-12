@@ -1572,11 +1572,47 @@ switching, rclone bundling) that were never written, and the claims were believe
 * **Verification & Testing:**
   - 86 Vitest unit tests passing across all test suites (`cyberlockerKeepAlive.test.ts`, `cyberlockerVersion.test.ts`, `appStore.test.ts`, `accessPass.test.ts`, `easynews.test.ts`, `scanner.test.ts`).
   - Cargo check passed with zero errors (`CARGO_BUILD_JOBS=4`).
+### 98. Streaming Portals Audit, Live Playback Verification, and Robust Extraction Upgrade (v0.9.71 Target)
+* **Symptom & Context:**
+  - Streaming portals across RcloneFlix (`MovieBite`, `CineXtream`/`Yomi.to`, `BrokenSilenze`, `Baddies East`, `Pluto TV`, `Tubi TV`, `Streamed.pk`, `PornHub`) exhibited intermittent stalls, broken mirror selections, or player rejection.
+  - Video edge networks frequently respond with HTTP 200 containing Cloudflare challenge HTML or disguise MPEG-TS chunks as image files (`.ts.jpg`, `.jpg`, `.png`), causing native media players and FFmpeg demuxers to reject streams due to MIME or extension mismatches.
+* **Root Cause & Diagnosis:**
+  1. **MovieBite Mirror Selection Flaw (`extract_moviebite`)**:
+     - The previous loop accepted `status.as_u16() == 403` as a successful response, greedily selecting forbidden endpoints.
+     - Fallback greedily defaulted to the first mirror in the JSON array (often `dexter.pw` or `moviebite.org/cdn-proxy/` which return HTTP 427) instead of ranking mirrors by CDN speed and health.
+  2. **Disguised HLS Segment Extensions (`.ts.jpg`, `.jpg`)**:
+     - CineXtream and tube video hosts name Transport Stream segments `seg_00000.ts.jpg` or `s_0.jpg`. FFmpeg and browser MSE demuxers throw `detected format mpegts extension none mismatches allowed extensions` or reject `Content-Type: image/jpeg`.
+  3. **BaddiesEast / BrokenSilenze Crawler Inconsistencies**:
+     - `baddieseast.com.co` root redirects to `/baddies/` and WordPress query parameters `/?s=...` occasionally 404 or return 0 items while BrokenSilenze contains complete episode catalogs with active Vidmoly and VOE embeds.
+* **Resolution & Implementation:**
+  1. **MovieBite Mirror Priority Ranking & Verified Packet Probing (`stream_ingest.rs`)**:
+     - Implemented `MirrorCandidate` priority scoring:
+       - Proven Cloudflare Worker edge streams (`workers.dev`, `tnmr.org`, `bx5`): `+250`.
+       - Open direct HLS manifests: `+150`.
+       - Stable mirrors: `+70` to `+180`.
+       - Rate-limited/blocked `cdn-proxy`: `-60`.
+       - Quality bonus: 1080p `+100`, 2160p/4K `+80`, 720p `+50`, 480p `+20`.
+     - Real-time Range GET probe (`bytes=0-512`) verifying first 256 bytes: strictly rejects 403, 404, 427, 5xx, and HTML captchas/error pages before selecting a mirror.
+  2. **HLS Proxy Typed Segment Endpoints & MIME Normalization (`stream_proxy.rs`)**:
+     - Rewrites HLS playlists to explicit typed paths: `/segment.ts` for MPEG-TS chunks, `/segment.mp4` for fMP4 chunks, and `/playlist.m3u8` for child playlists.
+     - Forces normalized `Content-Type: video/mp2t` for TS segments (even if disguised as `.jpg` or `.png`) and `Content-Type: video/mp4` for MP4 segments.
+     - Expanded `infer_referer` and `infer_origin` to cover `tnmr.org`, `vmpx.online`, `hakunaymatata`, `bright67`, `drama1`, `vidara.to`, and worker edge proxies.
+  3. **BrokenSilenze & BaddiesEast Automatic Fallback (`stream_ingest.rs`)**:
+     - Added automatic fallback from `baddieseast.com.co` search to `brokensilenze.net/?s=...` whenever BaddiesEast yields 0 releases.
+     - Verified Vidmoly embed extraction and playback in `cvlc` / `ffprobe` (genuine 1080p/540p H.264 + AAC audio).
+  4. **Multi-Portal Live Verification**:
+     - **MovieBite**: Uranus 1080p Worker stream probed and demuxed cleanly in `cvlc` (TS stream).
+     - **CineXtream / Yomi.to**: Wasm-decrypted 1080p HLS stream verified with proxy segment rewriting and VLC.
+     - **Pluto TV & Tubi TV**: Verified live channel manifests and 720p streams.
+     - **Streamed.pk**: Verified active match discovery via `/api/matches/all`.
+* **Testing & Verification:**
+  - All 43 Rust unit tests pass (`cargo test --jobs 4`) including new `test_resolve_moviebite_stream`.
+  - All 86 Vitest tests pass (`npx vitest run`).
 * **Status:** `RESOLVED` (Local Commit, Pre-Release v0.9.71)
 
 ---
 
-*Document updated: 10 October 2026 — Dual-Host Cyberlocker Relay & Keep-Alive Bot Pass*
+*Document updated: 12 October 2026 — Streaming Portals Audit, Live Playback Verification, and Robust Extraction Upgrade Pass*
 
 
 

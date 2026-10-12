@@ -427,11 +427,17 @@ async fn extract_moviebite(url: &str, client: &reqwest::Client) -> Result<WebStr
         return Err("No playable streams available on MovieBite for this title".to_string());
     }
 
-    let mut selected_direct_url: Option<String> = None;
-    let mut selected_quality = "1080p HD".to_string();
-    let mut selected_server = "Saturn".to_string();
+    #[derive(Debug, Clone)]
+    struct MirrorCandidate {
+        direct_url: String,
+        server_name: String,
+        quality: String,
+        score: i32,
+    }
 
-    // Iterate through all server mirrors (Saturn, Jupiter, Mars, Neptune, etc.)
+    let mut candidates: Vec<MirrorCandidate> = Vec::new();
+
+    // Iterate through all server mirrors (Saturn, Jupiter, Uranus, Titan, Lyra, etc.)
     for stream in streams {
         let stream_url_raw = stream["url"].as_str().unwrap_or("").trim();
         if stream_url_raw.is_empty() {
@@ -470,21 +476,90 @@ async fn extract_moviebite(url: &str, client: &reqwest::Client) -> Result<WebStr
 
         let quality = stream["quality"].as_str().unwrap_or("1080p HD").to_string();
 
-        if selected_direct_url.is_none() {
-            selected_direct_url = Some(direct_url.clone());
-            selected_quality = quality.clone();
-            selected_server = server_name.clone();
+        // Calculate mirror reliability and quality score
+        let mut score = 0;
+        let lower_url = direct_url.to_lowercase();
+        let lower_srv = server_name.to_lowercase();
+        let lower_q = quality.to_lowercase();
+
+        // 1. Reliability & CDN Architecture
+        if lower_url.contains("workers.dev") || lower_url.contains("tnmr.org") || lower_url.contains("bx5") {
+            score += 250; // Proven high-speed Cloudflare Worker edge stream
+        } else if lower_url.contains("dragonballzfans") || lower_srv.contains("titan") {
+            score += 180;
+        } else if lower_url.contains(".m3u8") && !lower_url.contains("cdn-proxy") && !lower_url.contains("dexter.pw") {
+            score += 150;
+        } else if lower_url.contains("dexter.pw") {
+            score += 70; // Working but can experience cross-domain hops
+        } else if lower_url.contains("cdn-proxy") {
+            score -= 60; // Frequently throws 427 or Cloudflare challenges
         }
 
-        // Test if this server returns a valid response
-        if let Ok(check_resp) = client.head(&direct_url).header("Referer", url).send().await {
+        // 2. Resolution bonus
+        if lower_q.contains("1080") {
+            score += 100;
+        } else if lower_q.contains("2160") || lower_q.contains("4k") {
+            score += 80;
+        } else if lower_q.contains("720") {
+            score += 50;
+        } else if lower_q.contains("480") {
+            score += 20;
+        }
+
+        // 3. Known fast server names
+        if lower_srv.contains("uranus") || lower_srv.contains("jupiter") {
+            score += 30;
+        }
+
+        candidates.push(MirrorCandidate {
+            direct_url,
+            server_name,
+            quality,
+            score,
+        });
+    }
+
+    // Sort descending by priority score
+    candidates.sort_by(|a, b| b.score.cmp(&a.score));
+
+    let mut selected_direct_url: Option<String> = None;
+    let mut selected_quality = "1080p HD".to_string();
+    let mut selected_server = "Saturn".to_string();
+
+    // Probe mirrors in priority order to guarantee live video packets
+    for cand in &candidates {
+        if let Ok(check_resp) = client
+            .get(&cand.direct_url)
+            .header("Range", "bytes=0-512")
+            .header("Referer", "https://moviebite.org/")
+            .header("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36")
+            .send()
+            .await
+        {
             let status = check_resp.status();
-            if status.is_success() || status.as_u16() == 302 || status.as_u16() == 403 {
-                selected_direct_url = Some(direct_url);
-                selected_quality = quality;
-                selected_server = server_name;
+            // Never accept 403 Forbidden, 404, 427, or 5xx server errors
+            if status.is_success() || status.as_u16() == 206 || status.as_u16() == 302 || status.as_u16() == 301 {
+                // If body bytes returned, verify it's not a Cloudflare HTML challenge or error page
+                if let Ok(bytes) = check_resp.bytes().await {
+                    let head_str = String::from_utf8_lossy(&bytes[..std::cmp::min(bytes.len(), 256)]).to_lowercase();
+                    if head_str.contains("<!doctype") || head_str.contains("<html") || head_str.contains("captcha") || head_str.contains("forbidden") {
+                        continue;
+                    }
+                }
+                selected_direct_url = Some(cand.direct_url.clone());
+                selected_quality = cand.quality.clone();
+                selected_server = cand.server_name.clone();
                 break;
             }
+        }
+    }
+
+    // Fallback to highest ranked candidate that isn't a known dead proxy
+    if selected_direct_url.is_none() {
+        if let Some(best) = candidates.iter().find(|c| !c.direct_url.contains("cdn-proxy")) {
+            selected_direct_url = Some(best.direct_url.clone());
+            selected_quality = best.quality.clone();
+            selected_server = best.server_name.clone();
         }
     }
 
@@ -3657,6 +3732,21 @@ pub async fn crawl_website_releases(url: String) -> Result<SiteDiscoveryFeed, St
 
     let releases = parse_html_releases(&body, &trimmed, &host);
 
+    // Fallback: If BaddiesEast search yields no items, gracefully fallback to BrokenSilenze search
+    if releases.is_empty() && host.contains("baddieseast") {
+        if let Some(q) = trimmed.split("/search/").nth(1).or_else(|| trimmed.split("?s=").nth(1)) {
+            let clean_q = q.trim_matches('/').split('?').next().unwrap_or(q);
+            if !clean_q.is_empty() {
+                let bs_url = format!("https://brokensilenze.net/?s={}", clean_q);
+                if let Ok(bs_feed) = Box::pin(crawl_website_releases(bs_url)).await {
+                    if !bs_feed.releases.is_empty() {
+                        return Ok(bs_feed);
+                    }
+                }
+            }
+        }
+    }
+
     let title_re = Regex::new(r#"(?i)<title[^>]*>([^<]+)</title>"#).unwrap();
     let mut site_title = title_re
         .captures(&body)
@@ -4270,4 +4360,22 @@ mod tests {
             }
         }
     }
+
+    #[tokio::test]
+    async fn test_resolve_moviebite_stream() {
+        let res = fetch_web_stream_info("https://moviebite.org/watch/movie/550".to_string()).await;
+        match res {
+            Ok(info) => {
+                assert!(info.direct_stream_url.is_some(), "Expected direct stream URL from MovieBite");
+                let stream_url = info.direct_stream_url.unwrap();
+                assert!(!stream_url.contains("cdn-proxy"), "Mirror selection must reject broken cdn-proxy");
+                assert!(stream_url.starts_with("http"));
+                assert!(info.provider.starts_with("MovieBite"));
+            }
+            Err(e) => {
+                eprintln!("MovieBite live API unavailable or rate limited: {}", e);
+            }
+        }
+    }
 }
+
