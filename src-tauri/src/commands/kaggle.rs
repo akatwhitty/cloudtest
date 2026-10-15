@@ -1366,7 +1366,7 @@ print("=== RcloneFlix Cloud Whisper SMIL Alignment Worker ===")
 print("Allocating Free Kaggle GPU Environment...")
 
 # 1. Install prerequisites
-subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-U", "av>=12.0.0", "faster-whisper", "beautifulsoup4"], check=True)
+subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-U", "av>=12.0.0,<19.0.0", "faster-whisper", "beautifulsoup4"], check=True)
 
 def ensure_rclone():
     if not shutil.which("rclone"):
@@ -1381,7 +1381,7 @@ ensure_rclone()
 # 2. Configure Rclone
 os.makedirs("/root/.config/rclone", exist_ok=True)
 with open("/root/.config/rclone/rclone.conf", "w") as f:
-    f.write("{safe_conf}")
+    f.write("""{safe_conf}""")
 
 # 3. Create workspace
 work_dir = "/tmp/align_workspace"
@@ -1412,6 +1412,10 @@ try:
                 return _orig_av_open(*args, **kwargs)
             raise
     av.open = _safe_av_open
+    if hasattr(av, "container") and hasattr(av.container, "open"):
+        av.container.open = _safe_av_open
+    if hasattr(av, "container") and hasattr(av.container, "core") and hasattr(av.container.core, "open"):
+        av.container.core.open = _safe_av_open
 except Exception as e:
     print(f"Notice on av patching: {{e}}")
 

@@ -117,7 +117,131 @@ jobs:
 
           elif job_type == "whisper_align":
               print("Executing Whisper audio-text alignment pipeline...")
-              # Faster-Whisper / SMIL generation hook
+              subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-U", "av>=12.0.0,<19.0.0", "faster-whisper", "beautifulsoup4"], check=True)
+              import glob, re, zipfile
+              from bs4 import BeautifulSoup
+              import torch
+              try:
+                  import av
+                  _orig_av_open = av.open
+                  def _safe_av_open(*args, **kwargs):
+                      try:
+                          return _orig_av_open(*args, **kwargs)
+                      except TypeError as err:
+                          if "metadata_errors" in str(err):
+                              kwargs.pop("metadata_errors", None)
+                              return _orig_av_open(*args, **kwargs)
+                          raise
+                  av.open = _safe_av_open
+                  if hasattr(av, "container") and hasattr(av.container, "open"):
+                      av.container.open = _safe_av_open
+                  if hasattr(av, "container") and hasattr(av.container, "core") and hasattr(av.container.core, "open"):
+                      av.container.core.open = _safe_av_open
+              except Exception as e:
+                  print(f"Notice on av patching: {e}")
+
+              from faster_whisper import WhisperModel
+
+              work_dir = "/tmp/align_workspace"
+              os.makedirs(work_dir, exist_ok=True)
+              epub_in = os.path.join(work_dir, "input.epub")
+              audio_in = os.path.join(work_dir, "input_audio.m4b")
+              aligned_epub = os.path.join(work_dir, "aligned_book.epub")
+
+              epub_remote = payload.get("epub_remote_path")
+              audio_remote = payload.get("audio_remote_path")
+              output_remote = payload.get("output_remote_path")
+              whisper_model = payload.get("whisper_model", "small")
+
+              print(f"Downloading EPUB from remote: {epub_remote}")
+              subprocess.run(["rclone", "copyto", epub_remote, epub_in], check=True)
+
+              print(f"Downloading Audio from remote: {audio_remote}")
+              subprocess.run(["rclone", "copyto", audio_remote, audio_in], check=True)
+
+              device = "cuda" if torch.cuda.is_available() else "cpu"
+              print(f"Loading faster-whisper model '{whisper_model}' on {device}...")
+              model = WhisperModel(whisper_model, device=device, compute_type="float16" if device == "cuda" else "int8")
+
+              print("Transcribing audiobook track with word-level timing precision...")
+              segments, info = model.transcribe(audio_in, word_timestamps=True, vad_filter=True)
+
+              all_words = []
+              for segment in segments:
+                  if segment.words:
+                      for w in segment.words:
+                          clean_w = re.sub(r'[^\w]', '', w.word.lower())
+                          if clean_w:
+                              all_words.append(dict(word=clean_w, start=w.start, end=w.end))
+
+              print(f"Captured {len(all_words)} aligned word timestamps from audio.")
+
+              unpacked_dir = os.path.join(work_dir, "unpacked")
+              os.makedirs(unpacked_dir, exist_ok=True)
+              with zipfile.ZipFile(epub_in, 'r') as zip_ref:
+                  zip_ref.extractall(unpacked_dir)
+
+              html_files = sorted(glob.glob(os.path.join(unpacked_dir, "**", "*.xhtml"), recursive=True) +
+                                  glob.glob(os.path.join(unpacked_dir, "**", "*.html"), recursive=True))
+
+              print(f"Found {len(html_files)} chapter files in EPUB.")
+              smil_entries = []
+              word_cursor = 0
+              total_words = len(all_words)
+
+              for h_idx, h_path in enumerate(html_files):
+                  if "nav." in h_path or "toc." in h_path:
+                      continue
+                  with open(h_path, "r", encoding="utf-8", errors="ignore") as f:
+                      soup = BeautifulSoup(f.read(), "html.parser")
+
+                  paragraphs = soup.find_all(["p", "h1", "h2", "h3", "li", "blockquote"])
+                  if not paragraphs:
+                      continue
+
+                  smil_pars = []
+                  rel_html = os.path.relpath(h_path, unpacked_dir)
+                  smil_fn = os.path.splitext(os.path.basename(h_path))[0] + ".smil"
+                  smil_path = os.path.join(os.path.dirname(h_path), smil_fn)
+
+                  for p_idx, p in enumerate(paragraphs):
+                      p_text = p.get_text()
+                      p_words = [re.sub(r'[^\w]', '', w.lower()) for w in p_text.split() if re.sub(r'[^\w]', '', w.lower())]
+                      if not p_words:
+                          continue
+
+                      p_id = p.get("id")
+                      if not p_id:
+                          p_id = f"rf_s_{h_idx}_{p_idx}"
+                          p["id"] = p_id
+
+                      start_time = all_words[word_cursor]["start"] if word_cursor < total_words else 0.0
+                      word_cursor = min(total_words - 1, word_cursor + len(p_words))
+                      end_time = all_words[word_cursor]["end"] if word_cursor < total_words else (start_time + 5.0)
+
+                      base_h = os.path.basename(h_path)
+                      smil_pars.append(f'    <par id="par_{p_id}">\n      <text src="{base_h}#{p_id}"/>\n      <audio src="audio.m4b" clipBegin="{start_time:.3f}s" clipEnd="{end_time:.3f}s"/>\n    </par>')
+
+                  if smil_pars:
+                      with open(h_path, "w", encoding="utf-8") as f:
+                          f.write(str(soup))
+                      header = '<?xml version="1.0" encoding="utf-8"?>\n<smil xmlns="http://www.w3.org/ns/SMIL" xmlns:epub="http://www.idpf.org/2007/ops" version="3.0">\n  <body>\n'
+                      footer = '\n  </body>\n</smil>'
+                      smil_content = header + "\n".join(smil_pars) + footer
+                      with open(smil_path, "w", encoding="utf-8") as f:
+                          f.write(smil_content)
+                      smil_entries.append((smil_fn, rel_html))
+
+              with zipfile.ZipFile(aligned_epub, 'w', zipfile.ZIP_DEFLATED) as zip_out:
+                  for foldername, subfolders, filenames in os.walk(unpacked_dir):
+                      for filename in filenames:
+                          filepath = os.path.join(foldername, filename)
+                          arcname = os.path.relpath(filepath, unpacked_dir)
+                          zip_out.write(filepath, arcname)
+
+              print(f"Uploading aligned EPUB back to: {output_remote}")
+              subprocess.run(["rclone", "copyto", aligned_epub, output_remote], check=True)
+              print("=== GitHub Actions Whisper Alignment Succeeded! ===")
 
           elif job_type == "rd_torrent_seed":
               import time, requests
