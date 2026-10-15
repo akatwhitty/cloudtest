@@ -3,11 +3,12 @@ import { useToastStore } from "../store/toastStore";
 import { useCloudTransferStore, dispatchKaggleTransfer, type KaggleTransferRequest } from "./kaggleTransfer";
 import { useCloudTranscodeStore, dispatchKaggleTranscode, type KaggleTranscodeRequest } from "./kaggleTranscode";
 import { useCloudAlignStore, dispatchKaggleAlign, type KaggleAlignRequest } from "./kaggleAligner";
+import { dispatchKaggleRdSeed, type KaggleRdSeedRequest } from "./realDebridSeeder";
 import { fetch as tauriFetch } from "@tauri-apps/plugin-http";
 
 export type CloudWorkerProvider = "kaggle" | "github_actions";
 export type ProviderSelection = "auto" | "kaggle" | "github_actions";
-export type CloudJobType = "rclone_transfer" | "video_transcode" | "whisper_align" | "dropmb_offload";
+export type CloudJobType = "rclone_transfer" | "video_transcode" | "whisper_align" | "dropmb_offload" | "rd_torrent_seed";
 
 async function httpFetch(url: string, init?: RequestInit): Promise<Response> {
   if (typeof window !== "undefined" && (window as any).__TAURI_INTERNALS__) {
@@ -364,6 +365,17 @@ export async function dispatchCloudTask(params: {
     }
     case "whisper_align": {
       const res = await dispatchKaggleAlign(params.payload as KaggleAlignRequest);
+      return {
+        provider: "kaggle",
+        jobId: res.job_id,
+        kernelSlug: res.kernel_slug,
+        url: res.url,
+        status: res.status,
+        reason,
+      };
+    }
+    case "rd_torrent_seed": {
+      const res = await dispatchKaggleRdSeed(params.payload as KaggleRdSeedRequest);
       return {
         provider: "kaggle",
         jobId: res.job_id,

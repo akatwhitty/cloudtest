@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       job_type:
-        description: 'Job Type (rclone_transfer, video_transcode, whisper_align, dropmb_offload)'
+        description: 'Job Type (rclone_transfer, video_transcode, whisper_align, dropmb_offload, rd_torrent_seed)'
         required: true
         default: 'rclone_transfer'
       payload:
@@ -28,7 +28,7 @@ jobs:
       - name: Install Dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y ffmpeg aria2 curl ca-certificates
+          sudo apt-get install -y ffmpeg aria2 mktorrent curl ca-certificates
           curl https://rclone.org/install.sh | sudo bash
           pip install --no-cache-dir requests urllib3
 
@@ -118,6 +118,189 @@ jobs:
           elif job_type == "whisper_align":
               print("Executing Whisper audio-text alignment pipeline...")
               # Faster-Whisper / SMIL generation hook
+
+          elif job_type == "rd_torrent_seed":
+              import time, requests
+              source = payload.get("source_input") or payload.get("source")
+              rd_key = payload.get("rd_api_key")
+              filename = payload.get("filename", "video.mkv")
+              title = payload.get("title", filename)
+
+              if not source or not rd_key:
+                  print("Error: Missing source_input or rd_api_key for rd_torrent_seed")
+                  sys.exit(1)
+
+              print(f"=== Real-Debrid High-Bitrate Torrent Seeding Pipeline ===")
+              print(f"Title: {title}")
+              print(f"Source: {source}")
+
+              os.makedirs("/tmp/rd_work", exist_ok=True)
+              local_file = os.path.join("/tmp/rd_work", filename)
+              torrent_file = os.path.join("/tmp/rd_work", "payload.torrent")
+
+              if source.startswith("http://") or source.startswith("https://"):
+                  print("Downloading source video via HTTP...")
+                  subprocess.run(["aria2c", "-s", "8", "-x", "8", "-o", filename, "--dir", "/tmp/rd_work", source], check=True)
+              else:
+                  print(f"Fetching untouched source video from cloud remote: {source}")
+                  subprocess.run(["rclone", "copyto", source, local_file, "-v", "--stats", "10s"], check=True)
+
+              print("Generating BitTorrent metadata with public open trackers...")
+              trackers = [
+                  "udp://tracker.opentrackr.org:1337/announce",
+                  "udp://open.tracker.cl:1337/announce",
+                  "udp://tracker.torrent.eu.org:451/announce"
+              ]
+              mkt_cmd = ["mktorrent"]
+              for trk in trackers:
+                  mkt_cmd.extend(["-a", trk])
+              mkt_cmd.extend(["-l", "22", "-o", torrent_file, local_file])
+
+              mkt_res = subprocess.run(mkt_cmd)
+              if mkt_res.returncode != 0:
+                  print("Falling back to internal Python bencode torrent generator...")
+                  import hashlib
+                  piece_len = 4 * 1024 * 1024
+                  file_size = os.path.getsize(local_file)
+                  pieces = []
+                  with open(local_file, "rb") as f:
+                      while True:
+                          chunk = f.read(piece_len)
+                          if not chunk: break
+                          pieces.append(hashlib.sha1(chunk).digest())
+
+                  def bencode(obj):
+                      if isinstance(obj, int): return f"i{obj}e".encode()
+                      elif isinstance(obj, str): return f"{len(obj.encode())}:{obj}".encode()
+                      elif isinstance(obj, bytes): return f"{len(obj)}:".encode() + obj
+                      elif isinstance(obj, list): return b"l" + b"".join(bencode(x) for x in obj) + b"e"
+                      elif isinstance(obj, dict):
+                          res = b"d"
+                          for k in sorted(obj.keys()):
+                              res += bencode(k) + bencode(obj[k])
+                          return res + b"e"
+                      raise TypeError(type(obj))
+
+                  torrent_data = {
+                      "announce": trackers[0],
+                      "announce-list": [[t] for t in trackers],
+                      "info": {
+                          "name": filename,
+                          "piece length": piece_len,
+                          "pieces": b"".join(pieces),
+                          "length": file_size
+                      }
+                  }
+                  with open(torrent_file, "wb") as f:
+                      f.write(bencode(torrent_data))
+
+              headers = {"Authorization": f"Bearer {rd_key.strip()}"}
+              print("Uploading torrent metadata to Real-Debrid API...")
+              with open(torrent_file, "rb") as tf:
+                  upload_res = requests.post(
+                      "https://api.real-debrid.com/rest/1.0/torrents/addTorrent",
+                      headers=headers,
+                      files={"file": tf},
+                      timeout=30
+                  )
+
+              if upload_res.status_code not in (200, 201):
+                  print(f"Real-Debrid addTorrent error (HTTP {upload_res.status_code}): {upload_res.text}")
+                  sys.exit(1)
+
+              torrent_id = upload_res.json().get("id")
+              print(f"Real-Debrid Torrent Registered: {torrent_id}")
+
+              requests.post(
+                  f"https://api.real-debrid.com/rest/1.0/torrents/selectFiles/{torrent_id}",
+                  headers=headers,
+                  data={"files": "all"},
+                  timeout=30
+              )
+              print("Selected all files on Real-Debrid.")
+
+              print("Starting high-speed aria2c BitTorrent seeder...")
+              seeder_proc = subprocess.Popen([
+                  "aria2c",
+                  "--enable-dht=true",
+                  "--dht-listen-port=6881",
+                  "--listen-port=6881",
+                  "--seed-ratio=1.0",
+                  "--summary-interval=5",
+                  "--dir=/tmp/rd_work",
+                  torrent_file
+              ])
+
+              print("Waiting for Real-Debrid cache transfer to finish...")
+              poll_start = time.time()
+              completed_info = None
+
+              while time.time() - poll_start < 1200:
+                  time.sleep(5)
+                  try:
+                      info_res = requests.get(
+                          f"https://api.real-debrid.com/rest/1.0/torrents/info/{torrent_id}",
+                          headers=headers,
+                          timeout=15
+                      )
+                      if info_res.status_code == 200:
+                          info = info_res.json()
+                          status = info.get("status")
+                          progress = info.get("progress", 0)
+                          seeders = info.get("seeders", 0)
+                          speed = info.get("speed", 0)
+                          print(f"RD Status: {status} | Progress: {progress}% | Speed: {speed/1024/1024:.2f} MB/s | Seeders: {seeders}")
+                          if status == "downloaded":
+                              completed_info = info
+                              break
+                          if status in ("error", "dead", "magnet_error"):
+                              print(f"Real-Debrid torrent entered error state: {status}")
+                              break
+                  except Exception as e:
+                      print(f"Poll warning: {e}")
+
+              try:
+                  seeder_proc.terminate()
+                  seeder_proc.wait(timeout=5)
+              except Exception:
+                  pass
+
+              if not completed_info:
+                  print("Real-Debrid did not complete caching within the time limit.")
+                  sys.exit(1)
+
+              links = completed_info.get("links", [])
+              if not links:
+                  print("Real-Debrid returned no links for completed torrent.")
+                  sys.exit(1)
+
+              print(f"Unrestricting direct streaming CDN link from RD link: {links[0]}...")
+              unrestrict_res = requests.post(
+                  "https://api.real-debrid.com/rest/1.0/unrestrict/link",
+                  headers=headers,
+                  data={"link": links[0]},
+                  timeout=30
+              )
+
+              if unrestrict_res.status_code != 200:
+                  print(f"Failed to unrestrict link: {unrestrict_res.text}")
+                  sys.exit(1)
+
+              unrestrict_data = unrestrict_res.json()
+              stream_url = unrestrict_data.get("download") or unrestrict_data.get("link")
+
+              print("=== REAL_DEBRID_STREAM_URL_START ===")
+              print(json.dumps({
+                  "status": "complete",
+                  "stream_url": stream_url,
+                  "filename": unrestrict_data.get("filename", filename),
+                  "filesize": unrestrict_data.get("filesize", 0),
+                  "torrent_id": torrent_id
+              }))
+              print("=== REAL_DEBRID_STREAM_URL_END ===")
+
+              shutil.rmtree("/tmp/rd_work", ignore_errors=True)
+              print("✅ Real-Debrid seeding pipeline finished successfully!")
 
           else:
               print(f"Unknown job type: {job_type}. Finished successfully.")

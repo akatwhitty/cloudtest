@@ -185,6 +185,7 @@ pub fn run() {
             commands::kaggle::dispatch_kaggle_transcode,
             commands::kaggle::dispatch_kaggle_transfer,
             commands::kaggle::dispatch_kaggle_align,
+            commands::kaggle::dispatch_kaggle_rd_seed,
             commands::kaggle::get_kaggle_transcode_status,
             commands::kaggle::get_kaggle_transcode_output,
             commands::iptv::fetch_iptv_playlist,

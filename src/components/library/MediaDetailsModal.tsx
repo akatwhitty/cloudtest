@@ -23,6 +23,7 @@ import {
   Globe,
   Tv,
   Cloud,
+  CloudUpload,
   AlertCircle,
   Share2,
 } from "lucide-react";
@@ -36,6 +37,7 @@ import {
   isDropmbUrl,
   extractDropmbShareId,
 } from "../../lib/dropmbOffload";
+import { seedItemToRealDebrid } from "../../lib/realDebridSeeder";
 import {
   useAppStore,
   isItemFavorited,
@@ -97,6 +99,7 @@ export function MediaDetailsModal({
   const [showAudiobookConvert, setShowAudiobookConvert] = useState(false);
   const [showEasynewsSearch, setShowEasynewsSearch] = useState(false);
   const [pushingToDropmb, setPushingToDropmb] = useState(false);
+  const [pushingToRd, setPushingToRd] = useState(false);
 
   const [posterError, setPosterError] = useState(false);
   const [backdropError, setBackdropError] = useState(false);
@@ -105,6 +108,7 @@ export function MediaDetailsModal({
   const posterSrc = useArtwork(item.showPosterUrl || item.posterUrl);
   const backdropSrc = useArtwork(item.backdropUrl || item.showBackdropUrl || item.posterUrl);
 
+  const debridConfig = useAppStore((s) => s.debridConfig);
   const isFavorite = useAppStore((s) => isItemFavorited(item, s.favorites, s.mediaItems));
   const toggleFavorite = useAppStore((s) => s.toggleFavorite);
   const toggleWatchCompleted = useAppStore((s) => s.toggleWatchCompleted);
@@ -622,6 +626,41 @@ export function MediaDetailsModal({
                           <Loader2 size={16} className="animate-spin text-cyan-400" />
                         ) : (
                           <Cloud size={16} />
+                        )}
+                      </button>
+                    )
+                  )}
+
+                  {/* Real-Debrid Untouched 4K/1080p CDN Tier */}
+                  {!isGuest && (item.libraryType === "movies" || item.libraryType === "tv") && debridConfig?.realDebridApiKey && (
+                    item.versions?.some(
+                      (v) =>
+                        v.sourceType === "real-debrid" ||
+                        v.remoteName === "real-debrid" ||
+                        v.remotePath.toLowerCase().includes(".real-debrid.com")
+                    ) ? (
+                      <div
+                        className="flex items-center gap-1.5 px-3 h-10 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-xs font-mono cursor-default shrink-0"
+                        title="Cached on Real-Debrid CDN for untouched 4K/1080p streaming"
+                      >
+                        <Check size={15} className="text-emerald-400" />
+                        <span>Real-Debrid 4K</span>
+                      </div>
+                    ) : (
+                      <button
+                        onClick={async () => {
+                          setPushingToRd(true);
+                          await seedItemToRealDebrid(item);
+                          setPushingToRd(false);
+                        }}
+                        disabled={pushingToRd}
+                        className="flex items-center justify-center w-10 h-10 rounded-xl bg-panel border border-border text-emerald-400 hover:text-emerald-300 hover:bg-emerald-500/10 hover:border-emerald-500/40 transition-colors disabled:opacity-50 shrink-0"
+                        title="Seed untouched original video to Real-Debrid CDN via cloud worker"
+                      >
+                        {pushingToRd ? (
+                          <Loader2 size={16} className="animate-spin text-emerald-400" />
+                        ) : (
+                          <CloudUpload size={16} />
                         )}
                       </button>
                     )

@@ -21,6 +21,7 @@ import { useArtwork } from "../../lib/artwork";
 import { extractMediaTechnicalSpecs } from "../../lib/mediaInfo";
 import { pushItemToStreamtape } from "../../lib/streamtapeOffload";
 import { pushItemToDoodstream } from "../../lib/doodstreamOffload";
+import { seedItemToRealDebrid } from "../../lib/realDebridSeeder";
 import {
   offloadAudioItemToDropmb,
   isDropmbUrl,
@@ -40,10 +41,11 @@ import { KaggleAlignModal } from "../../components/audiobooks/KaggleAlignModal";
 export function MediaDetailPage() {
   const location = useLocation();
   const navigate = useNavigate();
-  const { mediaItems, watchProgress, whispersyncPairs, setAudioState, toggleWatchCompleted, libraries } = useAppStore();
+  const { mediaItems, watchProgress, whispersyncPairs, setAudioState, toggleWatchCompleted, libraries, debridConfig } = useAppStore();
   const [showPairModal, setShowPairModal] = useState(false);
   const [showKaggleAlign, setShowKaggleAlign] = useState(false);
   const [pushingToDoodstream, setPushingToDoodstream] = useState(false);
+  const [pushingToRd, setPushingToRd] = useState(false);
 
   const rawItem = (location.state?.item ?? {}) as MediaItem;
 
@@ -355,6 +357,8 @@ export function MediaDetailPage() {
                               {isGuest
                                 ? ver.isLocal
                                   ? "Local Storage"
+                                  : ver.sourceType === "real-debrid" || ver.remoteName === "real-debrid"
+                                  ? "Ultra 4K Stream"
                                   : ver.sourceType === "streamtape" || ver.remoteName === "streamtape"
                                   ? "Fast Cloud Stream"
                                   : ver.sourceType === "doodstream" || ver.remoteName === "doodstream"
@@ -362,6 +366,8 @@ export function MediaDetailPage() {
                                   : "Cloud Stream"
                                 : ver.isLocal
                                 ? "Local Storage"
+                                : ver.sourceType === "real-debrid" || ver.remoteName === "real-debrid"
+                                ? "Real-Debrid 4K CDN"
                                 : ver.sourceType === "streamtape"
                                 ? "Streamtape CDN"
                                 : ver.sourceType === "doodstream"
@@ -373,19 +379,24 @@ export function MediaDetailPage() {
                                 Priority 1
                               </span>
                             )}
+                            {(ver.sourceType === "real-debrid" || ver.remoteName === "real-debrid") && (
+                              <span className="text-[10px] bg-emerald-500/20 text-emerald-400 px-1.5 py-0.5 rounded font-mono font-bold shrink-0">
+                                Priority 2 (4K CDN)
+                              </span>
+                            )}
                             {ver.sourceType === "streamtape" && (
                               <span className="text-[10px] bg-amber-500/20 text-amber-400 px-1.5 py-0.5 rounded font-mono font-bold shrink-0">
-                                Priority 2
+                                Priority 3
                               </span>
                             )}
                             {ver.sourceType === "doodstream" && (
                               <span className="text-[10px] bg-cyan-500/20 text-cyan-400 px-1.5 py-0.5 rounded font-mono font-bold shrink-0">
-                                Priority 3
+                                Priority 4
                               </span>
                             )}
-                            {!ver.isLocal && ver.sourceType !== "streamtape" && ver.sourceType !== "doodstream" && (
+                            {!ver.isLocal && ver.sourceType !== "streamtape" && ver.sourceType !== "doodstream" && ver.sourceType !== "real-debrid" && ver.remoteName !== "real-debrid" && (
                               <span className="text-[10px] bg-blue-500/20 text-blue-400 px-1.5 py-0.5 rounded font-mono font-bold shrink-0">
-                                Priority 4
+                                Priority 5
                               </span>
                             )}
                           </div>
@@ -595,6 +606,42 @@ export function MediaDetailPage() {
                         )}
                         <span>{pushingToDoodstream ? "Mirroring to CDN…" : "Push to DoodStream"}</span>
                       </button>
+                    )}
+
+                    {/* Real-Debrid Untouched 4K/1080p CDN Tier */}
+                    {debridConfig?.realDebridApiKey && (
+                      item.versions?.some(
+                        (v) =>
+                          v.sourceType === "real-debrid" ||
+                          v.remoteName === "real-debrid" ||
+                          v.remotePath.toLowerCase().includes(".real-debrid.com")
+                      ) ? (
+                        <div
+                          className="btn-secondary opacity-80 cursor-default flex items-center gap-2 px-4 py-3 text-emerald-400 border border-emerald-500/30"
+                          title="Cached on Real-Debrid CDN for untouched 4K/1080p high-bitrate streaming"
+                        >
+                          <CheckCircle2 size={16} />
+                          <span>Real-Debrid 4K Cached</span>
+                        </div>
+                      ) : (
+                        <button
+                          onClick={async () => {
+                            setPushingToRd(true);
+                            await seedItemToRealDebrid(item);
+                            setPushingToRd(false);
+                          }}
+                          disabled={pushingToRd}
+                          className="btn-secondary flex items-center gap-2 px-4 py-3 text-emerald-400 border border-emerald-500/30 hover:border-emerald-400 transition-colors"
+                          title="Seed untouched original video to Real-Debrid CDN via cloud worker"
+                        >
+                          {pushingToRd ? (
+                            <Loader2 size={16} className="animate-spin text-emerald-400" />
+                          ) : (
+                            <CloudUpload size={16} />
+                          )}
+                          <span>{pushingToRd ? "Seeding to RD…" : "Seed to Real-Debrid"}</span>
+                        </button>
+                      )
                     )}
                   </>
                 )

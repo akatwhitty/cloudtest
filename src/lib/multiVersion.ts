@@ -13,7 +13,7 @@ export type MediaSourceVersion = {
   isLocal: boolean;
   priority: number; // 1 = Local, 2 = Streamtape CDN, 3 = DoodStream CDN, 4 = Primary Cloud Remote
   addedAt?: number;
-  sourceType?: "local" | "streamtape" | "doodstream" | "remote";
+  sourceType?: "local" | "streamtape" | "doodstream" | "real-debrid" | "remote";
   expiresAt?: number;
   lastKeepAliveAt?: number;
   shareUrl?: string;
@@ -21,11 +21,12 @@ export type MediaSourceVersion = {
 };
 
 /**
- * Strict 4-tier rule-based priority:
+ * Strict 5-tier rule-based priority:
  * Priority 1: True Local Disk
- * Priority 2: Streamtape CDN Edge Cache (Tier 1 offload)
- * Priority 3: DoodStream CDN Rolling Relay (Tier 2 fallback)
- * Priority 4: Primary Cloud Remote (OpenDrive, GDrive, OneDrive, Seedbox)
+ * Priority 2: Real-Debrid Untouched 4K/1080p CDN
+ * Priority 3: Streamtape CDN Edge Cache (Tier 1 offload)
+ * Priority 4: DoodStream CDN Rolling Relay (Tier 2 fallback)
+ * Priority 5: Primary Cloud Remote (OpenDrive, GDrive, OneDrive, Seedbox)
  */
 export function calculateVersionPriority(
   remoteName: string,
@@ -35,13 +36,16 @@ export function calculateVersionPriority(
   if (isLocal) return 1;
   const rn = (remoteName || "").toLowerCase();
   const rp = (remotePath || "").toLowerCase();
-  if (rn.includes("streamtape") || rp.includes("streamtape")) {
+  if (rn.includes("real-debrid") || rp.includes("real-debrid") || rn.includes("debrid")) {
     return 2;
   }
-  if (rn.includes("dood") || rp.includes("dood")) {
+  if (rn.includes("streamtape") || rp.includes("streamtape")) {
     return 3;
   }
-  return 4;
+  if (rn.includes("dood") || rp.includes("dood")) {
+    return 4;
+  }
+  return 5;
 }
 
 export function createVersionFromItem(item: MediaItem, isLocal = false): MediaSourceVersion {
@@ -51,8 +55,10 @@ export function createVersionFromItem(item: MediaItem, isLocal = false): MediaSo
   const sourceType = isLocal
     ? "local"
     : priority === 2
-    ? "streamtape"
+    ? "real-debrid"
     : priority === 3
+    ? "streamtape"
+    : priority === 4
     ? "doodstream"
     : "remote";
 

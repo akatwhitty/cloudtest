@@ -52,6 +52,16 @@ pub struct KaggleTransferRequest {
     pub streamtape_api_key: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KaggleRdSeedRequest {
+    pub job_id: String,
+    pub source_input: String,
+    pub rd_api_key: String,
+    pub title: String,
+    pub filename: String,
+    pub rclone_config_snippet: Option<String>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct KaggleDispatchResult {
     pub job_id: String,
@@ -1595,5 +1605,318 @@ pub async fn dispatch_kaggle_align(
         })
     } else {
         Err(format!("Kaggle push failed (HTTP {}): {}", status, resp_text))
+    }
+}
+
+fn generate_rd_seed_script(req: &KaggleRdSeedRequest, rclone_conf: &str) -> String {
+    let safe_conf = rclone_conf.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
+    let safe_source = req.source_input.replace('"', "\\\"");
+    let safe_key = req.rd_api_key.replace('"', "\\\"");
+    let safe_filename = req.filename.replace('"', "\\\"");
+    let _safe_title = req.title.replace('"', "\\\"");
+
+    format!(
+r#"#!/usr/bin/env python3
+import os
+import sys
+import subprocess
+import json
+import time
+import shutil
+
+print("=== RcloneFlix Cloud Real-Debrid Torrent Seeder ===")
+print("Allocating Free Headless Cloud Seeding Environment...")
+
+# 1. Install prerequisites
+subprocess.run([sys.executable, "-m", "pip", "install", "-q", "requests"], check=True)
+subprocess.run("apt-get update -qq && apt-get install -y aria2 mktorrent", shell=True)
+
+# 2. Configure Rclone
+def ensure_rclone():
+    if not shutil.which("rclone"):
+        print("⚙️ Installing Rclone binary on container...")
+        subprocess.run("curl -fsSL https://rclone.org/install.sh | bash", shell=True, check=True)
+        print("✅ Rclone installed successfully!")
+    else:
+        print("✅ Rclone already available.")
+
+ensure_rclone()
+
+os.makedirs("/root/.config/rclone", exist_ok=True)
+with open("/root/.config/rclone/rclone.conf", "w") as f:
+    f.write("{safe_conf}")
+
+# 3. Create workspace
+work_dir = "/tmp/rd_workspace"
+os.makedirs(work_dir, exist_ok=True)
+target_file = os.path.join(work_dir, "{safe_filename}")
+torrent_file = os.path.join(work_dir, "payload.torrent")
+
+# 4. Fetch media file from remote or URL
+source_in = "{safe_source}"
+if source_in.startswith("http://") or source_in.startswith("https://"):
+    print("Downloading source video via HTTP...")
+    subprocess.run(["aria2c", "-s", "8", "-x", "8", "-o", "{safe_filename}", "--dir", work_dir, source_in], check=True)
+else:
+    print("Downloading source video from cloud remote: " + source_in)
+    subprocess.run(["rclone", "copyto", source_in, target_file, "-v", "--stats", "10s"], check=True)
+
+# 5. Create .torrent file
+print("Generating BitTorrent metadata with open trackers...")
+trackers = [
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.tracker.cl:1337/announce",
+    "udp://tracker.torrent.eu.org:451/announce"
+]
+mkt_cmd = ["mktorrent"]
+for trk in trackers:
+    mkt_cmd.extend(["-a", trk])
+mkt_cmd.extend(["-l", "22", "-o", torrent_file, target_file])
+
+mkt_res = subprocess.run(mkt_cmd)
+if mkt_res.returncode != 0:
+    print("mktorrent fallback: generating torrent file in Python...")
+    import hashlib
+    piece_len = 4 * 1024 * 1024
+    file_size = os.path.getsize(target_file)
+    pieces = []
+    with open(target_file, "rb") as f:
+        while True:
+            chunk = f.read(piece_len)
+            if not chunk: break
+            pieces.append(hashlib.sha1(chunk).digest())
+
+    def bencode(obj):
+        if isinstance(obj, int): return f"i{{obj}}e".encode()
+        elif isinstance(obj, str): return f"{{len(obj.encode())}}:{{obj}}".encode()
+        elif isinstance(obj, bytes): return f"{{len(obj)}}:".encode() + obj
+        elif isinstance(obj, list): return b"l" + b"".join(bencode(x) for x in obj) + b"e"
+        elif isinstance(obj, dict):
+            res = b"d"
+            for k in sorted(obj.keys()):
+                res += bencode(k) + bencode(obj[k])
+            return res + b"e"
+        raise TypeError(type(obj))
+
+    torrent_data = {{
+        "announce": trackers[0],
+        "announce-list": [[t] for t in trackers],
+        "info": {{
+            "name": "{safe_filename}",
+            "piece length": piece_len,
+            "pieces": b"".join(pieces),
+            "length": file_size
+        }}
+    }}
+    with open(torrent_file, "wb") as f:
+        f.write(bencode(torrent_data))
+
+print(f"Torrent file generated: {{os.path.getsize(torrent_file)}} bytes")
+
+# 6. Push torrent to Real-Debrid
+import requests
+
+rd_key = "{safe_key}".strip()
+headers = {{"Authorization": f"Bearer {{rd_key}}"}}
+
+print("Uploading torrent metadata to Real-Debrid API...")
+with open(torrent_file, "rb") as tf:
+    upload_res = requests.post(
+        "https://api.real-debrid.com/rest/1.0/torrents/addTorrent",
+        headers=headers,
+        files={{"file": tf}},
+        timeout=30
+    )
+
+if upload_res.status_code not in (200, 201):
+    print(f"Real-Debrid addTorrent error (HTTP {{upload_res.status_code}}): {{upload_res.text}}")
+    sys.exit(1)
+
+torrent_id = upload_res.json().get("id")
+print(f"Real-Debrid Torrent Registered: {{torrent_id}}")
+
+# Select all files in torrent
+sel_res = requests.post(
+    f"https://api.real-debrid.com/rest/1.0/torrents/selectFiles/{{torrent_id}}",
+    headers=headers,
+    data={{"files": "all"}},
+    timeout=30
+)
+print("Real-Debrid files selected.")
+
+# 7. Start local high-speed seeder via aria2c
+print("Starting high-speed aria2c BitTorrent seeder...")
+seeder_proc = subprocess.Popen([
+    "aria2c",
+    "--enable-dht=true",
+    "--dht-listen-port=6881",
+    "--listen-port=6881",
+    "--seed-ratio=1.0",
+    "--summary-interval=5",
+    "--dir=" + work_dir,
+    torrent_file
+])
+
+# 8. Poll Real-Debrid until status is downloaded (100% cached)
+print("Waiting for Real-Debrid to pull from seeder and cache file...")
+poll_start = time.time()
+completed_info = None
+
+while time.time() - poll_start < 1200:
+    time.sleep(5)
+    try:
+        info_res = requests.get(
+            f"https://api.real-debrid.com/rest/1.0/torrents/info/{{torrent_id}}",
+            headers=headers,
+            timeout=15
+        )
+        if info_res.status_code == 200:
+            info = info_res.json()
+            status = info.get("status")
+            progress = info.get("progress", 0)
+            seeders = info.get("seeders", 0)
+            speed = info.get("speed", 0)
+            print(f"RD Status: {{status}} | Progress: {{progress}}% | Speed: {{speed/1024/1024:.2f}} MB/s | Seeders: {{seeders}}")
+            if status == "downloaded":
+                completed_info = info
+                break
+            if status in ("error", "dead", "magnet_error"):
+                print(f"Real-Debrid torrent entered error state: {{status}}")
+                break
+    except Exception as poll_err:
+        print(f"Poll check warning: {{poll_err}}")
+
+try:
+    seeder_proc.terminate()
+    seeder_proc.wait(timeout=5)
+except Exception:
+    pass
+
+if not completed_info:
+    print("Real-Debrid did not complete caching within the time limit.")
+    sys.exit(1)
+
+# 9. Unrestrict the cached link
+links = completed_info.get("links", [])
+if not links:
+    print("Real-Debrid returned no links for completed torrent.")
+    sys.exit(1)
+
+print(f"Unrestricting direct streaming CDN link from RD link: {{links[0]}}...")
+unrestrict_res = requests.post(
+    "https://api.real-debrid.com/rest/1.0/unrestrict/link",
+    headers=headers,
+    data={{"link": links[0]}},
+    timeout=30
+)
+
+if unrestrict_res.status_code != 200:
+    print(f"Failed to unrestrict link: {{unrestrict_res.text}}")
+    sys.exit(1)
+
+unrestrict_data = unrestrict_res.json()
+stream_url = unrestrict_data.get("download") or unrestrict_data.get("link")
+print(f"=== REAL_DEBRID_STREAM_URL_START ===")
+print(json.dumps({{
+    "status": "complete",
+    "stream_url": stream_url,
+    "filename": unrestrict_data.get("filename", "{safe_filename}"),
+    "filesize": unrestrict_data.get("filesize", 0),
+    "torrent_id": torrent_id
+}}))
+print(f"=== REAL_DEBRID_STREAM_URL_END ===")
+
+# 10. Clean up workspace
+shutil.rmtree(work_dir, ignore_errors=True)
+print("✅ Cleaned up local workspace. Real-Debrid seeding pipeline finished successfully!")
+"#)
+}
+
+#[tauri::command]
+pub async fn dispatch_kaggle_rd_seed(
+    app: AppHandle,
+    req: KaggleRdSeedRequest,
+) -> Result<KaggleDispatchResult, String> {
+    let creds = load_kaggle_credentials(app.clone()).await?;
+    if creds.username.is_empty() || creds.key.is_empty() {
+        return Err("Kaggle credentials not configured. Please set them in Settings -> Cloud Transcoder.".to_string());
+    }
+
+    let rclone_conf = resolve_rclone_config_content(&app, req.rclone_config_snippet.as_deref())?;
+
+    let slug_suffix = sanitize_slug(&req.job_id);
+    let new_title = format!("Seed RD {}", sanitize_title(&req.title));
+    let derived_slug = sanitize_slug(&new_title);
+    let kernel_slug = if derived_slug.is_empty() { format!("seed-rd-{}", slug_suffix) } else { derived_slug };
+    let kernel_id = format!("{}/{}", creds.username, kernel_slug);
+
+    let python_code = generate_rd_seed_script(&req, &rclone_conf);
+
+    let payload = serde_json::json!({
+        "slug": kernel_id,
+        "newTitle": new_title,
+        "text": python_code,
+        "language": "python",
+        "kernelType": "script",
+        "isPrivate": true,
+        "enableGpu": false,
+        "enableInternet": true
+    });
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| format!("HTTP client error: {}", e))?;
+
+    let payload_str = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+
+    let res = client
+        .post("https://www.kaggle.com/api/v1/kernels/push")
+        .basic_auth(&creds.username, Some(&creds.key))
+        .header("User-Agent", "RcloneFlix-Desktop/0.9")
+        .header("Content-Type", "application/json")
+        .body(payload_str)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to push RD seeding kernel to Kaggle: {}", e))?;
+
+    let status = res.status();
+    let resp_text = res.text().await.unwrap_or_default();
+
+    if status.is_success() {
+        let mut final_slug = kernel_slug.clone();
+        let mut final_ref = kernel_id.clone();
+        let mut final_url = format!("https://www.kaggle.com/code/{}/{}", creds.username, kernel_slug);
+
+        if let Ok(body) = serde_json::from_str::<serde_json::Value>(&resp_text) {
+            if let Some(err) = body.get("error").and_then(|v| v.as_str()) {
+                if !err.is_empty() {
+                    return Err(format!("Kaggle rejected RD seeding kernel push: {}", err));
+                }
+            }
+            if let Some(r) = body.get("ref").and_then(|v| v.as_str()) {
+                if !r.trim().is_empty() {
+                    final_ref = r.trim().to_string();
+                    if let Some((_, s)) = r.split_once('/') {
+                        final_slug = s.to_string();
+                    }
+                }
+            }
+            if let Some(u) = body.get("url").and_then(|v| v.as_str()) {
+                if !u.trim().is_empty() {
+                    final_url = u.to_string();
+                }
+            }
+        }
+
+        Ok(KaggleDispatchResult {
+            job_id: req.job_id,
+            kernel_slug: final_slug,
+            kernel_ref: final_ref,
+            url: final_url,
+            status: "queued".to_string(),
+        })
+    } else {
+        Err(format!("Kaggle RD seed push failed (HTTP {}): {}", status, resp_text))
     }
 }
