@@ -1356,7 +1356,7 @@ print("=== RcloneFlix Cloud Whisper SMIL Alignment Worker ===")
 print("Allocating Free Kaggle GPU Environment...")
 
 # 1. Install prerequisites
-subprocess.run([sys.executable, "-m", "pip", "install", "-q", "faster-whisper", "beautifulsoup4"], check=True)
+subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-U", "av>=12.0.0", "faster-whisper", "beautifulsoup4"], check=True)
 
 def ensure_rclone():
     if not shutil.which("rclone"):
@@ -1388,6 +1388,23 @@ subprocess.run(["rclone", "copyto", "{audio_remote}", audio_in], check=True)
 
 # 4. Transcribe using GPU-accelerated faster-whisper
 import torch
+
+# Patch PyAV if container environment lacks metadata_errors support in av.open
+try:
+    import av
+    _orig_av_open = av.open
+    def _safe_av_open(*args, **kwargs):
+        try:
+            return _orig_av_open(*args, **kwargs)
+        except TypeError as err:
+            if "metadata_errors" in str(err):
+                kwargs.pop("metadata_errors", None)
+                return _orig_av_open(*args, **kwargs)
+            raise
+    av.open = _safe_av_open
+except Exception as e:
+    print(f"Notice on av patching: {{e}}")
+
 from faster_whisper import WhisperModel
 
 device = "cuda" if torch.cuda.is_available() else "cpu"
