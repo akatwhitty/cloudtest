@@ -80,7 +80,7 @@ jobs:
               if payload.get("checkers"):
                   cmd.extend(["--checkers", str(payload["checkers"])])
               if payload.get("drive_server_side_copy"):
-                  cmd.append("--drive-server-side-copy")
+                  cmd.append("--server-side-across-configs")
               if payload.get("dry_run"):
                   cmd.append("--dry-run")
               if payload.get("batch_items") and isinstance(payload["batch_items"], list):
