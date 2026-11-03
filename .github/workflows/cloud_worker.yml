@@ -79,12 +79,19 @@ jobs:
               tg_chat_id = (payload.get("telegram_chat_id") or "").strip()
               tg_api_id = (payload.get("telegram_api_id") or "").strip()
               tg_api_hash = (payload.get("telegram_api_hash") or "").strip()
-              is_dest_telegram = dest.lower().startswith("telegram:") or bool(tg_token and tg_chat_id)
+              is_dest_telegram = dest.lower().startswith("telegram:")
 
               if is_dest_telegram:
-                  target_chat = tg_chat_id
-                  if not target_chat and ":" in dest:
-                      target_chat = dest.split(":", 1)[1].strip("/")
+                  target_chat = ""
+                  if ":" in dest:
+                      dest_chat = dest.split(":", 1)[1].strip("/")
+                      if dest_chat:
+                          target_chat = dest_chat
+                  if not target_chat:
+                      target_chat = tg_chat_id
+                  if not target_chat:
+                      print("Error: Destination is telegram: but no target chat ID was provided in destination or payload")
+                      sys.exit(1)
                   print(f"📲 Telegram Cloud Offload Mode Enabled -> Target Chat ID: {target_chat}")
                   stage_dir = "/tmp/stage_telegram_transfers"
                   os.makedirs(stage_dir, exist_ok=True)
