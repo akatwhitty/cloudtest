@@ -38,7 +38,8 @@ jobs:
           PAYLOAD: ${{ github.event.inputs.payload }}
         run: |
           python3 - << 'EOF'
-          import os, sys, json, base64, subprocess
+          import os, sys, json, base64, subprocess, shutil, time, urllib.request
+          from urllib.parse import urlparse, unquote
 
           job_type = os.environ.get("JOB_TYPE", "rclone_transfer")
           raw_payload = os.environ.get("PAYLOAD", "")
@@ -67,8 +68,58 @@ jobs:
                   f.write(rclone_snippet)
               print("Installed ephemeral rclone config snippet.")
 
+          def download_url_to_stage(url, dest_folder):
+              os.makedirs(dest_folder, exist_ok=True)
+              parsed_u = urlparse(url)
+              origin_ref = f"{parsed_u.scheme}://{parsed_u.netloc}/" if parsed_u.scheme and parsed_u.netloc else url
+              ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+              fn = os.path.basename(unquote(parsed_u.path))
+              if not fn or len(fn) < 3 or "." not in fn:
+                  fn = f"cloud_transfer_{int(time.time())}.mp4"
+              dest_path = os.path.join(dest_folder, fn)
+              print(f"🌐 Downloading direct Web URL: {url} -> {dest_path}")
+              subprocess.run([
+                  "curl", "-L", "--fail", "--retry", "3",
+                  "-A", ua, "-e", origin_ref,
+                  "-o", dest_path, url
+              ], check=True)
+              return dest_path
+
+          def apply_batch_filter(cmd, batch_items):
+              if batch_items and isinstance(batch_items, list):
+                  filter_lines = []
+                  for item in batch_items:
+                      trimmed = str(item).strip().lstrip("/")
+                      if trimmed:
+                          filter_lines.append(f"+ /{trimmed}")
+                          filter_lines.append(f"+ /{trimmed}/**")
+                  if filter_lines:
+                      filter_lines.append("- *")
+                      filter_path = "/tmp/rflix_batch_filter.txt"
+                      with open(filter_path, "w", encoding="utf-8") as ff:
+                          ff.write("\n".join(filter_lines) + "\n")
+                      cmd.extend(["--filter-from", filter_path])
+
+          def register_tg_entry_with_worker(entry_data):
+              import requests
+              worker_url = "https://rcloneflix-telegram-webdav.rcloneflix-telegram-webdav.workers.dev/register-entry"
+              auth_b64 = base64.b64encode(b"rcloneflix:rcloneflix-tg-2026").decode("ascii")
+              try:
+                  r = requests.post(
+                      worker_url,
+                      headers={"Authorization": f"Basic {auth_b64}", "Content-Type": "application/json"},
+                      json=entry_data,
+                      timeout=20
+                  )
+                  if r.ok:
+                      print(f"☁️ Registered {entry_data.get('name')} with tg-serverless Cloudflare Worker (msgId={entry_data.get('msgId')})")
+                  else:
+                      print(f"⚠️ Worker /register-entry returned HTTP {r.status_code}: {r.text}")
+              except Exception as reg_err:
+                  print(f"⚠️ Non-fatal: failed to POST /register-entry: {reg_err}")
+
           if job_type == "rclone_transfer":
-              import shutil, asyncio
+              import asyncio, requests
               source = (payload.get("source") or "").strip()
               dest = (payload.get("destination") or "").strip()
               op = payload.get("operation", "copy")
@@ -79,7 +130,13 @@ jobs:
               tg_chat_id = (payload.get("telegram_chat_id") or "").strip()
               tg_api_id = (payload.get("telegram_api_id") or "").strip()
               tg_api_hash = (payload.get("telegram_api_hash") or "").strip()
+              st_login = (payload.get("streamtape_api_login") or "").strip()
+              st_key = (payload.get("streamtape_api_key") or "").strip()
+
               is_dest_telegram = dest.lower().startswith("telegram:")
+              is_dest_streamtape = dest.lower().startswith("streamtape:")
+              is_source_url = source.lower().startswith("http://") or source.lower().startswith("https://")
+              batch_items = payload.get("batch_items") if isinstance(payload.get("batch_items"), list) else []
 
               if is_dest_telegram:
                   target_chat = ""
@@ -96,18 +153,11 @@ jobs:
                   stage_dir = "/tmp/stage_telegram_transfers"
                   os.makedirs(stage_dir, exist_ok=True)
 
-                  batch_items = payload.get("batch_items") if isinstance(payload.get("batch_items"), list) else []
-                  if batch_items:
-                      for idx, item_name in enumerate(batch_items, 1):
-                          clean_name = item_name.strip("/")
-                          if not clean_name:
-                              continue
-                          item_src = f"{source}{clean_name}" if source.endswith(":") else f"{source.rstrip('/')}/{clean_name}"
-                          item_dst = os.path.join(stage_dir, os.path.basename(clean_name))
-                          print(f"[{idx}/{len(batch_items)}] Staging {item_src} -> {item_dst}")
-                          subprocess.run(["rclone", "copyto", item_src, item_dst, "-v", "--stats", "10s"], check=True)
+                  if is_source_url:
+                      download_url_to_stage(source, stage_dir)
                   else:
                       stage_cmd = ["rclone", "copy", source, stage_dir, "-v", "--stats", "10s"]
+                      apply_batch_filter(stage_cmd, batch_items)
                       print(f"Staging from remote: {' '.join(stage_cmd)}")
                       subprocess.run(stage_cmd, check=True)
 
@@ -146,13 +196,21 @@ jobs:
                                   workers=4
                               )
                               msg_id = getattr(sent_msg, "id", 0)
-                              print(f"RCLONEFLIX_TG_OFFLOAD_RESULT:{json.dumps({'msgId': msg_id, 'chatId': str(target_chat), 'name': fname, 'size': fsize, 'path': '/' + fname})}")
+                              entry_data = {
+                                  "msgId": msg_id,
+                                  "chatId": str(target_chat),
+                                  "name": fname,
+                                  "size": fsize,
+                                  "path": "/" + fname,
+                                  "mtime": int(time.time())
+                              }
+                              print(f"RCLONEFLIX_TG_OFFLOAD_RESULT:{json.dumps(entry_data)}")
+                              register_tg_entry_with_worker(entry_data)
                               os.remove(fp)
                           await client.disconnect()
 
                       asyncio.run(run_mtproto_uploads())
                   else:
-                      import requests
                       for idx, fp in enumerate(staged_files, 1):
                           fname = os.path.basename(fp)
                           fsize = os.path.getsize(fp)
@@ -171,11 +229,62 @@ jobs:
                               raise RuntimeError(f"Telegram Bot API error ({r.status_code}): {r.text}")
                           resp_json = r.json()
                           msg_id = (resp_json.get("result") or {}).get("message_id", 0)
-                          print(f"RCLONEFLIX_TG_OFFLOAD_RESULT:{json.dumps({'msgId': msg_id, 'chatId': str(target_chat), 'name': fname, 'size': fsize, 'path': '/' + fname})}")
+                          entry_data = {
+                              "msgId": msg_id,
+                              "chatId": str(target_chat),
+                              "name": fname,
+                              "size": fsize,
+                              "path": "/" + fname,
+                              "mtime": int(time.time())
+                          }
+                          print(f"RCLONEFLIX_TG_OFFLOAD_RESULT:{json.dumps(entry_data)}")
+                          register_tg_entry_with_worker(entry_data)
                           os.remove(fp)
 
                   shutil.rmtree(stage_dir, ignore_errors=True)
                   print("✅ Telegram Cloud Offload completed successfully!")
+
+              elif is_dest_streamtape:
+                  if not st_login or not st_key:
+                      print("Error: Streamtape API Login or Key missing!")
+                      sys.exit(1)
+                  st_folder = dest.split(":", 1)[1].strip() if ":" in dest else ""
+                  stage_dir = "/tmp/stage_streamtape_transfers"
+                  os.makedirs(stage_dir, exist_ok=True)
+                  if is_source_url:
+                      download_url_to_stage(source, stage_dir)
+                  else:
+                      stage_cmd = ["rclone", "copy", source, stage_dir, "-v", "--stats", "10s"]
+                      apply_batch_filter(stage_cmd, batch_items)
+                      subprocess.run(stage_cmd, check=True)
+                  for root_d, _, files in os.walk(stage_dir):
+                      for fn in sorted(files):
+                          fp = os.path.join(root_d, fn)
+                          if os.path.getsize(fp) <= 0:
+                              continue
+                          ul_url = f"https://api.streamtape.com/file/ul?login={st_login}&key={st_key}"
+                          if st_folder:
+                              ul_url += f"&folder={st_folder}"
+                          ul_info = requests.get(ul_url, timeout=30).json()
+                          if ul_info.get("status") != 200:
+                              raise RuntimeError(f"Streamtape ul init failed: {ul_info}")
+                          target_post_url = ul_info["result"]["url"]
+                          with open(fp, "rb") as fobj:
+                              up_res = requests.post(target_post_url, files={"file1": (fn, fobj)}, timeout=1800)
+                          if not up_res.ok:
+                              raise RuntimeError(f"Streamtape upload failed ({up_res.status_code}): {up_res.text}")
+                          print(f"🎉 Uploaded {fn} to Streamtape!")
+                          os.remove(fp)
+                  shutil.rmtree(stage_dir, ignore_errors=True)
+
+              elif is_source_url:
+                  stage_dir = "/tmp/stage_url_transfers"
+                  local_fp = download_url_to_stage(source, stage_dir)
+                  cmd = ["rclone", "copy", local_fp, dest, "-v", "--stats", "10s"]
+                  print(f"Uploading staged Web URL file to {dest}: {' '.join(cmd)}")
+                  subprocess.run(cmd, check=True)
+                  shutil.rmtree(stage_dir, ignore_errors=True)
+
               else:
                   cmd = ["rclone", op, source, dest, "-v", "--stats", "10s"]
                   if payload.get("transfers"):
@@ -186,9 +295,7 @@ jobs:
                       cmd.append("--server-side-across-configs")
                   if payload.get("dry_run"):
                       cmd.append("--dry-run")
-                  if payload.get("batch_items") and isinstance(payload["batch_items"], list):
-                      for item in payload["batch_items"]:
-                          cmd.extend(["--include", item])
+                  apply_batch_filter(cmd, batch_items)
                   print(f"Executing: {' '.join(cmd)}")
                   subprocess.run(cmd, check=True)
 
@@ -331,8 +438,27 @@ jobs:
                   return audio_flags, sub_flags
 
               os.makedirs("/tmp/work", exist_ok=True)
-              is_batch = len(source_items) > 1
-              for idx, item_src in enumerate(source_items, 1):
+              VIDEO_EXTS = (".mp4", ".mkv", ".avi", ".mov", ".webm", ".flv", ".wmv", ".m4v", ".ts", ".m2ts")
+              expanded_items = []
+              for raw_item in source_items:
+                  raw_item = str(raw_item).strip()
+                  if not raw_item:
+                      continue
+                  if raw_item.startswith("http://") or raw_item.startswith("https://") or raw_item.lower().endswith(VIDEO_EXTS):
+                      expanded_items.append(raw_item)
+                  else:
+                      print(f"📂 Scanning remote folder for video files: {raw_item}")
+                      ls_res = subprocess.run(["rclone", "lsf", "-R", "--files-only", raw_item], capture_output=True, text=True)
+                      if ls_res.returncode == 0 and ls_res.stdout.strip():
+                          for rel_line in ls_res.stdout.splitlines():
+                              rel_line = rel_line.strip()
+                              if rel_line.lower().endswith(VIDEO_EXTS):
+                                  expanded_items.append(f"{raw_item.rstrip('/')}/{rel_line}")
+                      else:
+                          expanded_items.append(raw_item)
+
+              is_batch = len(expanded_items) > 1
+              for idx, item_src in enumerate(expanded_items, 1):
                   item_src = item_src.strip()
                   if not item_src:
                       continue
