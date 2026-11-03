@@ -34,18 +34,6 @@ const SUPPORTED_HOSTERS_REGEX = /(?:rapidgator\.net|1fichier\.com|gofile\.io|pix
 export function isDebridResolvableUrl(url: string): boolean {
   const trimmed = url.trim();
   if (trimmed.startsWith("magnet:?")) return true;
-  const lower = trimmed.toLowerCase();
-  if (
-    lower.includes("/get_video") ||
-    lower.includes("energycdn.com") ||
-    lower.includes("/pass_md5/") ||
-    lower.includes("127.0.0.1") ||
-    lower.includes("localhost") ||
-    lower.includes(".m3u8") ||
-    lower.includes(".mpd")
-  ) {
-    return false;
-  }
   return SUPPORTED_HOSTERS_REGEX.test(trimmed);
 }
 

@@ -68,59 +68,312 @@ jobs:
               print("Installed ephemeral rclone config snippet.")
 
           if job_type == "rclone_transfer":
-              source = payload.get("source")
-              dest = payload.get("destination")
+              import shutil, asyncio
+              source = (payload.get("source") or "").strip()
+              dest = (payload.get("destination") or "").strip()
               op = payload.get("operation", "copy")
               if not source or not dest:
                   print("Error: Missing source or destination for rclone_transfer")
                   sys.exit(1)
-              cmd = ["rclone", op, source, dest, "-v", "--stats", "10s"]
-              if payload.get("transfers"):
-                  cmd.extend(["--transfers", str(payload["transfers"])])
-              if payload.get("checkers"):
-                  cmd.extend(["--checkers", str(payload["checkers"])])
-              if payload.get("drive_server_side_copy"):
-                  cmd.append("--server-side-across-configs")
-              if payload.get("dry_run"):
-                  cmd.append("--dry-run")
-              if payload.get("batch_items") and isinstance(payload["batch_items"], list):
-                  for item in payload["batch_items"]:
-                      cmd.extend(["--include", item])
-              print(f"Executing: {' '.join(cmd)}")
-              subprocess.run(cmd, check=True)
+              tg_token = (payload.get("telegram_bot_token") or "").strip()
+              tg_chat_id = (payload.get("telegram_chat_id") or "").strip()
+              tg_api_id = (payload.get("telegram_api_id") or "").strip()
+              tg_api_hash = (payload.get("telegram_api_hash") or "").strip()
+              is_dest_telegram = dest.lower().startswith("telegram:") or bool(tg_token and tg_chat_id)
+
+              if is_dest_telegram:
+                  target_chat = tg_chat_id
+                  if not target_chat and ":" in dest:
+                      target_chat = dest.split(":", 1)[1].strip("/")
+                  print(f"📲 Telegram Cloud Offload Mode Enabled -> Target Chat ID: {target_chat}")
+                  stage_dir = "/tmp/stage_telegram_transfers"
+                  os.makedirs(stage_dir, exist_ok=True)
+
+                  batch_items = payload.get("batch_items") if isinstance(payload.get("batch_items"), list) else []
+                  if batch_items:
+                      for idx, item_name in enumerate(batch_items, 1):
+                          clean_name = item_name.strip("/")
+                          if not clean_name:
+                              continue
+                          item_src = f"{source}{clean_name}" if source.endswith(":") else f"{source.rstrip('/')}/{clean_name}"
+                          item_dst = os.path.join(stage_dir, os.path.basename(clean_name))
+                          print(f"[{idx}/{len(batch_items)}] Staging {item_src} -> {item_dst}")
+                          subprocess.run(["rclone", "copyto", item_src, item_dst, "-v", "--stats", "10s"], check=True)
+                  else:
+                      stage_cmd = ["rclone", "copy", source, stage_dir, "-v", "--stats", "10s"]
+                      print(f"Staging from remote: {' '.join(stage_cmd)}")
+                      subprocess.run(stage_cmd, check=True)
+
+                  staged_files = []
+                  for root_d, _, files in os.walk(stage_dir):
+                      for fn in sorted(files):
+                          fp = os.path.join(root_d, fn)
+                          if os.path.getsize(fp) > 0:
+                              staged_files.append(fp)
+
+                  print(f"Staged {len(staged_files)} file(s) for Telegram upload.")
+                  use_mtproto = bool(tg_api_id and tg_api_hash and tg_token)
+                  if use_mtproto:
+                      print("🚀 Installing Telethon + Cryptg for 2 GB MTProto upload...")
+                      subprocess.run([sys.executable, "-m", "pip", "install", "-q", "telethon", "cryptg"], check=True)
+                      from telethon import TelegramClient
+                      from telethon.tl.types import DocumentAttributeFilename
+
+                      async def run_mtproto_uploads():
+                          client = TelegramClient("/tmp/rflix_gha_tg", int(tg_api_id), tg_api_hash)
+                          await client.start(bot_token=tg_token)
+                          target_entity = int(target_chat) if target_chat.lstrip("-").isdigit() else target_chat
+                          for idx, fp in enumerate(staged_files, 1):
+                              fname = os.path.basename(fp)
+                              fsize = os.path.getsize(fp)
+                              if fsize > 2000 * 1024 * 1024:
+                                  print(f"⚠️ Skipping {fname} ({fsize} B): exceeds 2 GB Telegram limit.")
+                                  continue
+                              print(f"[{idx}/{len(staged_files)}] Uploading {fname} ({fsize / (1024*1024):.2f} MB) via MTProto...")
+                              sent_msg = await client.send_file(
+                                  target_entity,
+                                  fp,
+                                  caption=f"📦 {fname}",
+                                  force_document=True,
+                                  attributes=[DocumentAttributeFilename(file_name=fname)],
+                                  workers=4
+                              )
+                              msg_id = getattr(sent_msg, "id", 0)
+                              print(f"RCLONEFLIX_TG_OFFLOAD_RESULT:{json.dumps({'msgId': msg_id, 'chatId': str(target_chat), 'name': fname, 'size': fsize, 'path': '/' + fname})}")
+                              os.remove(fp)
+                          await client.disconnect()
+
+                      asyncio.run(run_mtproto_uploads())
+                  else:
+                      import requests
+                      for idx, fp in enumerate(staged_files, 1):
+                          fname = os.path.basename(fp)
+                          fsize = os.path.getsize(fp)
+                          if fsize > 50 * 1024 * 1024:
+                              print(f"⚠️ Skipping {fname} ({fsize / (1024*1024):.1f} MB): exceeds 50MB Bot API limit. Please supply api_id/api_hash for MTProto upload.")
+                              continue
+                          print(f"[{idx}/{len(staged_files)}] Uploading {fname} via Bot HTTP API...")
+                          with open(fp, "rb") as fobj:
+                              r = requests.post(
+                                  f"https://api.telegram.org/bot{tg_token}/sendDocument",
+                                  data={"chat_id": target_chat, "caption": f"📦 {fname}"},
+                                  files={"document": (fname, fobj)},
+                                  timeout=900
+                              )
+                          if not r.ok:
+                              raise RuntimeError(f"Telegram Bot API error ({r.status_code}): {r.text}")
+                          resp_json = r.json()
+                          msg_id = (resp_json.get("result") or {}).get("message_id", 0)
+                          print(f"RCLONEFLIX_TG_OFFLOAD_RESULT:{json.dumps({'msgId': msg_id, 'chatId': str(target_chat), 'name': fname, 'size': fsize, 'path': '/' + fname})}")
+                          os.remove(fp)
+
+                  shutil.rmtree(stage_dir, ignore_errors=True)
+                  print("✅ Telegram Cloud Offload completed successfully!")
+              else:
+                  cmd = ["rclone", op, source, dest, "-v", "--stats", "10s"]
+                  if payload.get("transfers"):
+                      cmd.extend(["--transfers", str(payload["transfers"])])
+                  if payload.get("checkers"):
+                      cmd.extend(["--checkers", str(payload["checkers"])])
+                  if payload.get("drive_server_side_copy"):
+                      cmd.append("--server-side-across-configs")
+                  if payload.get("dry_run"):
+                      cmd.append("--dry-run")
+                  if payload.get("batch_items") and isinstance(payload["batch_items"], list):
+                      for item in payload["batch_items"]:
+                          cmd.extend(["--include", item])
+                  print(f"Executing: {' '.join(cmd)}")
+                  subprocess.run(cmd, check=True)
 
           elif job_type == "video_transcode":
-              source = payload.get("source_input")
-              dest = payload.get("dest_remote_folder")
-              out_name = payload.get("output_filename", "output.mp4")
+              import re
+              source = payload.get("source_input", "")
+              source_items = payload.get("source_items") or ([source] if source else [])
+              raw_dest = (payload.get("dest_remote_folder") or "").strip()
+              out_name_override = payload.get("output_filename")
               crf = str(payload.get("crf", 27))
               preset = str(payload.get("preset", 9))
-              max_h = payload.get("max_height")
-              print(f"Transcoding {source} -> {dest}/{out_name} with CRF {crf}")
+              max_h = payload.get("max_height", 1080)
+
+              conf_text = rclone_snippet or ""
+              configured_remotes = set(re.findall(r"^\[([^\]]+)\]", conf_text, re.MULTILINE))
+
+              def resolve_safe_dest(cand, src_item):
+                  if ":" in cand and not cand.startswith("/"):
+                      r_name, sub_p = cand.split(":", 1)
+                      if r_name.strip() in configured_remotes:
+                          c_sub = sub_p.strip("/")
+                          return f"{r_name.strip()}:/{c_sub}/" if c_sub else f"{r_name.strip()}:/"
+                  if ":" in src_item and not (src_item.startswith("http://") or src_item.startswith("https://")):
+                      s_rem, s_rest = src_item.split(":", 1)
+                      parent = s_rest.rstrip("/").rsplit("/", 1)[0] if "/" in s_rest.rstrip("/") else ""
+                      fallback = f"{s_rem}:{parent}/" if parent else f"{s_rem}:/"
+                      print(f"Safeguard: Destination '{cand}' invalid or remote missing; falling back to origin folder '{fallback}'")
+                      return fallback
+                  raise RuntimeError(f"Destination remote '{cand}' not found in rclone.conf! Aborting.")
+
+              def resolve_smart_audio_and_subs(ffmpeg_input, is_output_mkv=False):
+                  probe_res = subprocess.run([
+                      "ffprobe", "-v", "error",
+                      "-show_entries", "stream=index,codec_name,codec_type,tags,disposition",
+                      "-of", "json", ffmpeg_input
+                  ], capture_output=True, text=True)
+                  streams = []
+                  try:
+                      data = json.loads(probe_res.stdout)
+                      streams = data.get("streams", [])
+                  except Exception:
+                      pass
+                  audio_streams = [s for s in streams if s.get("codec_type") == "audio"]
+                  sub_streams = [s for s in streams if s.get("codec_type") == "subtitle"]
+                  compatible_audio = ["aac", "mp3", "opus", "flac"] if not is_output_mkv else ["aac", "mp3", "opus", "flac", "ac3", "eac3", "dts", "truehd"]
+
+                  def is_english(s):
+                      tags = s.get("tags") or {}
+                      lang = (tags.get("language") or "").lower()
+                      title = (tags.get("title") or "").lower()
+                      return (
+                          lang in ["eng", "en", "en-us", "en-gb", "english"] or
+                          "eng" in lang or "english" in title or "eng" in title.split() or "dub" in title
+                      )
+
+                  eng_audio_idx = None
+                  for idx, s in enumerate(audio_streams):
+                      if is_english(s):
+                          title = ((s.get("tags") or {}).get("title") or "").lower()
+                          if "commentary" not in title:
+                              eng_audio_idx = idx
+                              break
+                          elif eng_audio_idx is None:
+                              eng_audio_idx = idx
+
+                  audio_flags = []
+                  if audio_streams:
+                      if eng_audio_idx is not None and eng_audio_idx > 0:
+                          eng_s_idx = audio_streams[eng_audio_idx].get("index", eng_audio_idx)
+                          print(f"🎙️ Dual Audio: Promoting English audio track (stream {eng_s_idx}) to primary default track")
+                          ordered_audio = [audio_streams[eng_audio_idx]] + [s for i, s in enumerate(audio_streams) if i != eng_audio_idx]
+                      else:
+                          ordered_audio = audio_streams
+                          if eng_audio_idx == 0:
+                              print("🎙️ English audio is already primary track 0")
+
+                      for out_idx, s in enumerate(ordered_audio):
+                          s_idx = s.get("index", out_idx)
+                          audio_flags.extend(["-map", f"0:{s_idx}"])
+                          codec = s.get("codec_name", "").lower()
+                          if codec in compatible_audio:
+                              audio_flags.extend([f"-c:a:{out_idx}", "copy"])
+                          else:
+                              audio_flags.extend([f"-c:a:{out_idx}", "aac", f"-b:a:{out_idx}", "192k"])
+                          if out_idx == 0:
+                              audio_flags.extend([f"-disposition:a:{out_idx}", "default"])
+                          else:
+                              audio_flags.extend([f"-disposition:a:{out_idx}", "0"])
+                          lang = ((s.get("tags") or {}).get("language") or "").strip()
+                          if lang:
+                              audio_flags.extend([f"-metadata:s:a:{out_idx}", f"language={lang}"])
+                          title = ((s.get("tags") or {}).get("title") or "").strip()
+                          if title:
+                              audio_flags.extend([f"-metadata:s:a:{out_idx}", f"title={title}"])
+                  else:
+                      audio_flags = ["-map", "0:a?"]
+
+                  sub_flags = []
+                  text_sub_codecs = ["mov_text", "subrip", "srt", "ass", "webvtt", "text"]
+                  compatible_subs = sub_streams if is_output_mkv else [s for s in sub_streams if s.get("codec_name", "").lower() in text_sub_codecs]
+                  if compatible_subs:
+                      eng_sub_idx = None
+                      for idx, s in enumerate(compatible_subs):
+                          if is_english(s):
+                              title = ((s.get("tags") or {}).get("title") or "").lower()
+                              disp = s.get("disposition") or {}
+                              is_forced = disp.get("forced") == 1
+                              is_signs = "signs" in title or "songs" in title
+                              if not is_signs and not is_forced:
+                                  eng_sub_idx = idx
+                                  break
+                              elif eng_sub_idx is None:
+                                  eng_sub_idx = idx
+
+                      if eng_sub_idx is not None:
+                          eng_s_sub_idx = compatible_subs[eng_sub_idx].get("index", eng_sub_idx)
+                          print(f"💬 Subtitle Detected: Promoting English subtitles (stream {eng_s_sub_idx}) to default")
+                          ordered_subs = [compatible_subs[eng_sub_idx]] + [s for i, s in enumerate(compatible_subs) if i != eng_sub_idx]
+                      else:
+                          ordered_subs = compatible_subs
+
+                      for out_s_idx, s in enumerate(ordered_subs):
+                          s_idx = s.get("index", out_s_idx)
+                          sub_flags.extend(["-map", f"0:{s_idx}"])
+                          if is_output_mkv:
+                              sub_flags.extend([f"-c:s:{out_s_idx}", "copy"])
+                          else:
+                              sub_flags.extend([f"-c:s:{out_s_idx}", "mov_text"])
+                          if out_s_idx == 0 and eng_sub_idx is not None:
+                              sub_flags.extend([f"-disposition:s:{out_s_idx}", "default"])
+                          else:
+                              sub_flags.extend([f"-disposition:s:{out_s_idx}", "0"])
+                          lang = ((s.get("tags") or {}).get("language") or "").strip()
+                          if lang:
+                              sub_flags.extend([f"-metadata:s:s:{out_s_idx}", f"language={lang}"])
+                          title = ((s.get("tags") or {}).get("title") or "").strip()
+                          if title:
+                              sub_flags.extend([f"-metadata:s:s:{out_s_idx}", f"title={title}"])
+
+                  return audio_flags, sub_flags
+
               os.makedirs("/tmp/work", exist_ok=True)
-              local_src = "/tmp/work/input_video"
-              local_out = f"/tmp/work/{out_name}"
-              if source.startswith("http://") or source.startswith("https://"):
-                  subprocess.run(["curl", "-L", "-o", local_src, source], check=True)
-              else:
-                  subprocess.run(["rclone", "copyto", source, local_src, "-v"], check=True)
-              scale_filter = ["-vf", f"scale=-2:'min({max_h},ih)'"] if max_h else []
-              ffmpeg_cmd = ["ffmpeg", "-y", "-i", local_src, *scale_filter, "-c:v", "libsvtav1", "-crf", crf, "-preset", preset, "-c:a", "aac", "-b:a", "128k", local_out]
-              print(f"Executing: {' '.join(ffmpeg_cmd)}")
-              subprocess.run(ffmpeg_cmd, check=True)
-              dest_target = f"{dest.rstrip('/')}/{out_name}"
-              print(f"Uploading {local_out} -> {dest_target}")
-              subprocess.run(["rclone", "copyto", local_out, dest_target, "-v"], check=True)
-              if payload.get("delete_original") and not (source.startswith("http://") or source.startswith("https://")):
-                  print(f"Deleting original uncompressed source: {source}")
-                  subprocess.run(["rclone", "deletefile", source, "-v"], check=True)
+              is_batch = len(source_items) > 1
+              for idx, item_src in enumerate(source_items, 1):
+                  item_src = item_src.strip()
+                  if not item_src:
+                      continue
+                  safe_dest = resolve_safe_dest(raw_dest, item_src)
+                  base_name = os.path.basename(item_src.rstrip("/").split("?")[0])
+                  stem, ext = os.path.splitext(base_name)
+                  out_name = out_name_override if (out_name_override and not is_batch) else f"{stem}_AV1.mp4"
+                  if not out_name.lower().endswith(".mp4"):
+                      out_name = f"{out_name}_AV1.mp4"
+                  local_src = f"/tmp/work/input_{idx}{ext or '.mp4'}"
+                  local_out = f"/tmp/work/{out_name}"
+
+                  if item_src.startswith("http://") or item_src.startswith("https://"):
+                      subprocess.run(["curl", "-L", "--fail", "--retry", "3", "-A", "Mozilla/5.0", "-o", local_src, item_src], check=True)
+                  else:
+                      subprocess.run(["rclone", "copyto", item_src, local_src, "-v"], check=True)
+
+                  scale_filter = ["-vf", f"scale=-2:'trunc(min({max_h},ih)/2)*2'"] if max_h else []
+                  a_flags, s_flags = resolve_smart_audio_and_subs(local_src, out_name.lower().endswith(".mkv"))
+                  ffmpeg_cmd = ["ffmpeg", "-y", "-i", local_src, "-map", "0:v:0?", *a_flags, *s_flags, *scale_filter, "-c:v", "libsvtav1", "-crf", crf, "-preset", preset, "-movflags", "+faststart", local_out]
+                  subprocess.run(ffmpeg_cmd, check=True)
+                  if os.path.exists(local_src):
+                      os.remove(local_src)
+
+                  dest_target = f"{safe_dest.rstrip('/')}/{out_name}"
+                  subprocess.run(["rclone", "move", local_out, safe_dest, "-v"], check=True)
+
+                  verify = subprocess.run(["rclone", "lsf", dest_target], capture_output=True, text=True)
+                  if payload.get("delete_original") and not (item_src.startswith("http://") or item_src.startswith("https://")):
+                      if verify.returncode == 0 and out_name in verify.stdout and item_src.rstrip("/") != dest_target.rstrip("/"):
+                          print(f"Verified {dest_target}; deleting original source: {item_src}")
+                          subprocess.run(["rclone", "deletefile", item_src, "-v"], check=True)
+                      else:
+                          print(f"Safeguard: Could not verify {dest_target} on remote; keeping source file {item_src}")
 
           elif job_type == "whisper_align":
               print("Executing Whisper audio-text alignment pipeline...")
-              subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-U", "av>=12.0.0,<19.0.0", "faster-whisper", "beautifulsoup4"], check=True)
+              subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-U", "av>=12.0.0,<19.0.0", "faster-whisper", "beautifulsoup4", "nvidia-cublas-cu12", "nvidia-cudnn-cu12"], check=True)
               import glob, re, zipfile
               from bs4 import BeautifulSoup
               import torch
+              import ctypes, site
+              for p in site.getsitepackages():
+                  for cublas_so in glob.glob(os.path.join(p, "nvidia", "**", "*.so*"), recursive=True):
+                      try:
+                          ctypes.CDLL(cublas_so, mode=ctypes.RTLD_GLOBAL)
+                      except Exception:
+                          pass
               try:
                   import av
                   _orig_av_open = av.open
@@ -160,8 +413,18 @@ jobs:
               subprocess.run(["rclone", "copyto", audio_remote, audio_in], check=True)
 
               device = "cuda" if torch.cuda.is_available() else "cpu"
-              print(f"Loading faster-whisper model '{whisper_model}' on {device}...")
-              model = WhisperModel(whisper_model, device=device, compute_type="float16" if device == "cuda" else "int8")
+              compute_type = "float16" if device == "cuda" else "int8"
+              print(f"Loading faster-whisper model '{whisper_model}' on {device} ({compute_type})...")
+              try:
+                  model = WhisperModel(whisper_model, device=device, compute_type=compute_type)
+              except Exception as e:
+                  if device == "cuda":
+                      print(f"⚠️ CUDA model load failed ({e}), falling back to CPU...")
+                      device = "cpu"
+                      compute_type = "int8"
+                      model = WhisperModel(whisper_model, device=device, compute_type=compute_type)
+                  else:
+                      raise
 
               print("Transcribing audiobook track with word-level timing precision...")
               segments, info = model.transcribe(audio_in, word_timestamps=True, vad_filter=True)

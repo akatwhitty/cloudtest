@@ -65,15 +65,8 @@ const LANGUAGE_ALIASES: Record<string, string[]> = {
 
 const isWindows = typeof navigator !== "undefined" && /win/i.test(navigator.platform || navigator.userAgent);
 
-/** Detects if a filename, remote path, or stream URL indicates codecs/containers requiring native VLC */
-function shouldForceVlc(
-  filename?: string,
-  streamUrl?: string,
-  sourceUrl?: string,
-  videoCodec?: string,
-  audioCodec?: string,
-  remotePath?: string
-): boolean {
+/** Detects if a filename or stream URL indicates codecs/containers requiring native VLC */
+function shouldForceVlc(filename?: string, streamUrl?: string, sourceUrl?: string): boolean {
   if (isWindows) {
     if (streamUrl) {
       const sLower = streamUrl.toLowerCase();
@@ -103,101 +96,65 @@ function shouldForceVlc(
     return false;
   }
 
-  // Linux WebKitGTK path:
-  // If explicitly HLS (.m3u8) or YouTube web stream, let HTML5 + hls.js handle it
+  // Linux WebKitGTK path
   if (streamUrl) {
     const sLower = streamUrl.toLowerCase();
+    // Do NOT force VLC on web streams or HLS manifests — hls.js handles them cleanly
     if (
       sLower.includes(".m3u8") ||
+      sLower.includes(".m3u") ||
       sLower.includes("/hls/") ||
+      sLower.includes("manifest") ||
+      sLower.includes("playlist") ||
       sLower.includes("googlevideo.com") ||
-      sLower.includes("/videoplayback")
+      sLower.includes("/videoplayback") ||
+      sLower.includes("moviebite") ||
+      sLower.includes("streamtape") ||
+      sLower.includes("baddieseast") ||
+      sLower.includes("ok.ru") ||
+      sLower.includes("127.0.0.1")
     ) {
       return false;
     }
   }
-
-  const fnLower = (filename || "").toLowerCase();
-  const rpLower = (remotePath || "").toLowerCase();
-  const sLower = (streamUrl || "").toLowerCase();
-  const srcLower = (sourceUrl || "").toLowerCase();
-  const vc = (videoCodec || "").toLowerCase();
-  const ac = (audioCodec || "").toLowerCase();
-
-  // Codecs known to fail or stall in Linux WebKitGTK GStreamer
-  if (
-    vc.includes("hevc") ||
-    vc.includes("h265") ||
-    vc.includes("h.265") ||
-    vc.includes("x265") ||
-    vc.includes("av1") ||
-    vc.includes("vp9") ||
-    vc.includes("10bit") ||
-    ac.includes("ac3") ||
-    ac.includes("eac3") ||
-    ac.includes("dts") ||
-    ac.includes("truehd") ||
-    ac.includes("flac") ||
-    ac.includes("atmos") ||
-    ac.includes("ddp")
-  ) {
-    return true;
-  }
-
+  if (!filename) return false;
+  const lower = filename.toLowerCase();
   // Containers incompatible or unstable in Linux WebKitGTK
   if (
-    fnLower.endsWith(".mkv") ||
-    fnLower.endsWith(".avi") ||
-    fnLower.endsWith(".ts") ||
-    fnLower.endsWith(".m2ts") ||
-    fnLower.endsWith(".vob") ||
-    fnLower.endsWith(".flv") ||
-    fnLower.endsWith(".wmv") ||
-    rpLower.endsWith(".mkv") ||
-    rpLower.endsWith(".avi") ||
-    rpLower.endsWith(".ts") ||
-    rpLower.endsWith(".m2ts") ||
-    sLower.includes(".mkv") ||
-    srcLower.includes(".mkv")
+    lower.endsWith(".mkv") ||
+    lower.endsWith(".avi") ||
+    lower.endsWith(".ts") ||
+    lower.endsWith(".m2ts") ||
+    lower.endsWith(".vob") ||
+    lower.endsWith(".flv") ||
+    lower.endsWith(".wmv")
   ) {
     return true;
   }
-
   // Codecs requiring native VLC's dav1d / libavcodec decoders
   if (
-    fnLower.includes("av1") ||
-    fnLower.includes("hevc") ||
-    fnLower.includes("h265") ||
-    fnLower.includes("h.265") ||
-    fnLower.includes("x265") ||
-    fnLower.includes("10bit") ||
-    rpLower.includes("av1") ||
-    rpLower.includes("hevc") ||
-    rpLower.includes("h265") ||
-    rpLower.includes("x265") ||
-    rpLower.includes("10bit")
+    lower.includes("av1") ||
+    lower.includes(".av1") ||
+    lower.includes("_av1") ||
+    lower.includes("hevc") ||
+    lower.includes("h265") ||
+    lower.includes("h.265") ||
+    lower.includes("x265") ||
+    lower.includes("10bit")
   ) {
     return true;
   }
-
   // Audio codecs that fail in WebKitGTK
   if (
-    fnLower.includes("truehd") ||
-    fnLower.includes("atmos") ||
-    fnLower.includes("dts") ||
-    fnLower.includes("ddp") ||
-    fnLower.includes("eac3") ||
-    fnLower.includes("ac3") ||
-    rpLower.includes("truehd") ||
-    rpLower.includes("atmos") ||
-    rpLower.includes("dts") ||
-    rpLower.includes("ddp") ||
-    rpLower.includes("eac3") ||
-    rpLower.includes("ac3")
+    lower.includes("truehd") ||
+    lower.includes("atmos") ||
+    lower.includes("dts") ||
+    lower.includes("ddp") ||
+    lower.includes("eac3") ||
+    lower.includes("ac3")
   ) {
     return true;
   }
-
   return false;
 }
 
@@ -736,8 +693,6 @@ export function VideoPlayerPage() {
   useEffect(() => {
     if (!item) return;
 
-    const targetPath = activeVersion?.remotePath || item.remotePath;
-
     // 0. Handle Web Stream Bookmarks (DirectPlay 0 MB storage)
     if (item.isSourceBookmark) {
       const existing = watchProgress[item.id];
@@ -750,10 +705,7 @@ export function VideoPlayerPage() {
       resolveWebStreamUrl(rawUrl).then(async (resolvedStream) => {
         localPathRef.current = resolvedStream;
 
-        if (
-          playback.videoEngine === "vlc" ||
-          shouldForceVlc(item.filename, resolvedStream, rawUrl, item.videoCodec, item.audioCodec, targetPath)
-        ) {
+        if (playback.videoEngine === "vlc" || shouldForceVlc(item.filename, resolvedStream, rawUrl)) {
           void startVlcPlayback(resolvedStream);
           return;
         }
@@ -771,25 +723,6 @@ export function VideoPlayerPage() {
       };
     }
 
-    // Direct HTTP/HTTPS remote streams (e.g. Real-Debrid CDN links, offload workers, direct web streams)
-    if (targetPath.startsWith("http://") || targetPath.startsWith("https://")) {
-      const activeStream = targetPath;
-      localPathRef.current = null;
-      setIsLocalPlayback(false);
-      sourceRef.current = null;
-      vlcStartedRef.current = false;
-      if (
-        playback.videoEngine === "vlc" ||
-        shouldForceVlc(item.filename, activeStream, undefined, item.videoCodec, item.audioCodec, targetPath)
-      ) {
-        void startVlcPlayback(activeStream);
-        return;
-      }
-      setStreamUrl(activeStream);
-      setLoading(false);
-      return;
-    }
-
     // Explorer file preview or standalone stream without a persistent library
     if (item.libraryId === "explorer" || (!libraries.some((l) => l.id === item.libraryId) && item.streamUrl)) {
       const activeStream = item.streamUrl || "";
@@ -798,10 +731,7 @@ export function VideoPlayerPage() {
         setLoading(false);
         return;
       }
-      if (
-        playback.videoEngine === "vlc" ||
-        shouldForceVlc(item.filename, activeStream, undefined, item.videoCodec, item.audioCodec, targetPath)
-      ) {
+      if (playback.videoEngine === "vlc" || shouldForceVlc(item.filename, activeStream)) {
         void startVlcPlayback(activeStream);
         return;
       }
@@ -810,6 +740,7 @@ export function VideoPlayerPage() {
       return;
     }
 
+    const targetPath = activeVersion?.remotePath || item.remotePath;
     const isStreamtape = targetPath.toLowerCase().startsWith("streamtape:");
 
     let matchingRoot: string;
@@ -849,10 +780,7 @@ export function VideoPlayerPage() {
         localPathRef.current = localPath;
         setIsLocalPlayback(true);
 
-        if (
-          playback.videoEngine === "vlc" ||
-          shouldForceVlc(item.filename, undefined, undefined, item.videoCodec, item.audioCodec, localPath)
-        ) {
+        if (playback.videoEngine === "vlc" || shouldForceVlc(item.filename)) {
           void startVlcPlayback(localPath);
           return;
         }
@@ -889,10 +817,7 @@ export function VideoPlayerPage() {
         localPathRef.current = fusePath;
         setIsLocalPlayback(true);
 
-        if (
-          playback.videoEngine === "vlc" ||
-          shouldForceVlc(item.filename, undefined, undefined, item.videoCodec, item.audioCodec, fusePath)
-        ) {
+        if (playback.videoEngine === "vlc" || shouldForceVlc(item.filename)) {
           void startVlcPlayback(fusePath);
           return;
         }
@@ -923,10 +848,7 @@ export function VideoPlayerPage() {
       localPathRef.current = null;
       setIsLocalPlayback(false);
 
-      if (
-        playback.videoEngine === "vlc" ||
-        shouldForceVlc(item.filename, undefined, undefined, item.videoCodec, item.audioCodec, targetPath)
-      ) {
+      if (playback.videoEngine === "vlc" || shouldForceVlc(item.filename)) {
         void startVlcPlayback();
         return;
       }
@@ -946,7 +868,7 @@ export function VideoPlayerPage() {
 
           if (playback.videoEngine === "auto") {
             const ext = item.filename.split(".").pop()?.toLowerCase() || "";
-            const isStandardWeb = isWindows && ["mp4", "m4v", "webm"].includes(ext);
+            const isStandardWeb = ["mp4", "m4v", "webm"].includes(ext);
             if (!isStandardWeb) {
               setProbing(true);
               const requiresVlc = await checkMediaRequiresVlc(res.file_url);
@@ -1099,17 +1021,17 @@ export function VideoPlayerPage() {
     }
   }, [streamUrl, useHtml5Video, isHls, startVlcPlayback]);
 
-  // HTML5 stall watchdog: if metadata doesn't load in 3.5s, switch to native VLC (Linux only)
+  // HTML5 stall watchdog: if metadata doesn't load in 15s, switch to native VLC (Linux only)
   useEffect(() => {
     if (useHtml5Video && streamUrl && !isWindows) {
       if (html5TimeoutRef.current) clearTimeout(html5TimeoutRef.current);
       html5TimeoutRef.current = setTimeout(() => {
         if (loading || psRef.current.buffering) {
-          console.warn("HTML5 video stream stalled after 3.5s — falling back to native VLC");
+          console.warn("HTML5 video stream stalled after 15s — falling back to native VLC");
           setStreamUrl(null);
           void startVlcPlayback();
         }
-      }, 3500);
+      }, 15000);
     }
     return () => {
       if (html5TimeoutRef.current) clearTimeout(html5TimeoutRef.current);

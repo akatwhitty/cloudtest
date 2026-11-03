@@ -169,33 +169,10 @@ impl VlcManager {
             "*",
             "--dir-cache-time",
             "72h",
+            "--buffer-size",
+            "4M",
+            clean_remote_root,
         ]);
-
-        if clean_remote_root.contains(':') && !clean_remote_root.starts_with('/') {
-            cmd.args([
-                "--vfs-cache-mode",
-                "full",
-                "--vfs-cache-max-age",
-                "24h",
-                "--vfs-cache-max-size",
-                "10G",
-                "--vfs-read-chunk-size",
-                "16M",
-                "--vfs-read-chunk-size-limit",
-                "64M",
-                "--vfs-read-ahead",
-                "32M",
-                "--buffer-size",
-                "16M",
-            ]);
-        } else {
-            cmd.args([
-                "--buffer-size",
-                "4M",
-            ]);
-        }
-
-        cmd.arg(clean_remote_root);
         cmd.stderr(std::process::Stdio::piped());
         let mut child = cmd
             .spawn()
@@ -337,12 +314,7 @@ fn vlc_thread(rx: mpsc::Receiver<VlcCmd>, app: AppHandle) {
                             }
 
                             if lower_url.contains(".m3u8") || lower_url.starts_with("http://") || lower_url.starts_with("https://") {
-                                let caching_val = if lower_url.starts_with("http://127.0.0.1:") || lower_url.starts_with("http://localhost:") {
-                                    ":network-caching=300"
-                                } else {
-                                    ":network-caching=1000"
-                                };
-                                if let Ok(opt) = std::ffi::CString::new(caching_val) {
+                                if let Ok(opt) = std::ffi::CString::new(":network-caching=2000") {
                                     vlc::sys::libvlc_media_add_option(m.raw(), opt.as_ptr());
                                 }
                                 if let Ok(opt) = std::ffi::CString::new(":http-user-agent=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36") {
