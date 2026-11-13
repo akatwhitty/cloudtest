@@ -23,6 +23,7 @@ pub struct KaggleConnectionStatus {
 pub struct KaggleTranscodeRequest {
     pub job_id: String,
     pub source_input: String,
+    pub source_items: Option<Vec<String>>,
     pub dest_remote_folder: String,
     pub delete_original: bool,
     pub output_filename: Option<String>,
@@ -30,6 +31,12 @@ pub struct KaggleTranscodeRequest {
     pub preset: Option<u32>,
     pub max_height: Option<u32>,
     pub rclone_config_snippet: Option<String>,
+    pub telegram_bot_token: Option<String>,
+    pub telegram_chat_id: Option<String>,
+    pub telegram_api_id: Option<String>,
+    pub telegram_api_hash: Option<String>,
+    pub streamtape_api_login: Option<String>,
+    pub streamtape_api_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -239,6 +246,19 @@ pub async fn test_kaggle_connection(
     }
 }
 
+/// Short unique job hash: seed (job_id/title) + dispatch-time millis.
+/// Uniqueness matters, determinism does not — the caller stores the returned slug.
+fn short_job_hash(seed: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    seed.hash(&mut h);
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis().hash(&mut h))
+        .ok();
+    format!("{:016x}", h.finish())
+}
+
 fn sanitize_slug(input: &str) -> String {
     let mut slug = String::new();
     for c in input.chars() {
@@ -269,11 +289,49 @@ fn sanitize_title(input: &str) -> String {
     }
     let trimmed = title.trim();
     if trimmed.is_empty() {
-        format!("Transcode {}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() % 100000)
-    } else if trimmed.len() > 45 {
-        trimmed[..45].to_string()
+        format!(
+            "Job {}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                % 100000
+        )
     } else {
-        trimmed.to_string()
+        trimmed.chars().take(32).collect::<String>().trim().to_string()
+    }
+}
+
+/// Safely extracts `(username, kernel_slug)` from any Kaggle ref or slug format:
+/// e.g. `"/code/terencewhitmore/my-slug"`, `"code/terencewhitmore/my-slug"`,
+/// `"https://www.kaggle.com/code/terencewhitmore/my-slug"`, `"terencewhitmore/my-slug"`, or `"my-slug"`.
+pub fn parse_kaggle_user_and_slug(input: &str, default_user: &str) -> (String, String) {
+    let parts: Vec<&str> = input
+        .trim()
+        .split('/')
+        .map(|s| s.trim())
+        .filter(|s| {
+            !s.is_empty()
+                && *s != "http:"
+                && *s != "https:"
+                && *s != "www.kaggle.com"
+                && *s != "kaggle.com"
+                && *s != "code"
+        })
+        .collect();
+
+    if parts.len() >= 2 {
+        (
+            parts[parts.len() - 2].to_string(),
+            parts[parts.len() - 1].to_string(),
+        )
+    } else if parts.len() == 1 {
+        (default_user.trim().to_string(), parts[0].to_string())
+    } else {
+        (
+            default_user.trim().to_string(),
+            input.trim().trim_matches('/').to_string(),
+        )
     }
 }
 
@@ -289,10 +347,26 @@ fn generate_transcode_script(
         Some(s) if !s.trim().is_empty() => format!("\"{}\"", s.trim().replace('"', "\\\"")),
         _ => "None".to_string(),
     };
+    let source_items_json = serde_json::to_string(
+        &req.source_items.clone().unwrap_or_else(|| vec![req.source_input.trim().to_string()])
+    ).unwrap_or_else(|_| "[]".to_string());
 
-    let py = format!(
-r#"# Auto-generated RcloneFlix Cloud Transcode Worker
+    let tg_bot_token = req.telegram_bot_token.as_deref().unwrap_or("");
+    let mut tg_chat_id = req.telegram_chat_id.as_deref().unwrap_or("").to_string();
+    let dest_lower = req.dest_remote_folder.trim().to_lowercase();
+    if tg_chat_id.is_empty() && dest_lower.starts_with("telegram:") {
+        tg_chat_id = req.dest_remote_folder.trim()[9..].trim().to_string();
+    }
+    let tg_api_id = req.telegram_api_id.as_deref().unwrap_or("");
+    let tg_api_hash = req.telegram_api_hash.as_deref().unwrap_or("");
+
+    let st_login = req.streamtape_api_login.as_deref().unwrap_or("");
+    let st_key = req.streamtape_api_key.as_deref().unwrap_or("");
+
+    format!(
+r#"# Auto-generated RcloneFlix Cloud Transcode Worker (Single + Batch + Origin Safeguard)
 import os
+import re
 import sys
 import shutil
 import subprocess
@@ -301,23 +375,37 @@ import time
 from collections import deque
 from urllib.parse import unquote, urlparse
 
+try:
+    sys.stdout.reconfigure(line_buffering=True)
+except Exception:
+    pass
+
 print("=" * 65)
 print("🚀 RCLONEFLIX KAGGLE CLOUD TRANSCODER INITIALIZING")
 print("=" * 65)
 
-# 1. SETUP RCLONE CONFIG
+# 1. SETUP RCLONE CONFIG & PARSE CONFIGURED REMOTES
 RCLONE_CONFIG_DIR = os.path.expanduser("~/.config/rclone")
 os.makedirs(RCLONE_CONFIG_DIR, exist_ok=True)
 rclone_conf_path = os.path.join(RCLONE_CONFIG_DIR, "rclone.conf")
 
 RCLONE_CONFIG_DATA = """{rclone_conf}"""
-
-with open(rclone_conf_path, "w") as f:
+with open(rclone_conf_path, "w", encoding="utf-8") as f:
     f.write(RCLONE_CONFIG_DATA.strip())
 
+CONFIGURED_REMOTES = set(re.findall(r"^\[([^\]]+)\]", RCLONE_CONFIG_DATA, re.MULTILINE))
+print(f"🔑 Configured Rclone Remotes: {{sorted(list(CONFIGURED_REMOTES))}}")
+
 if not shutil.which("rclone"):
-    print("⚙️ Installing Rclone...")
-    subprocess.run("curl -fsSL https://rclone.org/install.sh | bash", shell=True, check=True)
+    print("⚙️ Installing Rclone binary (skipping manpage db rebuild)...")
+    subprocess.run(
+        "curl -fsSL https://downloads.rclone.org/rclone-current-linux-amd64.zip -o /tmp/rclone.zip && "
+        "unzip -q -o /tmp/rclone.zip -d /tmp/rclone_unz && "
+        "cp /tmp/rclone_unz/rclone-*-linux-amd64/rclone /usr/local/bin/rclone && "
+        "chmod 755 /usr/local/bin/rclone && rm -rf /tmp/rclone.zip /tmp/rclone_unz",
+        shell=True,
+        check=True
+    )
     print("✅ Rclone ready!\n")
 
 # 2. SETUP MODERN FFMPEG WITH SVT-AV1
@@ -327,8 +415,9 @@ if not shutil.which("ffmpeg") or not shutil.which("ffprobe") or "libsvtav1" not 
     subprocess.run(install_cmd, shell=True, check=True)
     print("✅ Modern FFmpeg ready!\n")
 
-# 3. SETTINGS
+# 3. SETTINGS & SAFE DESTINATION RESOLVER
 SOURCE_INPUT = r"""{source_input}"""
+RAW_ITEMS = json.loads(r'''{source_items_json}''')
 DEST_REMOTE_FOLDER = r"""{dest_remote_folder}"""
 DELETE_ORIGINAL_ON_SUCCESS = {delete_original}
 OUTPUT_NAME_OVERRIDE = {output_name_override}
@@ -336,201 +425,466 @@ CRF = {crf}
 PRESET = {preset}
 MAX_HEIGHT = {max_height}
 
-work_dir = "/kaggle/working" if os.path.exists("/kaggle/working") else "."
-source_str = SOURCE_INPUT.strip()
-is_cloud_remote_source = ":" in source_str and not (source_str.startswith("http://") or source_str.startswith("https://"))
+TG_BOT_TOKEN = "{tg_bot_token}"
+TG_CHAT_ID = "{tg_chat_id}"
+TG_API_ID = "{tg_api_id}"
+TG_API_HASH = "{tg_api_hash}"
+ST_LOGIN = "{st_login}"
+ST_KEY = "{st_key}"
 
-if is_cloud_remote_source:
-    source_basename = os.path.basename(source_str)
-    name, ext = os.path.splitext(source_basename)
-    output_filename = OUTPUT_NAME_OVERRIDE if OUTPUT_NAME_OVERRIDE else f"{{name}}_AV1.mp4"
-    if not output_filename.lower().endswith(".mp4"):
-        output_filename = f"{{output_filename}}_AV1.mp4"
-    local_temp_input = os.path.join(work_dir, f"temp_input{{ext}}")
-    local_temp_output = os.path.join(work_dir, output_filename)
+def resolve_origin_folder(source_str):
+    if ":" not in source_str or source_str.startswith("http://") or source_str.startswith("https://"):
+        return None
+    rem, rest = source_str.split(":", 1)
+    if "/" in rest.rstrip("/"):
+        parent = rest.rstrip("/").rsplit("/", 1)[0]
+        return f"{{rem}}:{{parent}}/"
+    return f"{{rem}}:/"
 
+def resolve_safe_dest_folder(raw_dest, source_str):
+    cand = (raw_dest or "").strip()
+    c_lower = cand.lower()
+    if c_lower.startswith("telegram:") or c_lower.startswith("streamtape:") or c_lower.startswith("telegram-drive:") or c_lower.startswith("tg-native:"):
+        return cand
+    origin_folder = resolve_origin_folder(source_str)
+    if ":" in cand and not cand.startswith("/"):
+        rem_name, sub_path = cand.split(":", 1)
+        rem_name = rem_name.strip()
+        if rem_name.lower() in ("streamtape", "telegram", "telegram-drive", "tg-native"):
+            return f"{{rem_name}}:"
+        if rem_name in CONFIGURED_REMOTES:
+            clean_sub = sub_path.strip("/")
+            return f"{{rem_name}}:/{{clean_sub}}/" if clean_sub else f"{{rem_name}}:/"
+        print(f"⚠️ Safeguard: Destination remote '{{rem_name}}' not found in rclone.conf!")
+    else:
+        print(f"⚠️ Safeguard: Destination '{{cand}}' is missing a valid 'remote:' prefix!")
+
+    if origin_folder:
+        print(f"🛡️ Falling back to source origin folder: {{origin_folder}}")
+        return origin_folder
+    if "odrivecrypt" in CONFIGURED_REMOTES:
+        return "odrivecrypt:/Converted_Videos/"
+    if CONFIGURED_REMOTES:
+        first_rem = sorted(list(CONFIGURED_REMOTES))[0]
+        return f"{{first_rem}}:/Converted_Videos/"
+    raise RuntimeError("No valid destination remote or origin remote found in rclone.conf! Aborting to prevent data loss.")
+
+def resolve_smart_audio_and_subs(ffmpeg_input, is_output_mkv=False):
+    probe_res = subprocess.run([
+        "ffprobe", "-v", "error",
+        "-show_entries", "stream=index,codec_name,codec_type,tags,disposition",
+        "-of", "json", ffmpeg_input
+    ], capture_output=True, text=True)
+    
+    streams = []
+    try:
+        data = json.loads(probe_res.stdout)
+        streams = data.get("streams", [])
+    except Exception:
+        pass
+
+    audio_streams = [s for s in streams if s.get("codec_type") == "audio"]
+    sub_streams = [s for s in streams if s.get("codec_type") == "subtitle"]
+
+    compatible_audio_codecs = ["aac", "mp3", "opus", "flac"] if not is_output_mkv else ["aac", "mp3", "opus", "flac", "ac3", "eac3", "dts", "truehd"]
+
+    def is_english(s):
+        tags = s.get("tags") or {{}}
+        lang = (tags.get("language") or "").lower()
+        title = (tags.get("title") or "").lower()
+        return (
+            lang in ["eng", "en", "en-us", "en-gb", "english"] or
+            "eng" in lang or
+            "english" in title or
+            "eng" in title.split() or
+            "dub" in title
+        )
+
+    eng_audio_idx = None
+    for idx, s in enumerate(audio_streams):
+        if is_english(s):
+            title = ((s.get("tags") or {{}}).get("title") or "").lower()
+            if "commentary" not in title:
+                eng_audio_idx = idx
+                break
+            elif eng_audio_idx is None:
+                eng_audio_idx = idx
+
+    audio_flags = []
+    if audio_streams:
+        if eng_audio_idx is not None and eng_audio_idx > 0:
+            eng_s_idx = audio_streams[eng_audio_idx].get("index", eng_audio_idx)
+            print(f"🎙️ Dual Audio: Promoting English audio track (stream {{eng_s_idx}}) to primary default track")
+            ordered_audio = [audio_streams[eng_audio_idx]] + [s for i, s in enumerate(audio_streams) if i != eng_audio_idx]
+        else:
+            ordered_audio = audio_streams
+            if eng_audio_idx == 0:
+                print("🎙️ English audio is already primary track 0")
+
+        for out_idx, s in enumerate(ordered_audio):
+            s_idx = s.get("index", out_idx)
+            audio_flags.extend(["-map", f"0:{{s_idx}}"])
+            codec = s.get("codec_name", "").lower()
+            if codec in compatible_audio_codecs:
+                audio_flags.extend([f"-c:a:{{out_idx}}", "copy"])
+            else:
+                audio_flags.extend([f"-c:a:{{out_idx}}", "aac", f"-b:a:{{out_idx}}", "256k"])
+            
+            if out_idx == 0:
+                audio_flags.extend([f"-disposition:a:{{out_idx}}", "default"])
+            else:
+                audio_flags.extend([f"-disposition:a:{{out_idx}}", "0"])
+            
+            lang = ((s.get("tags") or {{}}).get("language") or "").strip()
+            if lang:
+                audio_flags.extend([f"-metadata:s:a:{{out_idx}}", f"language={{lang}}"])
+            title = ((s.get("tags") or {{}}).get("title") or "").strip()
+            if title:
+                audio_flags.extend([f"-metadata:s:a:{{out_idx}}", f"title={{title}}"])
+    else:
+        audio_flags = ["-map", "0:a?"]
+
+    sub_flags = []
+    text_sub_codecs = ["mov_text", "subrip", "srt", "ass", "webvtt", "text"]
+    compatible_subs = sub_streams if is_output_mkv else [s for s in sub_streams if s.get("codec_name", "").lower() in text_sub_codecs]
+
+    if compatible_subs:
+        eng_sub_idx = None
+        for idx, s in enumerate(compatible_subs):
+            if is_english(s):
+                title = ((s.get("tags") or {{}}).get("title") or "").lower()
+                disp = s.get("disposition") or {{}}
+                is_forced = disp.get("forced") == 1
+                is_signs = "signs" in title or "songs" in title
+                if not is_signs and not is_forced:
+                    eng_sub_idx = idx
+                    break
+                elif eng_sub_idx is None:
+                    eng_sub_idx = idx
+
+        if eng_sub_idx is not None:
+            eng_s_sub_idx = compatible_subs[eng_sub_idx].get("index", eng_sub_idx)
+            print(f"💬 Subtitle Detected: Promoting English subtitles (stream {{eng_s_sub_idx}}) to default")
+            ordered_subs = [compatible_subs[eng_sub_idx]] + [s for i, s in enumerate(compatible_subs) if i != eng_sub_idx]
+        else:
+            ordered_subs = compatible_subs
+
+        for out_s_idx, s in enumerate(ordered_subs):
+            s_idx = s.get("index", out_s_idx)
+            sub_flags.extend(["-map", f"0:{{s_idx}}"])
+            if is_output_mkv:
+                sub_flags.extend([f"-c:s:{{out_s_idx}}", "copy"])
+            else:
+                sub_flags.extend([f"-c:s:{{out_s_idx}}", "mov_text"])
+            
+            if out_s_idx == 0 and eng_sub_idx is not None:
+                sub_flags.extend([f"-disposition:s:{{out_s_idx}}", "default"])
+            else:
+                sub_flags.extend([f"-disposition:s:{{out_s_idx}}", "0"])
+            
+            lang = ((s.get("tags") or {{}}).get("language") or "").strip()
+            if lang:
+                sub_flags.extend([f"-metadata:s:s:{{out_s_idx}}", f"language={{lang}}"])
+            title = ((s.get("tags") or {{}}).get("title") or "").strip()
+            if title:
+                sub_flags.extend([f"-metadata:s:s:{{out_s_idx}}", f"title={{title}}"])
+
+    return audio_flags, sub_flags
+
+# Expand any directory items into video files
+VIDEO_EXTS = (".mp4", ".mkv", ".avi", ".mov", ".webm", ".m4v", ".ts", ".m2ts", ".flv", ".wmv")
+expanded_queue = []
+for raw_it in (RAW_ITEMS if RAW_ITEMS else [SOURCE_INPUT]):
+    it = raw_it.strip()
+    if not it:
+        continue
+    is_remote = ":" in it and not (it.startswith("http://") or it.startswith("https://"))
+    if is_remote and not it.lower().endswith(VIDEO_EXTS):
+        lsf_res = subprocess.run(["rclone", "lsf", "-R", "--files-only", it], capture_output=True, text=True)
+        if lsf_res.returncode == 0 and lsf_res.stdout.strip():
+            base_dir = it.rstrip("/")
+            for rel in lsf_res.stdout.splitlines():
+                rel = rel.strip()
+                if rel.lower().endswith(VIDEO_EXTS) and not rel.lower().endswith("_av1.mp4"):
+                    expanded_queue.append(f"{{base_dir}}/{{rel}}")
+            continue
+    expanded_queue.append(it)
+
+work_dir = "/kaggle/working" if os.path.exists("/kaggle/working") else "/tmp"
+is_batch = len(expanded_queue) > 1
+failures = 0
+
+for idx, source_str in enumerate(expanded_queue, 1):
     print("=" * 65)
-    print("📦 SOURCE IS CLOUD REMOTE FILE")
-    print(f"☁️ Remote Source:      {{source_str}}")
-    print(f"📥 Fast Staging Pull:  {{local_temp_input}}")
-    print(f"💾 Staging Output:     {{local_temp_output}}")
-    print(f"🔒 Final Destination:  {{DEST_REMOTE_FOLDER}}/{{output_filename}}")
-    print(f"🗑️ Delete Original:    {{DELETE_ORIGINAL_ON_SUCCESS}}")
-    print("=" * 65 + "\n")
-
-    print(f"⚡ Downloading source file from remote to Kaggle...")
-    pull_cmd = ["rclone", "copyto", source_str, local_temp_input, "-P", "--timeout", "120s"]
-    pull_res = subprocess.run(pull_cmd)
-    if pull_res.returncode != 0:
-        print(f"❌ Failed to download source file from remote (code {{pull_res.returncode}})")
-        sys.exit(pull_res.returncode)
-
-    ffmpeg_input = local_temp_input
-    ffmpeg_reconnect_flags = []
-else:
-    path = urlparse(source_str).path
-    raw_filename = os.path.basename(unquote(path))
-    if not raw_filename or "." not in raw_filename:
-        raw_filename = "video_output.mp4"
-    name, _ = os.path.splitext(raw_filename)
-    output_filename = OUTPUT_NAME_OVERRIDE if OUTPUT_NAME_OVERRIDE else f"{{name}}_AV1.mp4"
-    if not output_filename.lower().endswith(".mp4"):
-        output_filename = f"{{output_filename}}_AV1.mp4"
-    local_temp_input = None
-    local_temp_output = os.path.join(work_dir, output_filename)
-
+    print(f"🎬 Processing Item [{{idx}}/{{len(expanded_queue)}}]: {{source_str}}")
     print("=" * 65)
-    print("🌐 SOURCE IS DIRECT STREAM URL")
-    print(f"📄 Source File:       {{raw_filename}}")
-    print(f"💾 Staging Output:    {{local_temp_output}}")
-    print(f"🔒 Final Destination: {{DEST_REMOTE_FOLDER}}/{{output_filename}}")
-    print("=" * 65 + "\n")
 
-    ffmpeg_input = source_str
-    ffmpeg_reconnect_flags = [
-        "-reconnect", "1",
-        "-reconnect_at_eof", "1",
-        "-reconnect_streamed", "1",
-        "-reconnect_delay_max", "5"
+    is_cloud_remote_source = ":" in source_str and not (source_str.startswith("http://") or source_str.startswith("https://"))
+    safe_dest_folder = resolve_safe_dest_folder(DEST_REMOTE_FOLDER, source_str)
+
+    if is_cloud_remote_source:
+        source_basename = os.path.basename(source_str.rstrip("/"))
+        name, ext = os.path.splitext(source_basename)
+        if name.endswith("_AV1"):
+            output_filename = f"{{name}}.mp4"
+        else:
+            output_filename = (OUTPUT_NAME_OVERRIDE if (OUTPUT_NAME_OVERRIDE and not is_batch) else f"{{name}}_AV1.mp4")
+        if not output_filename.lower().endswith(".mp4"):
+            output_filename = f"{{output_filename}}_AV1.mp4"
+        output_filename = output_filename.replace(":", " -").replace("  ", " ")[:180]
+        local_temp_input = os.path.join(work_dir, f"temp_input_{{idx}}{{ext}}")
+        local_temp_output = os.path.join(work_dir, f"out_{{idx}}.mp4")
+
+        print(f"☁️ Remote Source:      {{source_str}}")
+        print(f"🔒 Safe Destination:   {{safe_dest_folder}}{{output_filename}}")
+        pull_res = subprocess.run(["rclone", "copyto", source_str, local_temp_input, "-P", "--timeout", "120s"])
+        if pull_res.returncode != 0:
+            print(f"❌ Failed to download source file (code {{pull_res.returncode}})")
+            failures += 1
+            continue
+        ffmpeg_input = local_temp_input
+        ffmpeg_reconnect_flags = []
+    else:
+        path = urlparse(source_str).path
+        raw_filename = os.path.basename(unquote(path))
+        if not raw_filename or "." not in raw_filename:
+            raw_filename = f"video_output_{{idx}}.mp4"
+        name, _ = os.path.splitext(raw_filename)
+        output_filename = (OUTPUT_NAME_OVERRIDE if (OUTPUT_NAME_OVERRIDE and not is_batch) else f"{{name}}_AV1.mp4")
+        if not output_filename.lower().endswith(".mp4"):
+            output_filename = f"{{output_filename}}_AV1.mp4"
+        output_filename = output_filename.replace(":", " -").replace("  ", " ")[:180]
+        local_temp_input = None
+        local_temp_output = os.path.join(work_dir, f"out_{{idx}}.mp4")
+        ffmpeg_input = source_str
+        ffmpeg_reconnect_flags = ["-reconnect", "1", "-reconnect_at_eof", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]
+
+    audio_flags, sub_flags = resolve_smart_audio_and_subs(ffmpeg_input, output_filename.lower().endswith(".mkv"))
+    scale_filter = f"scale=-2:'trunc(min({{MAX_HEIGHT}},ih)/2)*2'"
+
+    cmd = ["ffmpeg", "-y"] + ffmpeg_reconnect_flags + [
+        "-i", ffmpeg_input, "-map", "0:v:0?"
+    ] + audio_flags + sub_flags + [
+        "-vf", scale_filter, "-c:v", "libsvtav1", "-preset", str(PRESET), "-crf", str(CRF),
+        "-movflags", "+faststart", local_temp_output
     ]
 
-# 4. PROBE STREAMS
-print("🔍 Probing input with ffprobe...")
-probe_cmd = [
-    "ffprobe", "-v", "error",
-    "-show_entries", "stream=codec_name,codec_type",
-    "-of", "json",
-    ffmpeg_input
-]
-probe_res = subprocess.run(probe_cmd, capture_output=True, text=True)
-audio_codec = ""
-sub_codec = ""
-try:
-    data = json.loads(probe_res.stdout)
-    for s in data.get("streams", []):
-        ctype = s.get("codec_type")
-        cname = s.get("codec_name", "").lower()
-        if ctype == "audio" and not audio_codec:
-            audio_codec = cname
-        elif ctype == "subtitle" and not sub_codec:
-            sub_codec = cname
-except Exception:
-    pass
+    process = subprocess.Popen(cmd, stderr=subprocess.PIPE, universal_newlines=True)
+    err_log = deque(maxlen=30)
+    for line in process.stderr:
+        err_log.append(line)
+        if "frame=" in line or "time=" in line or "speed=" in line:
+            print(line.strip())
+    process.wait()
 
-browser_safe_audio = ["aac", "mp3", "opus", "flac"]
-if audio_codec in browser_safe_audio:
-    print(f"🎵 Audio: '{{audio_codec}}' (Compatible - copying stream)")
-    audio_flags = ["-c:a", "copy"]
-else:
-    print(f"🎵 Audio: '{{audio_codec or 'unknown'}}' (Converting to AAC 256k)")
-    audio_flags = ["-c:a", "aac", "-b:a", "256k"]
+    if local_temp_input and os.path.exists(local_temp_input):
+        os.remove(local_temp_input)
 
-sub_flags = []
-if sub_codec:
-    if sub_codec in ["mov_text", "subrip", "srt", "ass"]:
-        print(f"💬 Subtitle: '{{sub_codec}}' (Converting to MP4 mov_text)")
-        sub_flags = ["-map", "0:s:0?", "-c:s", "mov_text"]
-    else:
-        print(f"⚠️ Subtitle: '{{sub_codec}}' is bitmap - skipping for MP4 container")
-else:
-    print("💬 No subtitle stream detected.")
+    if process.returncode != 0:
+        print(f"❌ Transcode failed with return code {{process.returncode}}\n" + "".join(err_log))
+        failures += 1
+        continue
 
-# 5. TRANSCODE
-scale_filter = f"scale=-2:'trunc(min({{MAX_HEIGHT}},ih)/2)*2'"
-print(f"\n🚀 Starting SVT-AV1 Transcode (Preset {{PRESET}}, CRF {{CRF}}, MaxHeight {{MAX_HEIGHT}}p)...")
+    target_remote_file = f"{{safe_dest_folder}}{{output_filename}}" if safe_dest_folder.endswith(":") else f"{{safe_dest_folder.rstrip('/')}}/{{output_filename}}"
+    is_dest_telegram = safe_dest_folder.lower().startswith("telegram:") or safe_dest_folder.lower().startswith("telegram-drive:") or safe_dest_folder.lower().startswith("tg-native:")
+    is_dest_streamtape = safe_dest_folder.lower().startswith("streamtape:")
+    upload_successful = False
 
-cmd = [
-    "ffmpeg", "-y"
-] + ffmpeg_reconnect_flags + [
-    "-i", ffmpeg_input,
-    "-map", "0:v:0?",
-    "-map", "0:a?",
-    "-vf", scale_filter,
-    "-c:v", "libsvtav1",
-    "-preset", str(PRESET),
-    "-crf", str(CRF)
-] + audio_flags + sub_flags + [
-    "-movflags", "+faststart",
-    local_temp_output
-]
+    if is_dest_telegram:
+        target_chat = ""
+        if ":" in safe_dest_folder:
+            dest_chat = safe_dest_folder.split(":", 1)[1].strip("/")
+            if dest_chat and not dest_chat.endswith(VIDEO_EXTS):
+                target_chat = dest_chat
+        if not target_chat:
+            target_chat = TG_CHAT_ID
+        if not target_chat:
+            raise RuntimeError("Destination is telegram: but no target chat ID was provided")
 
-start_t = time.time()
-process = subprocess.Popen(cmd, stderr=subprocess.PIPE, universal_newlines=True)
-err_log = deque(maxlen=30)
+        print(f"📲 Uploading transcoded video {{output_filename}} to Telegram -> Chat ID: {{target_chat}}")
+        fsize = os.path.getsize(local_temp_output)
+        use_mtproto = bool(TG_API_ID and TG_API_HASH and TG_BOT_TOKEN)
 
-for line in process.stderr:
-    err_log.append(line)
-    if "frame=" in line or "time=" in line or "speed=" in line:
-        print(line.strip())
+        if use_mtproto:
+            print("🚀 Installing Telethon + Cryptg for 2 GB MTProto upload...")
+            subprocess.run([sys.executable, "-m", "pip", "install", "-q", "telethon", "cryptg"], check=True)
+            from telethon.sync import TelegramClient
+            from telethon.tl.types import DocumentAttributeFilename
 
-process.wait()
+            try:
+                client = TelegramClient("/tmp/rflix_kaggle_tg_transcode", int(TG_API_ID), TG_API_HASH)
+                client.start(bot_token=TG_BOT_TOKEN)
 
-if local_temp_input and os.path.exists(local_temp_input):
-    os.remove(local_temp_input)
+                last_up = [0]
+                def tg_progress(cur, tot):
+                    now = time.time()
+                    if now - last_up[0] >= 3.0 or cur == tot:
+                        pct = round((cur / tot) * 100, 1)
+                        mb_c = round(cur / (1024 * 1024), 1)
+                        mb_t = round(tot / (1024 * 1024), 1)
+                        print(f"   [Telegram MTProto] {{pct}}% ({{mb_c}} / {{mb_t}} MB)")
+                        last_up[0] = now
 
-if process.returncode != 0:
-    print(f"\n❌ Transcode failed with return code {{process.returncode}}")
-    print("".join(err_log))
-    sys.exit(process.returncode)
-
-elapsed = round(time.time() - start_t, 1)
-print(f"\n✅ Transcode Complete in {{elapsed}}s! Output size: {{round(os.path.getsize(local_temp_output)/(1024*1024), 2)}} MB")
-
-# 6. UPLOAD TO DESTINATION REMOTE
-dest_folder = DEST_REMOTE_FOLDER.rstrip("/") + "/"
-print(f"🔒 Transferring to {{dest_folder}} via Rclone...")
-upload_cmd = [
-    "rclone", "move",
-    local_temp_output,
-    dest_folder,
-    "-P",
-    "--transfers", "2",
-    "--checkers", "4",
-    "--retries", "5",
-    "--low-level-retries", "10",
-    "--timeout", "120s"
-]
-upload_res = subprocess.run(upload_cmd)
-
-if upload_res.returncode == 0:
-    print(f"🎉 Successfully uploaded to {{dest_folder}}{{output_filename}}")
-    if is_cloud_remote_source and DELETE_ORIGINAL_ON_SUCCESS:
-        print(f"🗑️ Deleting source original: {{source_str}}...")
-        del_cmd = ["rclone", "delete", source_str]
-        del_res = subprocess.run(del_cmd)
-        if del_res.returncode == 0:
-            print(f"✅ Original file deleted from source remote (cloud space freed)!")
+                target_entity = int(target_chat) if target_chat.lstrip("-").isdigit() else target_chat
+                sent_msg = client.send_file(
+                    target_entity,
+                    local_temp_output,
+                    caption=f"🎬 {{output_filename}}",
+                    force_document=True,
+                    attributes=[DocumentAttributeFilename(file_name=output_filename)],
+                    progress_callback=tg_progress
+                )
+                msg_id = getattr(sent_msg, "id", 0)
+                folder = safe_dest_folder.split(":", 1)[1].strip("/").split("/")[0] if ":" in safe_dest_folder else ""
+                if not folder:
+                    folder = "TV Shows - TD" if "s0" in output_filename.lower() or "season" in output_filename.lower() else "Movies TD"
+                rel_path = f"{{folder}}/{{output_filename}}" if folder else output_filename
+                entry_data = {{
+                    "msgId": msg_id,
+                    "chatId": str(target_chat),
+                    "name": output_filename,
+                    "size": fsize,
+                    "folder": folder,
+                    "remote": "telegram-drive",
+                    "remotePath": f"telegram-drive:{{rel_path}}",
+                    "path": "/" + rel_path,
+                    "mtime": int(time.time())
+                }}
+                print(f"RCLONEFLIX_TG_OFFLOAD_RESULT:{{json.dumps(entry_data)}}")
+                print(f"🎉 Successfully uploaded {{output_filename}} to Telegram via MTProto (msg_id={{msg_id}})")
+                upload_successful = True
+                client.disconnect()
+            except Exception as tg_err:
+                print(f"❌ Telegram MTProto upload failed: {{tg_err}}")
+                failures += 1
         else:
-            print(f"⚠️ Failed to delete original file (code {{del_res.returncode}})")
-else:
-    print(f"❌ Rclone upload failed with code {{upload_res.returncode}}")
-    sys.exit(upload_res.returncode)
+            if fsize > 50 * 1024 * 1024:
+                raise RuntimeError(f"File {{output_filename}} ({{fsize / (1024*1024):.1f}} MB) exceeds 50MB Bot API limit. Please supply api_id/api_hash for MTProto upload.")
+            import requests
+            print(f"Uploading {{output_filename}} via Bot HTTP API...")
+            with open(local_temp_output, "rb") as fobj:
+                r = requests.post(
+                    f"https://api.telegram.org/bot{{TG_BOT_TOKEN}}/sendDocument",
+                    data={{"chat_id": str(target_chat), "caption": f"🎬 {{output_filename}}"}},
+                    files={{"document": (output_filename, fobj)}},
+                    timeout=900
+                )
+            if not r.ok:
+                raise RuntimeError(f"Telegram Bot API error ({{r.status_code}}): {{r.text}}")
+            resp_json = r.json()
+            msg_id = (resp_json.get("result") or {{}}).get("message_id", 0)
+            folder = safe_dest_folder.split(":", 1)[1].strip("/").split("/")[0] if ":" in safe_dest_folder else ""
+            if not folder:
+                folder = "TV Shows - TD" if "s0" in output_filename.lower() or "season" in output_filename.lower() else "Movies TD"
+            rel_path = f"{{folder}}/{{output_filename}}" if folder else output_filename
+            entry_data = {{
+                "msgId": msg_id,
+                "chatId": str(target_chat),
+                "name": output_filename,
+                "size": fsize,
+                "folder": folder,
+                "remote": "telegram-drive",
+                "remotePath": f"telegram-drive:{{rel_path}}",
+                "path": "/" + rel_path,
+                "mtime": int(time.time())
+            }}
+            print(f"RCLONEFLIX_TG_OFFLOAD_RESULT:{{json.dumps(entry_data)}}")
+            print(f"🎉 Successfully uploaded {{output_filename}} to Telegram via Bot API (msg_id={{msg_id}})")
+            upload_successful = True
+
+        if os.path.exists(local_temp_output):
+            os.remove(local_temp_output)
+
+    elif is_dest_streamtape:
+        if not ST_LOGIN or not ST_KEY:
+            raise RuntimeError("Streamtape API Login or Key missing in transcode payload!")
+        import requests
+        st_folder = safe_dest_folder.split(":", 1)[1].strip() if ":" in safe_dest_folder else ""
+        ul_url = f"https://api.streamtape.com/file/ul?login={{ST_LOGIN}}&key={{ST_KEY}}"
+        if st_folder:
+            ul_url += f"&folder={{st_folder}}"
+        ul_info = requests.get(ul_url, timeout=30).json()
+        if ul_info.get("status") != 200 or "result" not in ul_info:
+            raise RuntimeError(f"Streamtape ul init failed: {{ul_info}}")
+        target_post_url = ul_info["result"]["url"]
+        print(f"📼 Uploading transcoded video {{output_filename}} to Streamtape...")
+        with open(local_temp_output, "rb") as fobj:
+            up_res = requests.post(target_post_url, files={{"file1": (output_filename, fobj)}}, timeout=1800)
+        if not up_res.ok:
+            raise RuntimeError(f"Streamtape upload failed ({{up_res.status_code}}): {{up_res.text}}")
+        up_json = up_res.json()
+        linkid = (up_json.get("result") or {{}}).get("id") or ""
+        link = (up_json.get("result") or {{}}).get("url") or f"https://streamtape.com/v/{{linkid}}"
+        st_data = {{
+            "name": output_filename,
+            "size": os.path.getsize(local_temp_output) if os.path.exists(local_temp_output) else 0,
+            "linkid": linkid,
+            "shareUrl": link,
+            "remotePath": f"streamtape:{{st_folder.rstrip('/')}}/{{output_filename}}" if st_folder else f"streamtape:{{output_filename}}"
+        }}
+        print(f"RCLONEFLIX_STREAMTAPE_OFFLOAD_RESULT:{{json.dumps(st_data)}}")
+        print(f"🎉 Uploaded {{output_filename}} to Streamtape: {{link}}")
+        upload_successful = True
+        if os.path.exists(local_temp_output):
+            os.remove(local_temp_output)
+
+    else:
+        print(f"🔒 Uploading to {{target_remote_file}} via Rclone...")
+        upload_res = subprocess.run([
+            "rclone", "move", local_temp_output, safe_dest_folder,
+            "-P", "--transfers", "2", "--checkers", "4", "--retries", "5", "--low-level-retries", "10", "--timeout", "120s"
+        ])
+
+        if upload_res.returncode == 0:
+            dest_rem_prefix = safe_dest_folder.split(":", 1)[0].strip() if ":" in safe_dest_folder else ""
+            verify_res = subprocess.run(["rclone", "lsf", target_remote_file], capture_output=True, text=True)
+            upload_successful = (dest_rem_prefix in CONFIGURED_REMOTES) and (verify_res.returncode == 0) and (output_filename in verify_res.stdout)
+            if upload_successful:
+                print(f"🎉 Verified upload on cloud remote: {{target_remote_file}}")
+            else:
+                print(f"⚠️ Safeguard: Could not verify {{target_remote_file}} on remote; keeping original source file intact!")
+        else:
+            print(f"❌ Rclone upload failed with code {{upload_res.returncode}}")
+            failures += 1
+
+    if upload_successful and is_cloud_remote_source and DELETE_ORIGINAL_ON_SUCCESS:
+        if is_dest_telegram or is_dest_streamtape or source_str.rstrip("/") != target_remote_file.rstrip("/"):
+            print(f"🗑️ Deleting verified source original: {{source_str}}...")
+            subprocess.run(["rclone", "deletefile", source_str])
+
+if failures > 0:
+    sys.exit(1)
 "#,
         rclone_conf = rclone_conf.trim(),
         source_input = req.source_input.trim(),
+        source_items_json = source_items_json,
         dest_remote_folder = req.dest_remote_folder.trim(),
         delete_original = delete_original,
         output_name_override = output_name_override,
         crf = crf,
         preset = preset,
-        max_height = max_height
-    );
-
-    py
+        max_height = max_height,
+        tg_bot_token = tg_bot_token,
+        tg_chat_id = tg_chat_id,
+        tg_api_id = tg_api_id,
+        tg_api_hash = tg_api_hash,
+        st_login = st_login,
+        st_key = st_key
+    )
 }
 
 pub fn resolve_rclone_config_content(app: &AppHandle, snippet: Option<&str>) -> Result<String, String> {
-    if let Some(s) = snippet {
-        if !s.trim().is_empty() {
-            return Ok(s.trim().to_string());
-        }
-    }
-    // Check custom or default rclone.conf path on disk first (e.g. ~/rclone (2).conf)
+    // Check custom or default rclone.conf path on disk first (e.g. ~/rclone (2).conf) so newly mounted remotes like udrop are always included
     if let Some(cfg_path) = crate::commands::rclone_sync::resolve_config_arg("") {
         if let Ok(content) = std::fs::read_to_string(&cfg_path) {
             if !content.trim().is_empty() {
                 return Ok(content);
             }
+        }
+    }
+    if let Some(s) = snippet {
+        if !s.trim().is_empty() {
+            return Ok(s.trim().to_string());
         }
     }
     // Fall back to stored content in rcloneflix-keys.json
@@ -555,7 +909,11 @@ pub async fn dispatch_kaggle_transcode(
 
     let slug_suffix = sanitize_slug(&req.job_id);
     let title_source = req.output_filename.as_deref().unwrap_or(&slug_suffix);
-    let new_title = format!("Transcode {}", sanitize_title(title_source));
+    let jh = short_job_hash(&req.job_id);
+    let new_title: String = format!("RFX T{} {}", &jh[..6], sanitize_title(title_source))
+        .chars()
+        .take(48)
+        .collect();
     let derived_slug = sanitize_slug(&new_title);
     let kernel_slug = derived_slug.clone();
     let kernel_id = format!("{}/{}", creds.username, kernel_slug);
@@ -607,11 +965,8 @@ pub async fn dispatch_kaggle_transcode(
             if let Some(r) = body.get("ref").and_then(|v| v.as_str()) {
                 if !r.trim().is_empty() {
                     final_ref = r.trim().to_string();
-                    if let Some((_, s)) = r.split_once('/') {
-                        final_slug = s.trim().to_string();
-                    } else {
-                        final_slug = r.trim().to_string();
-                    }
+                    let (_, clean_slug) = parse_kaggle_user_and_slug(r, &creds.username);
+                    final_slug = clean_slug;
                 }
             }
             if let Some(u) = body.get("url").and_then(|v| v.as_str()) {
@@ -671,44 +1026,67 @@ fn generate_transfer_script(
 
     let st_login = req.streamtape_api_login.as_deref().unwrap_or("");
     let st_key = req.streamtape_api_key.as_deref().unwrap_or("");
-    let mut st_folder = String::new();
-    if dest_lower.starts_with("streamtape:") {
-        st_folder = req.destination.trim()[11..].trim().to_string();
-    }
+    let st_folder = String::new();
 
     // Format filter rules if batch items provided
-    let filter_setup = if let Some(items) = &req.batch_items {
+    let (filter_setup, has_batch_filter) = if let Some(items) = &req.batch_items {
         if !items.is_empty() {
             let mut filter_text = String::new();
+            let src_folder = req.source.trim().split(':').nth(1).unwrap_or("").trim_matches('/');
+            let folder_basename = src_folder.split('/').last().unwrap_or("");
+
             for item in items {
-                let trimmed = item.trim().trim_start_matches('/');
-                if !trimmed.is_empty() {
-                    filter_text.push_str(&format!("+ /{trimmed}\n+ /{trimmed}/**\n"));
+                let mut trimmed = item.trim();
+                // Strip redundant folder prefix if item includes source folder name
+                if !folder_basename.is_empty() {
+                    let prefix_slash = format!("{}/", folder_basename);
+                    if trimmed.starts_with(&prefix_slash) {
+                        trimmed = &trimmed[prefix_slash.len()..];
+                    }
+                }
+                let clean = trimmed.trim_matches('/');
+                if !clean.is_empty() {
+                    // Escape rclone filter glob meta-characters: [ ] * ? { }
+                    let mut escaped = String::with_capacity(clean.len() * 2);
+                    for c in clean.chars() {
+                        match c {
+                            '[' | ']' | '*' | '?' | '{' | '}' => {
+                                escaped.push('\\');
+                                escaped.push(c);
+                            }
+                            _ => escaped.push(c),
+                        }
+                    }
+                    filter_text.push_str(&format!("+ /{escaped}\n+ /{escaped}/**\n"));
                 }
             }
-            filter_text.push_str("- *\n");
+            filter_text.push_str("- **\n");
             let b64_filter = BASE64_STANDARD.encode(filter_text.as_bytes());
-            format!(
-                r#"filter_path = os.path.expanduser("~/transfer_filter.txt")
-FILTER_DATA = base64.b64decode("""{b64_filter}""").decode("utf-8")
-with open(filter_path, "w", encoding="utf-8") as f:
-    f.write(FILTER_DATA)
-cmd.extend(["--filter-from", filter_path])
-print(f"📋 Applying batch filter with {count} item rules from {{filter_path}}")"#,
-                b64_filter = b64_filter,
-                count = items.len()
+            (
+                format!(
+                    r#"    filter_path = os.path.expanduser("~/transfer_filter.txt")
+    FILTER_DATA = base64.b64decode("""{b64_filter}""").decode("utf-8")
+    with open(filter_path, "w", encoding="utf-8") as f:
+        f.write(FILTER_DATA)
+    cmd.extend(["--filter-from", filter_path])
+    print(f"📋 Applying batch filter with {count} item rules from {{filter_path}}")"#,
+                    b64_filter = b64_filter,
+                    count = items.len()
+                ),
+                true,
             )
         } else {
-            "# No batch filter needed - full source path transfer".to_string()
+            ("    pass".to_string(), false)
         }
     } else {
-        "# No batch filter needed - full source path transfer".to_string()
+        ("    pass".to_string(), false)
     };
 
     format!(
 r#"# Auto-generated RcloneFlix Cloud Offload & Transfer Worker
 import os
 import sys
+import json
 import shutil
 import subprocess
 import time
@@ -746,6 +1124,7 @@ DRY_RUN = {dry_run}
 IS_DEST_TELEGRAM = {is_dest_telegram}
 IS_DEST_STREAMTAPE = {is_dest_streamtape}
 IS_SOURCE_URL = {is_source_url}
+HAS_BATCH_FILTER = {has_batch_filter}
 
 TG_BOT_TOKEN = "{tg_bot_token}"
 TG_CHAT_ID = "{tg_chat_id}"
@@ -769,8 +1148,15 @@ print("=" * 65 + "\n")
 
 def ensure_rclone():
     if not shutil.which("rclone"):
-        print("⚙️ Installing Rclone...")
-        subprocess.run("curl -fsSL https://rclone.org/install.sh | bash", shell=True, check=True)
+        print("⚙️ Installing Rclone binary (fast direct extract)...")
+        subprocess.run(
+            "curl -fsSL https://downloads.rclone.org/rclone-current-linux-amd64.zip -o /tmp/rclone.zip && "
+            "unzip -q -o /tmp/rclone.zip -d /tmp/rclone_unz && "
+            "cp /tmp/rclone_unz/rclone-*-linux-amd64/rclone /usr/local/bin/rclone && "
+            "chmod 755 /usr/local/bin/rclone && rm -rf /tmp/rclone.zip /tmp/rclone_unz",
+            shell=True,
+            check=True
+        )
         print("✅ Rclone ready!\n")
     else:
         print("✅ Rclone already available.\n")
@@ -778,41 +1164,55 @@ def ensure_rclone():
 def download_url_to_stage(url, dest_folder):
     os.makedirs(dest_folder, exist_ok=True)
     print(f"🌐 Fetching direct Web URL: {{url}}")
-    req = urllib.request.Request(url, headers={{"User-Agent": "RcloneFlix/0.9.5 (Cloud Worker)"}})
-    with urllib.request.urlopen(req) as resp:
-        fn = None
-        cd = resp.headers.get("Content-Disposition")
-        if cd:
-            for part in cd.split(";"):
-                if "filename=" in part.lower():
-                    fn = part.split("=")[1].strip().strip('"\'')
-        if not fn:
-            fn = os.path.basename(url.split("?")[0])
-        if not fn or len(fn) < 3:
-            fn = f"cloud_transfer_{{int(time.time())}}.mp4"
+    from urllib.parse import urlparse, unquote
+    parsed_u = urlparse(url)
+    origin_ref = f"{{parsed_u.scheme}}://{{parsed_u.netloc}}/" if parsed_u.scheme and parsed_u.netloc else url
+    ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    fn = os.path.basename(unquote(parsed_u.path))
+    if not fn or len(fn) < 3 or "." not in fn:
+        fn = f"cloud_transfer_{{int(time.time())}}.mp4"
+    dest_path = os.path.join(dest_folder, fn)
 
-        dest_path = os.path.join(dest_folder, fn)
-        total_size = int(resp.headers.get("Content-Length", 0))
-        total_mb = round(total_size / (1024 * 1024), 2) if total_size > 0 else 0
-        print(f"📥 Downloading: {{fn}} ({{total_mb}} MB)...")
-
-        dl = 0
-        last_p = [0]
-        with open(dest_path, "wb") as f_out:
-            while True:
-                chunk = resp.read(1024 * 1024)
-                if not chunk:
-                    break
-                f_out.write(chunk)
-                dl += len(chunk)
-                now = time.time()
-                if now - last_p[0] >= 3.0 or (total_size > 0 and dl >= total_size):
-                    pct = round((dl / total_size) * 100, 1) if total_size > 0 else 0
-                    mb_cur = round(dl / (1024 * 1024), 1)
-                    print(f"   [Download Progress] {{pct}}% ({{mb_cur}} / {{total_mb}} MB)")
-                    last_p[0] = now
-        print(f"✅ Download complete: {{dest_path}}\n")
+    try:
+        req = urllib.request.Request(url, headers={{
+            "User-Agent": ua,
+            "Accept": "*/*",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Referer": origin_ref,
+        }})
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            total_size = int(resp.headers.get("Content-Length", 0))
+            total_mb = round(total_size / (1024 * 1024), 2) if total_size > 0 else 0
+            print(f"📥 Downloading: {{fn}} ({{total_mb}} MB)...")
+            dl = 0
+            last_p = [0]
+            with open(dest_path, "wb") as f_out:
+                while True:
+                    chunk = resp.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    f_out.write(chunk)
+                    dl += len(chunk)
+                    now = time.time()
+                    if now - last_p[0] >= 3.0 or (total_size > 0 and dl >= total_size):
+                        pct = round((dl / total_size) * 100, 1) if total_size > 0 else 0
+                        mb_cur = round(dl / (1024 * 1024), 1)
+                        print(f"   [Download Progress] {{pct}}% ({{mb_cur}} / {{total_mb}} MB)")
+                        last_p[0] = now
+            print(f"✅ Download complete: {{dest_path}}\n")
+            return dest_path
+    except Exception as urllib_err:
+        print(f"⚠️ urllib download returned {{urllib_err}}; retrying with curl -L...")
+        subprocess.run([
+            "curl", "-L", "--fail", "--retry", "3",
+            "-A", ua, "-e", origin_ref,
+            "-o", dest_path, url
+        ], check=True)
+        print(f"✅ Download complete via curl: {{dest_path}}\n")
         return dest_path
+
+def apply_batch_filter(cmd):
+{filter_setup}
 
 # ─────────────────────────────────────────────────────────────────────────────
 # BRANCH 1: TELEGRAM CLOUD DESTINATION
@@ -829,15 +1229,27 @@ if IS_DEST_TELEGRAM:
         ensure_rclone()
         print(f"📥 Staging files from remote '{{SOURCE}}' to cloud SSD...")
         cmd = ["rclone", "copy", SOURCE, STAGE_DIR, "-P", "--transfers", "8", "--checkers", "8"]
-        {filter_setup}
+        apply_batch_filter(cmd)
         subprocess.run(cmd, check=True)
         for root, _, files in os.walk(STAGE_DIR):
             for f in files:
                 staged_files.append(os.path.join(root, f))
 
+    if HAS_BATCH_FILTER and len(staged_files) == 0:
+        print("\n❌ Cloud Transfer Failed: 0 files were staged from source (0 files matched filter rules)!")
+        sys.exit(1)
+
     print(f"\n📋 Total items to upload to Telegram: {{len(staged_files)}}")
     subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "telethon", "requests"], check=False)
     import requests
+
+    def get_dest_folder(fname):
+        dest_clean = DESTINATION.strip()
+        if ":" in dest_clean:
+            f = dest_clean.split(":", 1)[1].strip("/").split("/")[0]
+            if f and not f.endswith((".mp4", ".mkv", ".avi", ".mov", ".m4v", ".webm")):
+                return f
+        return "TV Shows - TD" if "s0" in fname.lower() or "season" in fname.lower() else "Movies TD"
 
     def upload_via_bot_api(file_path, peer_id, token):
         fn = os.path.basename(file_path)
@@ -852,6 +1264,26 @@ if IS_DEST_TELEGRAM:
                     timeout=600
                 )
             if resp.ok:
+                try:
+                    resp_json = resp.json()
+                    bot_msg_id = (resp_json.get("result") or {{}}).get("message_id", 0)
+                    folder = get_dest_folder(fn)
+                    rel_path = f"{{folder}}/{{fn}}" if folder else fn
+                    entry_data = {{
+                        "path": f"/{{rel_path}}",
+                        "name": fn,
+                        "size": os.path.getsize(file_path),
+                        "msgId": bot_msg_id,
+                        "chatId": str(peer_id),
+                        "folder": folder,
+                        "remote": "telegram-drive",
+                        "remotePath": f"telegram-drive:{{rel_path}}",
+                        "mimeType": "video/x-matroska" if fn.lower().endswith(".mkv") else "video/mp4",
+                        "mtime": int(time.time())
+                    }}
+                    print(f"RCLONEFLIX_TG_OFFLOAD_RESULT:{{json.dumps(entry_data)}}")
+                except Exception:
+                    pass
                 print(f"🎉 Successfully sent to Telegram via Bot API: {{fn}}")
                 return True
             else:
@@ -885,6 +1317,21 @@ if IS_DEST_TELEGRAM:
             print("👉 Check your api_id and api_hash from https://my.telegram.org in Settings -> Telegram.")
             client = None
 
+    index_entries = []
+    index_msg_id = None
+    if client is not None:
+        try:
+            for m in client.iter_messages(target_peer, search=".rflix_tg_index.json", limit=5):
+                if m and m.document:
+                    raw_idx = client.download_media(m, bytes)
+                    if raw_idx:
+                        parsed_idx = json.loads(raw_idx.decode("utf-8"))
+                        index_entries = parsed_idx.get("entries", [])
+                        index_msg_id = m.id
+                        break
+        except Exception as idx_err:
+            print(f"⚠️ Could not load existing .rflix_tg_index.json: {{idx_err}}")
+
     for fp in staged_files:
         fn = os.path.basename(fp)
         sz_bytes = os.path.getsize(fp)
@@ -892,6 +1339,7 @@ if IS_DEST_TELEGRAM:
         print(f"\n✈️ Preparing upload for [{{target_peer}}]: {{fn}} ({{sz_mb}} MB)...")
 
         uploaded = False
+        sent_msg_obj = None
         if client is not None:
             try:
                 last_up = [0]
@@ -904,15 +1352,34 @@ if IS_DEST_TELEGRAM:
                         print(f"   [Telegram MTProto] {{pct}}% ({{mb_c}} / {{mb_t}} MB)")
                         last_up[0] = now
 
-                client.send_file(
+                sent_msg_obj = client.send_file(
                     target_peer,
                     fp,
                     caption=f"🎬 {{fn}}",
                     supports_streaming=True,
                     progress_callback=tg_progress
                 )
-                print(f"🎉 Successfully sent to Telegram via MTProto: {{fn}}")
+                print(f"🎉 Successfully sent to Telegram via MTProto: {{fn}} (msg_id={{sent_msg_obj.id}})")
                 uploaded = True
+
+                folder = get_dest_folder(fn)
+                rel_path = f"{{folder}}/{{fn}}" if folder else fn
+                virt_path = f"/{{rel_path}}"
+                index_entries = [e for e in index_entries if e.get("path") != virt_path]
+                entry_data = {{
+                    "path": virt_path,
+                    "name": fn,
+                    "size": sz_bytes,
+                    "msgId": sent_msg_obj.id,
+                    "chatId": str(target_peer),
+                    "folder": folder,
+                    "remote": "telegram-drive",
+                    "remotePath": f"telegram-drive:{{rel_path}}",
+                    "mimeType": "video/x-matroska" if fn.lower().endswith(".mkv") else "video/mp4",
+                    "mtime": int(time.time())
+                }}
+                index_entries.append(entry_data)
+                print(f"RCLONEFLIX_TG_OFFLOAD_RESULT:{{json.dumps(entry_data)}}")
             except Exception as e:
                 print(f"⚠️ Telethon upload failed: {{e}}")
 
@@ -930,11 +1397,40 @@ if IS_DEST_TELEGRAM:
             except:
                 pass
 
+    if client and index_entries:
+        try:
+            idx_path = os.path.join(STAGE_DIR, ".rflix_tg_index.json")
+            with open(idx_path, "w", encoding="utf-8") as idxf:
+                json.dump({{
+                    "version": 1,
+                    "updatedAt": int(time.time()),
+                    "entries": index_entries
+                }}, idxf, indent=2)
+            new_idx_msg = client.send_file(
+                target_peer,
+                idx_path,
+                caption="🗂 .rflix_tg_index.json (RcloneFlix Serverless WebDAV Index)"
+            )
+            if index_msg_id:
+                try:
+                    client.delete_messages(target_peer, [index_msg_id])
+                except Exception:
+                    pass
+            print(f"🗂 Updated .rflix_tg_index.json in Telegram channel (msg_id={{new_idx_msg.id}})")
+        except Exception as idx_up_err:
+            print(f"⚠️ Non-fatal: failed to update .rflix_tg_index.json: {{idx_up_err}}")
+
     if client:
         try:
             client.disconnect()
         except:
             pass
+
+    if OPERATION == "move" and not IS_SOURCE_URL and not DRY_RUN:
+        print(f"🗑️ Move operation requested: removing transferred source files from '{{SOURCE}}'...")
+        del_cmd = ["rclone", "delete", SOURCE, "-v"]
+        apply_batch_filter(del_cmd)
+        subprocess.run(del_cmd, check=False)
 
     print("\n🎉 Cloud-to-Telegram Transfer Completed Successfully!")
     sys.exit(0)
@@ -954,11 +1450,15 @@ elif IS_DEST_STREAMTAPE:
         ensure_rclone()
         print(f"📥 Staging files from remote '{{SOURCE}}' to cloud SSD...")
         cmd = ["rclone", "copy", SOURCE, STAGE_DIR, "-P", "--transfers", "8", "--checkers", "8"]
-        {filter_setup}
+        apply_batch_filter(cmd)
         subprocess.run(cmd, check=True)
         for root, _, files in os.walk(STAGE_DIR):
             for f in files:
                 staged_files.append(os.path.join(root, f))
+
+    if HAS_BATCH_FILTER and len(staged_files) == 0:
+        print("\n❌ Cloud Transfer Failed: 0 files were staged from source (0 files matched filter rules)!")
+        sys.exit(1)
 
     print(f"\n📋 Total items staged for Streamtape: {{len(staged_files)}}")
     subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "requests", "urllib3"], check=False)
@@ -1024,6 +1524,12 @@ elif IS_DEST_STREAMTAPE:
         except:
             pass
 
+    if OPERATION == "move" and not IS_SOURCE_URL and not DRY_RUN:
+        print(f"🗑️ Move operation requested: removing transferred source files from '{{SOURCE}}'...")
+        del_cmd = ["rclone", "delete", SOURCE, "-v"]
+        apply_batch_filter(del_cmd)
+        subprocess.run(del_cmd, check=False)
+
     print("\n🎉 Cloud-to-Streamtape Transfer Pipeline Completed!")
     sys.exit(0)
 
@@ -1064,33 +1570,71 @@ else:
     if DRY_RUN:
         cmd.append("--dry-run")
 
-    {filter_setup}
+    apply_batch_filter(cmd)
 
     print("▶️ Executing Rclone command:")
     print(" ".join(f'\"{{c}}\"' if " " in c else c for c in cmd) + "\n")
 
+    def run_rclone(active_cmd):
+        p = subprocess.Popen(
+            active_cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1
+        )
+        lines = []
+        for line in p.stdout:
+            print(line, end="", flush=True)
+            lines.append(line)
+        p.wait()
+        return p.returncode, "".join(lines)
+
     start_t = time.time()
-    process = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1
-    )
+    rc, full_output = run_rclone(cmd)
 
-    for line in process.stdout:
-        print(line, end="", flush=True)
+    # Server-side copy across different providers (e.g. two crypt/WebDAV remotes on
+    # different hosts) fails HARD inside rclone ("copy call failed ... 409 Conflict")
+    # instead of falling back to a streamed copy. Retry once as a normal
+    # download+upload through this worker.
+    if rc != 0 and "--server-side-across-configs" in cmd:
+        print("\n⚠️ Server-side transfer failed — retrying as a streamed transfer (without --server-side-across-configs)...\n")
+        cmd = [c for c in cmd if c != "--server-side-across-configs"]
+        rc, full_output = run_rclone(cmd)
 
-    process.wait()
     elapsed = round(time.time() - start_t, 1)
 
-    if process.returncode == 0:
-        print(f"\n🎉 Cloud Transfer completed successfully in {{elapsed}}s!")
-        sys.exit(0)
-    else:
-        print(f"\n❌ Cloud Transfer exited with code {{process.returncode}} after {{elapsed}}s")
-        sys.exit(process.returncode)
+    import re
+    checks_done = 0
+    checks_m = re.findall(r"Checks:\s+(\d+)\s*/\s*(\d+)", full_output)
+    if checks_m:
+        checks_done = int(checks_m[-1][0])
+
+    files_transferred = 0
+    files_m = re.findall(r"Transferred:\s+(\d+)\s*/\s*(\d+)", full_output)
+    if files_m:
+        files_transferred = int(files_m[-1][0])
+
+    bytes_transferred = 0
+    bytes_m = re.findall(r"Transferred:\s+([0-9.]+)\s*([kKMGTPE]?i?B)\s*/", full_output)
+    if bytes_m:
+        val, unit = bytes_m[-1]
+        mults = {{'B': 1, 'KIB': 1024, 'KB': 1000, 'MIB': 1024**2, 'MB': 1000**2,
+                 'GIB': 1024**3, 'GB': 1000**3, 'TIB': 1024**4, 'TB': 1000**4}}
+        bytes_transferred = int(float(val) * mults.get(unit.upper(), 1))
+
+    if rc != 0:
+        print(f"\n❌ Cloud Transfer exited with code {{rc}} after {{elapsed}}s")
+        sys.exit(rc)
+
+    if not DRY_RUN and HAS_BATCH_FILTER and bytes_transferred == 0 and checks_done == 0 and files_transferred == 0:
+        print(f"\n❌ Cloud Transfer Failed: 0 files matched the filter rules! (Transferred: 0 B, Checks: 0/0). Nothing was copied.")
+        sys.exit(1)
+
+    print(f"\n🎉 Cloud Transfer completed successfully in {{elapsed}}s! (Transferred: {{bytes_transferred}} B, Files: {{files_transferred}}, Checks: {{checks_done}})")
+    sys.exit(0)
 "#,
+        has_batch_filter = if has_batch_filter { "True" } else { "False" },
         b64_conf = b64_conf,
         operation = operation,
         source = req.source.trim(),
@@ -1130,7 +1674,9 @@ pub async fn dispatch_kaggle_transfer(
 
     let slug_suffix = sanitize_slug(&req.job_id);
     let op_upper = req.operation.to_uppercase();
-    let new_title = format!("Cloud {} {}", op_upper, sanitize_title(&slug_suffix));
+    let jh = short_job_hash(&req.job_id);
+    let new_title: String = format!("RFX X{} Cloud {} {}", &jh[..6], op_upper, sanitize_title(&slug_suffix))
+        .chars().take(48).collect();
     let derived_slug = sanitize_slug(&new_title);
     let kernel_slug = derived_slug.clone();
     let kernel_id = format!("{}/{}", creds.username, kernel_slug);
@@ -1182,11 +1728,8 @@ pub async fn dispatch_kaggle_transfer(
             if let Some(r) = body.get("ref").and_then(|v| v.as_str()) {
                 if !r.trim().is_empty() {
                     final_ref = r.trim().to_string();
-                    if let Some((_, s)) = r.split_once('/') {
-                        final_slug = s.trim().to_string();
-                    } else {
-                        final_slug = r.trim().to_string();
-                    }
+                    let (_, clean_slug) = parse_kaggle_user_and_slug(r, &creds.username);
+                    final_slug = clean_slug;
                 }
             }
             if let Some(u) = body.get("url").and_then(|v| v.as_str()) {
@@ -1223,11 +1766,7 @@ pub async fn get_kaggle_transcode_status(
         return Err("Kaggle credentials not configured.".to_string());
     }
 
-    let (user, slug) = if let Some((u, s)) = kernel_slug.split_once('/') {
-        (u.to_string(), s.to_string())
-    } else {
-        (creds.username.clone(), kernel_slug)
-    };
+    let (user, slug) = parse_kaggle_user_and_slug(&kernel_slug, &creds.username);
 
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
@@ -1287,11 +1826,7 @@ pub async fn get_kaggle_transcode_output(
         return Err("Kaggle credentials not configured.".to_string());
     }
 
-    let (user, slug) = if let Some((u, s)) = kernel_slug.split_once('/') {
-        (u.to_string(), s.to_string())
-    } else {
-        (creds.username.clone(), kernel_slug)
-    };
+    let (user, slug) = parse_kaggle_user_and_slug(&kernel_slug, &creds.username);
 
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
@@ -1353,7 +1888,7 @@ fn generate_align_script(req: &KaggleAlignRequest, rclone_conf: &str) -> String 
     let output_remote = req.output_remote_path.replace('"', "\\\"");
 
     format!(
-r#"#!/usr/bin/env python3
+r###"#!/usr/bin/env python3
 import os
 import sys
 import subprocess
@@ -1366,12 +1901,29 @@ print("=== RcloneFlix Cloud Whisper SMIL Alignment Worker ===")
 print("Allocating Free Kaggle GPU Environment...")
 
 # 1. Install prerequisites
-subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-U", "av>=12.0.0,<19.0.0", "faster-whisper", "beautifulsoup4"], check=True)
+subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-U", "av>=12.0.0,<19.0.0", "faster-whisper", "beautifulsoup4", "nvidia-cublas-cu12", "nvidia-cudnn-cu12"], check=True)
+
+# Pre-load NVIDIA CUDA 12 shared libraries if present in site-packages
+import ctypes
+import site
+for p in site.getsitepackages():
+    for cublas_so in glob.glob(os.path.join(p, "nvidia", "**", "*.so*"), recursive=True):
+        try:
+            ctypes.CDLL(cublas_so, mode=ctypes.RTLD_GLOBAL)
+        except Exception:
+            pass
 
 def ensure_rclone():
     if not shutil.which("rclone"):
         print("⚙️ Installing Rclone binary on Kaggle container...")
-        subprocess.run("curl -fsSL https://rclone.org/install.sh | bash", shell=True, check=True)
+        subprocess.run(
+            "curl -fsSL https://downloads.rclone.org/rclone-current-linux-amd64.zip -o /tmp/rclone.zip && "
+            "unzip -q -o /tmp/rclone.zip -d /tmp/rclone_unz && "
+            "cp /tmp/rclone_unz/rclone-*-linux-amd64/rclone /usr/local/bin/rclone && "
+            "chmod 755 /usr/local/bin/rclone && rm -rf /tmp/rclone.zip /tmp/rclone_unz",
+            shell=True,
+            check=True
+        )
         print("✅ Rclone installed successfully!")
     else:
         print("✅ Rclone already available.")
@@ -1422,8 +1974,18 @@ except Exception as e:
 from faster_whisper import WhisperModel
 
 device = "cuda" if torch.cuda.is_available() else "cpu"
-print(f"Loading faster-whisper model '{whisper_model}' on {{device}}...")
-model = WhisperModel("{whisper_model}", device=device, compute_type="float16" if device == "cuda" else "int8")
+compute_type = "float16" if device == "cuda" else "int8"
+print(f"Loading faster-whisper model '{whisper_model}' on {{device}} ({{compute_type}})...")
+try:
+    model = WhisperModel("{whisper_model}", device=device, compute_type=compute_type)
+except Exception as e:
+    if device == "cuda":
+        print(f"⚠️ CUDA model load failed ({{e}}), falling back to CPU...")
+        device = "cpu"
+        compute_type = "int8"
+        model = WhisperModel("{whisper_model}", device=device, compute_type=compute_type)
+    else:
+        raise
 
 print("Transcribing audiobook track with word-level timing precision...")
 segments, info = model.transcribe(audio_in, word_timestamps=True, vad_filter=True)
@@ -1441,24 +2003,76 @@ print("Captured %d aligned word timestamps from audio." % len(all_words))
 # 5. Unpack EPUB and inject SMIL Media Overlays
 import zipfile
 from bs4 import BeautifulSoup
+import xml.etree.ElementTree as ET
 
 unpacked_dir = os.path.join(work_dir, "unpacked")
 os.makedirs(unpacked_dir, exist_ok=True)
 with zipfile.ZipFile(epub_in, 'r') as zip_ref:
     zip_ref.extractall(unpacked_dir)
 
-# Find (X)HTML chapter files
-html_files = sorted(glob.glob(os.path.join(unpacked_dir, "**", "*.xhtml"), recursive=True) +
-                    glob.glob(os.path.join(unpacked_dir, "**", "*.html"), recursive=True))
+# ---- Spine-ordered chapter discovery (replaces alphabetical glob) ----
+def spine_ordered_html(unpacked_dir):
+    try:
+        ctree = ET.parse(os.path.join(unpacked_dir, "META-INF", "container.xml"))
+        rf = ctree.find(".//{{urn:oasis:names:tc:opendocument:xmlns:container}}rootfile")
+        opf_path = os.path.join(unpacked_dir, rf.get("full-path"))
+        ns = {{"opf": "http://www.idpf.org/2007/opf"}}
+        otree = ET.parse(opf_path)
+        manifest = {{i.get("id"): i.get("href") for i in otree.findall(".//opf:manifest/opf:item", ns)}}
+        opf_dir = os.path.dirname(opf_path)
+        out = []
+        for iref in otree.findall(".//opf:spine/opf:itemref", ns):
+            href = manifest.get(iref.get("idref")) or ""
+            if href.lower().split("#")[0].endswith((".xhtml", ".html", ".htm")):
+                p = os.path.normpath(os.path.join(opf_dir, href.split("#")[0]))
+                if os.path.exists(p) and p not in out:
+                    out.append(p)
+        if out:
+            return out
+    except Exception as e:
+        print(f"OPF spine parse failed ({{e}}); falling back to glob order")
+    return sorted(glob.glob(os.path.join(unpacked_dir, "**", "*.xhtml"), recursive=True) +
+                  glob.glob(os.path.join(unpacked_dir, "**", "*.html"), recursive=True))
 
-print("Found %d chapter files in EPUB." % len(html_files))
+html_files = spine_ordered_html(unpacked_dir)
+print("Found %d chapter files in EPUB (spine order)." % len(html_files))
+
+# ---- Anchored fuzzy alignment (replaces blind linear cursor walk) ----
+subprocess.run([sys.executable, "-m", "pip", "install", "-q", "rapidfuzz"], check=True)
+from rapidfuzz import fuzz
+
+transcript_tokens = [w["word"] for w in all_words]
+PROBE_LEN = 12          # words of paragraph text used as the anchor probe
+SEARCH_AHEAD = 5000     # transcript words to search forward of the cursor
+SEARCH_BACK = 300       # small backward window for overshoot correction
+MIN_SCORE = 72          # fuzz.ratio threshold to accept an anchor
+
+def find_anchor(p_words, cursor):
+    probe = " ".join(p_words[:PROBE_LEN])
+    if len(probe) < 8:
+        return None
+    lo = max(0, cursor - SEARCH_BACK)
+    hi = min(max(total_words - PROBE_LEN, 0), cursor + SEARCH_AHEAD)
+    best_pos, best_score = None, 0
+    step = max(1, PROBE_LEN // 3)
+    for pos in range(lo, hi, step):
+        cand = " ".join(transcript_tokens[pos:pos + PROBE_LEN])
+        score = fuzz.ratio(probe, cand)
+        if score > best_score:
+            best_score, best_pos = score, pos
+            if score >= 95:
+                break
+    return best_pos if best_score >= MIN_SCORE else None
 
 smil_entries = []
 word_cursor = 0
 total_words = len(all_words)
+matched_pars = 0
+skipped_pars = 0
 
 for h_idx, h_path in enumerate(html_files):
-    if "nav." in h_path or "toc." in h_path:
+    base_name = os.path.basename(h_path).lower()
+    if base_name.startswith(("nav.", "toc.", "cover.")):
         continue
     with open(h_path, "r", encoding="utf-8", errors="ignore") as f:
         soup = BeautifulSoup(f.read(), "html.parser")
@@ -1475,7 +2089,7 @@ for h_idx, h_path in enumerate(html_files):
     for p_idx, p in enumerate(paragraphs):
         p_text = p.get_text()
         p_words = [re.sub(r'[^\w]', '', w.lower()) for w in p_text.split() if re.sub(r'[^\w]', '', w.lower())]
-        if not p_words:
+        if not p_words or total_words == 0:
             continue
 
         p_id = p.get("id")
@@ -1483,13 +2097,27 @@ for h_idx, h_path in enumerate(html_files):
             p_id = "rf_s_%d_%d" % (h_idx, p_idx)
             p["id"] = p_id
 
-        # Map word cursor to audio timestamp
-        start_time = all_words[word_cursor]["start"] if word_cursor < total_words else 0.0
-        word_cursor = min(total_words - 1, word_cursor + len(p_words))
-        end_time = all_words[word_cursor]["end"] if word_cursor < total_words else (start_time + 5.0)
+        anchor = find_anchor(p_words, word_cursor)
+        if anchor is None:
+            # Paragraph not found in narration (front matter, footnote, credits):
+            # emit a zero-length clip at the current position and DO NOT advance
+            # the cursor, so unnarrated text cannot cause drift.
+            skipped_pars += 1
+            t = all_words[min(word_cursor, total_words - 1)]["start"]
+            start_time, end_time = t, t
+        else:
+            matched_pars += 1
+            word_cursor = anchor
+            start_time = all_words[min(word_cursor, total_words - 1)]["start"]
+            end_idx = min(word_cursor + len(p_words), total_words) - 1
+            end_time = all_words[end_idx]["end"] if end_idx >= 0 else start_time + 5.0
+            word_cursor = min(word_cursor + len(p_words), total_words)
 
         base_h = os.path.basename(h_path)
-        smil_pars.append('    <par id="par_%s">\\n      <text src="%s#%s"/>\\n      <audio src="audio.m4b" clipBegin="%.3fs" clipEnd="%.3fs"/>\\n    </par>' % (p_id, base_h, p_id, start_time, end_time))
+        smil_pars.append(
+            '    <par id="par_%s">\\n      <text src="%s#%s"/>\\n      <audio src="audio.m4b" clipBegin="%.3fs" clipEnd="%.3fs"/>\\n    </par>'
+            % (p_id, base_h, p_id, start_time, end_time)
+        )
 
     if smil_pars:
         # Write modified XHTML with injected IDs
@@ -1504,19 +2132,29 @@ for h_idx, h_path in enumerate(html_files):
             f.write(smil_content)
         smil_entries.append((smil_fn, rel_html))
 
+print("Alignment coverage: %d matched, %d skipped (unnarrated) paragraphs." % (matched_pars, skipped_pars))
+if matched_pars == 0:
+    print("❌ No paragraphs could be anchored to the transcript — refusing to upload a useless EPUB.")
+    sys.exit(1)
+
 # 6. Re-pack EPUB
-with zipfile.ZipFile(aligned_epub, 'w', zipfile.ZIP_DEFLATED) as zip_out:
+with zipfile.ZipFile(aligned_epub, 'w') as zip_out:
+    mt = os.path.join(unpacked_dir, "mimetype")
+    if os.path.exists(mt):
+        zip_out.write(mt, "mimetype", compress_type=zipfile.ZIP_STORED)
     for foldername, subfolders, filenames in os.walk(unpacked_dir):
         for filename in filenames:
             filepath = os.path.join(foldername, filename)
             arcname = os.path.relpath(filepath, unpacked_dir)
-            zip_out.write(filepath, arcname)
+            if arcname == "mimetype":
+                continue
+            zip_out.write(filepath, arcname, compress_type=zipfile.ZIP_DEFLATED)
 
 # 7. Upload to destination remote
 print("Uploading aligned EPUB back to: {output_remote}")
 subprocess.run(["rclone", "copyto", aligned_epub, "{output_remote}"], check=True)
 print("=== Kaggle Whisper Alignment Succeeded! ===")
-"#
+"###
     )
 }
 
@@ -1536,7 +2174,9 @@ pub async fn dispatch_kaggle_align(
     }
 
     let _slug_suffix = sanitize_slug(&req.job_id);
-    let new_title = format!("Whisper Align {}", sanitize_title(&req.title));
+    let jh = short_job_hash(&req.title);
+    let new_title: String = format!("RFX A{} Align {}", &jh[..6], sanitize_title(&req.title))
+        .chars().take(48).collect();
     let derived_slug = sanitize_slug(&new_title);
     let kernel_slug = derived_slug.clone();
     let kernel_id = format!("{}/{}", creds.username, kernel_slug);
@@ -1588,14 +2228,15 @@ pub async fn dispatch_kaggle_align(
             if let Some(r) = body.get("ref").and_then(|v| v.as_str()) {
                 if !r.trim().is_empty() {
                     final_ref = r.trim().to_string();
-                    if let Some((_, s)) = r.split_once('/') {
-                        final_slug = s.to_string();
-                    }
+                    let (_, clean_slug) = parse_kaggle_user_and_slug(r, &creds.username);
+                    final_slug = clean_slug;
                 }
             }
             if let Some(u) = body.get("url").and_then(|v| v.as_str()) {
                 if !u.trim().is_empty() {
-                    final_url = u.to_string();
+                    final_url = u.trim().to_string();
+                    let (_, clean_slug) = parse_kaggle_user_and_slug(u, &creds.username);
+                    final_slug = clean_slug;
                 }
             }
         }
@@ -1849,7 +2490,9 @@ pub async fn dispatch_kaggle_rd_seed(
     let rclone_conf = resolve_rclone_config_content(&app, req.rclone_config_snippet.as_deref())?;
 
     let slug_suffix = sanitize_slug(&req.job_id);
-    let new_title = format!("Seed RD {}", sanitize_title(&req.title));
+    let jh = short_job_hash(&req.title);
+    let new_title: String = format!("RFX S{} Seed {}", &jh[..6], sanitize_title(&req.title))
+        .chars().take(48).collect();
     let derived_slug = sanitize_slug(&new_title);
     let kernel_slug = if derived_slug.is_empty() { format!("seed-rd-{}", slug_suffix) } else { derived_slug };
     let kernel_id = format!("{}/{}", creds.username, kernel_slug);
@@ -1901,14 +2544,15 @@ pub async fn dispatch_kaggle_rd_seed(
             if let Some(r) = body.get("ref").and_then(|v| v.as_str()) {
                 if !r.trim().is_empty() {
                     final_ref = r.trim().to_string();
-                    if let Some((_, s)) = r.split_once('/') {
-                        final_slug = s.to_string();
-                    }
+                    let (_, clean_slug) = parse_kaggle_user_and_slug(r, &creds.username);
+                    final_slug = clean_slug;
                 }
             }
             if let Some(u) = body.get("url").and_then(|v| v.as_str()) {
                 if !u.trim().is_empty() {
-                    final_url = u.to_string();
+                    final_url = u.trim().to_string();
+                    let (_, clean_slug) = parse_kaggle_user_and_slug(u, &creds.username);
+                    final_slug = clean_slug;
                 }
             }
         }
