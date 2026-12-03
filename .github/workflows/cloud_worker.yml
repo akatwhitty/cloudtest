@@ -1,10 +1,11 @@
+# rcloneflix-managed-workflow
 name: Cloud Worker (RcloneFlix Offload & Transcoder)
 
 on:
   workflow_dispatch:
     inputs:
       job_type:
-        description: 'Job Type (rclone_transfer, video_transcode, whisper_align, dropmb_offload, rd_torrent_seed)'
+        description: 'Job Type (rclone_transfer, video_transcode, whisper_align, dropmb_offload, rd_torrent_seed, skip_fingerprint)'
         required: true
         default: 'rclone_transfer'
       payload:
@@ -28,7 +29,7 @@ jobs:
       - name: Install Dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y ffmpeg aria2 mktorrent curl ca-certificates
+          sudo apt-get install -y ffmpeg libchromaprint-tools aria2 mktorrent curl ca-certificates
           curl https://rclone.org/install.sh | sudo bash
           pip install --no-cache-dir requests urllib3
 
@@ -60,6 +61,11 @@ jobs:
 
           print(f"Payload keys: {list(payload.keys())}")
 
+          # Hide Plex access tokens from all later log output, including tracebacks.
+          import re as _re
+          for _token in set(_re.findall(r"X-Plex-Token=([^&\s\"']+)", json.dumps(payload))):
+              print(f"::add-mask::{_token}", flush=True)
+
           # Set up rclone config snippet if provided
           rclone_snippet = payload.get("rclone_config_snippet")
           if rclone_snippet:
@@ -68,12 +74,12 @@ jobs:
                   f.write(rclone_snippet)
               print("Installed ephemeral rclone config snippet.")
 
-          def download_url_to_stage(url, dest_folder):
+          def download_url_to_stage(url, dest_folder, dest_filename=None):
               os.makedirs(dest_folder, exist_ok=True)
               parsed_u = urlparse(url)
               origin_ref = f"{parsed_u.scheme}://{parsed_u.netloc}/" if parsed_u.scheme and parsed_u.netloc else url
               ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-              fn = os.path.basename(unquote(parsed_u.path))
+              fn = os.path.basename(dest_filename.strip()) if dest_filename and dest_filename.strip() else os.path.basename(unquote(parsed_u.path))
               if not fn or len(fn) < 3 or "." not in fn:
                   fn = f"cloud_transfer_{int(time.time())}.mp4"
               dest_path = os.path.join(dest_folder, fn)
@@ -84,6 +90,76 @@ jobs:
                   "-o", dest_path, url
               ], check=True)
               return dest_path
+
+          async def connect_telethon_bot_async(session_prefix, api_id, api_hash, bot_token):
+              from telethon import TelegramClient
+              api_pairs = []
+              if api_id and str(api_id).strip().isdigit() and api_hash and len(str(api_hash).strip()) > 5:
+                  api_pairs.append((int(str(api_id).strip()), str(api_hash).strip()))
+              if not api_pairs or api_pairs[0][0] != 2040:
+                  api_pairs.append((2040, "b18441a1ff607e10a989891a5462e627"))
+              dc_candidates = [
+                  (1, "149.154.175.53", 443),
+                  (2, "149.154.167.51", 443),
+                  (4, "149.154.167.91", 443),
+                  (5, "91.108.56.130", 443),
+              ]
+              last_err = None
+              for pair_idx, (cur_id, cur_hash) in enumerate(api_pairs):
+                  for dc_id, dc_ip, dc_port in dc_candidates:
+                      sess_file = f"{session_prefix}_{pair_idx}_dc{dc_id}"
+                      for sfx in ("", ".session"):
+                          try:
+                              os.remove(sess_file + sfx)
+                          except Exception:
+                              pass
+                      try:
+                          print(f"⚙️ Connecting to Telegram MTProto (DC {dc_id} {dc_ip}:{dc_port}, api_id={cur_id})...")
+                          c = TelegramClient(sess_file, cur_id, cur_hash, request_retries=3, connection_retries=3, retry_delay=2)
+                          c.session.set_dc(dc_id, dc_ip, dc_port)
+                          await c.start(bot_token=bot_token)
+                          print(f"✅ Telethon MTProto authenticated on DC {dc_id}!")
+                          return c
+                      except Exception as dc_err:
+                          last_err = dc_err
+                          print(f"⚠️ MTProto auth attempt on DC {dc_id} failed: {dc_err}")
+                          try:
+                              await c.disconnect()
+                          except Exception:
+                              pass
+                          await asyncio.sleep(2)
+              raise RuntimeError(f"All Telegram MTProto DC sign-in attempts failed. Last error: {last_err}")
+
+          def stage_from_telegram_mtproto(tg_items, stage_dir, api_id, api_hash, bot_token, default_chat):
+              if not bot_token:
+                  raise RuntimeError("Telegram Bot Token is required to download from telegram-drive:")
+              subprocess.run([sys.executable, "-m", "pip", "install", "-q", "telethon", "cryptg"], check=True)
+              import asyncio
+
+              async def _dl():
+                  client = await connect_telethon_bot_async("/tmp/rflix_tg_src", api_id, api_hash, bot_token)
+                  staged = []
+                  for item in tg_items:
+                      msg_id, chat_id, rel_path = int(item[0]), str(item[1] or default_chat), str(item[2])
+                      entity = int(chat_id) if chat_id.lstrip("-").isdigit() else chat_id
+                      msg = await client.get_messages(entity, ids=msg_id)
+                      if not msg or not getattr(msg, "media", None):
+                          raise RuntimeError(
+                              f"Telegram bot could not fetch message {msg_id} in chat {chat_id}. Ensure your bot is a member/admin of that channel."
+                          )
+                      safe_rel = os.path.normpath(rel_path).lstrip("/\\")
+                      if safe_rel.startswith(".."):
+                          safe_rel = os.path.basename(safe_rel)
+                      dest_fp = os.path.join(stage_dir, safe_rel)
+                      os.makedirs(os.path.dirname(dest_fp), exist_ok=True)
+                      print(f"📥 [Telegram MTProto] Downloading msg {msg_id} -> {dest_fp}...")
+                      await client.download_media(msg, file=dest_fp)
+                      if os.path.exists(dest_fp) and os.path.getsize(dest_fp) > 0:
+                          staged.append(dest_fp)
+                  await client.disconnect()
+                  return staged
+
+              return asyncio.run(_dl())
 
           def escape_rclone_glob(s):
               out = []
@@ -170,6 +246,7 @@ jobs:
               is_dest_telegram = dest.lower().startswith("telegram:")
               is_dest_streamtape = dest.lower().startswith("streamtape:")
               is_source_url = source.lower().startswith("http://") or source.lower().startswith("https://")
+              is_source_telegram = source.lower().startswith(("telegram:", "telegram-drive:", "tg-native:"))
               batch_items = payload.get("batch_items") if isinstance(payload.get("batch_items"), list) else []
 
               if is_dest_telegram:
@@ -189,7 +266,7 @@ jobs:
 
                   partial_stage_err = False
                   if is_source_url:
-                      download_url_to_stage(source, stage_dir)
+                      download_url_to_stage(source, stage_dir, (payload.get("dest_filename") or "").strip() or None)
                   else:
                       stage_cmd = ["rclone", "copy", source, stage_dir, "-v", "--stats", "10s", "--retries", "5", "--retries-sleep", "5s"]
                       apply_batch_filter(stage_cmd, batch_items, source)
@@ -211,92 +288,79 @@ jobs:
                       sys.exit(1)
 
                   print(f"Staged {len(staged_files)} file(s) for Telegram upload.")
-                  use_mtproto = bool(tg_api_id and tg_api_hash and tg_token)
+                  uploaded_rel_paths = []
+                  failed_files = []
+                  use_mtproto = bool(tg_token)
                   if use_mtproto:
                       print("🚀 Installing Telethon + Cryptg for 2 GB MTProto upload...")
                       subprocess.run([sys.executable, "-m", "pip", "install", "-q", "telethon", "cryptg"], check=True)
-                      from telethon import TelegramClient
                       from telethon.tl.types import DocumentAttributeFilename
 
                       async def run_mtproto_uploads():
-                          client = TelegramClient("/tmp/rflix_gha_tg", int(tg_api_id), tg_api_hash)
-                          await client.start(bot_token=tg_token)
+                          client = await connect_telethon_bot_async("/tmp/rflix_gha_tg", tg_api_id, tg_api_hash, tg_token)
                           target_entity = int(target_chat) if target_chat.lstrip("-").isdigit() else target_chat
                           for idx, fp in enumerate(staged_files, 1):
                               fname = os.path.basename(fp)
+                              rel_from_stage = os.path.relpath(fp, stage_dir).replace("\\", "/")
                               fsize = os.path.getsize(fp)
                               if fsize > 2000 * 1024 * 1024:
                                   print(f"⚠️ Skipping {fname} ({fsize} B): exceeds 2 GB Telegram limit.")
+                                  failed_files.append(fname)
                                   continue
                               print(f"[{idx}/{len(staged_files)}] Uploading {fname} ({fsize / (1024*1024):.2f} MB) via MTProto...")
-                              sent_msg = await client.send_file(
-                                  target_entity,
-                                  fp,
-                                  caption=f"📦 {fname}",
-                                  workers=4,
-                                  **tg_send_kwargs(fp, fname)
-                              )
-                              msg_id = getattr(sent_msg, "id", 0)
-                              folder = dest.split(":", 1)[1].strip("/").split("/")[0] if ":" in dest else ""
-                              if not folder:
-                                  folder = "TV Shows - TD" if "s0" in fname.lower() or "season" in fname.lower() else "Movies TD"
-                              rel_path = f"{folder}/{fname}" if folder else fname
-                              entry_data = {
-                                  "msgId": msg_id,
-                                  "chatId": str(target_chat),
-                                  "name": fname,
-                                  "size": fsize,
-                                  "folder": folder,
-                                  "remote": "telegram-drive",
-                                  "remotePath": f"telegram-drive:{rel_path}",
-                                  "path": "/" + rel_path,
-                                  "mtime": int(time.time())
-                              }
-                              print(f"RCLONEFLIX_TG_OFFLOAD_RESULT:{json.dumps(entry_data)}")
-                              os.remove(fp)
+                              try:
+                                  sent_msg = await client.send_file(
+                                      target_entity,
+                                      fp,
+                                      caption=f"📦 {fname}",
+                                      workers=4,
+                                      **tg_send_kwargs(fp, fname)
+                                  )
+                                  msg_id = getattr(sent_msg, "id", 0)
+                                  folder = dest.split(":", 1)[1].strip("/").split("/")[0] if ":" in dest else ""
+                                  if not folder:
+                                      folder = "TV Shows - TD" if "s0" in fname.lower() or "season" in fname.lower() else "Movies TD"
+                                  rel_path = f"{folder}/{fname}" if folder else fname
+                                  entry_data = {
+                                      "msgId": msg_id,
+                                      "chatId": str(target_chat),
+                                      "name": fname,
+                                      "size": fsize,
+                                      "folder": folder,
+                                      "remote": "telegram-drive",
+                                      "remotePath": f"telegram-drive:{rel_path}",
+                                      "path": "/" + rel_path,
+                                      "mtime": int(time.time())
+                                  }
+                                  print(f"RCLONEFLIX_TG_OFFLOAD_RESULT:{json.dumps(entry_data)}")
+                                  uploaded_rel_paths.append(rel_from_stage)
+                                  os.remove(fp)
+                              except Exception as up_err:
+                                  print(f"❌ Failed uploading {fname}: {up_err}")
+                                  failed_files.append(fname)
                           await client.disconnect()
 
                       asyncio.run(run_mtproto_uploads())
                   else:
-                      for idx, fp in enumerate(staged_files, 1):
-                          fname = os.path.basename(fp)
-                          fsize = os.path.getsize(fp)
-                          if fsize > 50 * 1024 * 1024:
-                              print(f"⚠️ Skipping {fname} ({fsize / (1024*1024):.1f} MB): exceeds 50MB Bot API limit. Please supply api_id/api_hash for MTProto upload.")
-                              continue
-                          print(f"[{idx}/{len(staged_files)}] Uploading {fname} via Bot HTTP API...")
-                          with open(fp, "rb") as fobj:
-                              r = requests.post(
-                                  f"https://api.telegram.org/bot{tg_token}/sendDocument",
-                                  data={"chat_id": target_chat, "caption": f"📦 {fname}"},
-                                  files={"document": (fname, fobj)},
-                                  timeout=900
-                              )
-                          if not r.ok:
-                              raise RuntimeError(f"Telegram Bot API error ({r.status_code}): {r.text}")
-                          resp_json = r.json()
-                          msg_id = (resp_json.get("result") or {}).get("message_id", 0)
-                          folder = dest.split(":", 1)[1].strip("/").split("/")[0] if ":" in dest else ""
-                          if not folder:
-                              folder = "TV Shows - TD" if "s0" in fname.lower() or "season" in fname.lower() else "Movies TD"
-                          rel_path = f"{folder}/{fname}" if folder else fname
-                          entry_data = {
-                              "msgId": msg_id,
-                              "chatId": str(target_chat),
-                              "name": fname,
-                              "size": fsize,
-                              "folder": folder,
-                              "remote": "telegram-drive",
-                              "remotePath": f"telegram-drive:{rel_path}",
-                              "path": "/" + rel_path,
-                              "mtime": int(time.time())
-                          }
-                          print(f"RCLONEFLIX_TG_OFFLOAD_RESULT:{json.dumps(entry_data)}")
-                          os.remove(fp)
+                      raise RuntimeError("Telegram Bot Token is required for Telegram offload.")
 
                   shutil.rmtree(stage_dir, ignore_errors=True)
-                  if partial_stage_err:
-                      print("⚠️ Telegram offload uploaded all staged files, but rclone staging reported partial errors (see above).")
+                  if op == "move" and not is_source_url and not payload.get("dry_run"):
+                      if len(uploaded_rel_paths) == 0:
+                          print(f"⚠️ Safeguard: 0 files uploaded to Telegram. Preserving all source files in '{source}'!")
+                      else:
+                          print(f"🗑️ Move operation requested: removing {len(uploaded_rel_paths)} verified uploaded file(s) from '{source}'...")
+                          if len(staged_files) == 1 and not batch_items and len(failed_files) == 0 and (source.rstrip("/").endswith("/" + uploaded_rel_paths[0]) or source.endswith(":" + uploaded_rel_paths[0])):
+                              subprocess.run(["rclone", "deletefile", source, "-v"], check=False)
+                          else:
+                              uploaded_list_file = "/tmp/rflix_gha_uploaded_tg.txt"
+                              with open(uploaded_list_file, "w", encoding="utf-8") as uf:
+                                  for rel_p in uploaded_rel_paths:
+                                      uf.write(rel_p + "\n")
+                              subprocess.run(["rclone", "delete", source, "--files-from-raw", uploaded_list_file, "-v"], check=False)
+
+                  if partial_stage_err or len(failed_files) > 0 or len(uploaded_rel_paths) == 0:
+                      print(f"❌ Telegram offload finished with errors ({len(failed_files)} failed uploads, partial_stage_err={partial_stage_err}).")
                       sys.exit(1)
                   print("✅ Telegram Cloud Offload completed successfully!")
 
@@ -308,7 +372,9 @@ jobs:
                   stage_dir = "/tmp/stage_streamtape_transfers"
                   os.makedirs(stage_dir, exist_ok=True)
                   if is_source_url:
-                      download_url_to_stage(source, stage_dir)
+                      download_url_to_stage(source, stage_dir, (payload.get("dest_filename") or "").strip() or None)
+                  elif is_source_telegram:
+                      stage_from_telegram_mtproto(payload.get("telegram_source_items") or [], stage_dir, tg_api_id, tg_api_hash, tg_token, tg_chat_id)
                   else:
                       stage_cmd = ["rclone", "copy", source, stage_dir, "-v", "--stats", "10s"]
                       apply_batch_filter(stage_cmd, batch_items, source)
@@ -341,9 +407,21 @@ jobs:
 
               elif is_source_url:
                   stage_dir = "/tmp/stage_url_transfers"
-                  local_fp = download_url_to_stage(source, stage_dir)
+                  local_fp = download_url_to_stage(source, stage_dir, (payload.get("dest_filename") or "").strip() or None)
                   cmd = ["rclone", "copy", local_fp, dest, "-v", "--stats", "10s"]
                   print(f"Uploading staged Web URL file to {dest}: {' '.join(cmd)}")
+                  subprocess.run(cmd, check=True)
+                  shutil.rmtree(stage_dir, ignore_errors=True)
+
+              elif is_source_telegram:
+                  stage_dir = "/tmp/stage_tg_src"
+                  os.makedirs(stage_dir, exist_ok=True)
+                  staged = stage_from_telegram_mtproto(payload.get("telegram_source_items") or [], stage_dir, tg_api_id, tg_api_hash, tg_token, tg_chat_id)
+                  if not staged:
+                      print("❌ Cloud Transfer Failed: 0 files were staged from Telegram source!")
+                      sys.exit(1)
+                  cmd = ["rclone", "copy", stage_dir, dest, "-v", "--stats", "10s"]
+                  print(f"Uploading staged Telegram files to {dest}: {' '.join(cmd)}")
                   subprocess.run(cmd, check=True)
                   shutil.rmtree(stage_dir, ignore_errors=True)
 
@@ -566,17 +644,26 @@ jobs:
                       else:
                           expanded_items.append(raw_item)
 
+              manifest = payload.get("batch_manifest") or []
+              if manifest:
+                  # Explicit links: no folder expansion, order matches the manifest.
+                  expanded_items = [str(m["source"]).strip() for m in manifest]
+
               is_batch = len(expanded_items) > 1
-              for idx, item_src in enumerate(expanded_items, 1):
+              def process_item(idx, item_src):
                   item_src = item_src.strip()
                   if not item_src:
-                      continue
-                  safe_dest = resolve_safe_dest(raw_dest, item_src)
+                      return
+                  entry = manifest[idx - 1] if manifest else None
+                  safe_dest = resolve_safe_dest(str(entry["dest_remote_folder"]).strip() if entry else raw_dest, item_src)
                   base_name = os.path.basename(item_src.rstrip("/").split("?")[0])
                   stem, ext = os.path.splitext(base_name)
                   out_name = out_name_override if (out_name_override and not is_batch) else f"{stem}_AV1.mp4"
                   if not out_name.lower().endswith(".mp4"):
                       out_name = f"{out_name}_AV1.mp4"
+                  if entry:
+                      out_name = os.path.basename(str(entry["output_filename"]))
+                      ext = ext if ext.lower() in VIDEO_EXTS else ".mp4"
                   local_src = f"/tmp/work/input_{idx}{ext or '.mp4'}"
                   out_name = out_name.replace(":", " -").replace("  ", " ")[:180]
                   local_out = f"/tmp/work/out_{idx}.mp4"
@@ -616,8 +703,7 @@ jobs:
                           from telethon.tl.types import DocumentAttributeFilename
 
                           async def upload_tg_file():
-                              client = TelegramClient("/tmp/rflix_gha_tg_transcode", int(tg_api_id), tg_api_hash)
-                              await client.start(bot_token=tg_token)
+                              client = await connect_telethon_bot_async("/tmp/rflix_gha_tg_transcode", tg_api_id, tg_api_hash, tg_token)
                               target_entity = int(target_chat) if target_chat.lstrip("-").isdigit() else target_chat
                               sent_msg = await client.send_file(
                                   target_entity,
@@ -727,6 +813,22 @@ jobs:
                           subprocess.run(["rclone", "deletefile", item_src, "-v"], check=True)
                       else:
                           print(f"Safeguard: Could not verify {dest_target} on remote; keeping source file {item_src}")
+
+              failed = []
+              for idx, item_src in enumerate(expanded_items, 1):
+                  try:
+                      process_item(idx, item_src)
+                  except Exception as item_err:
+                      # Single jobs keep failing exactly as before; manifests carry on.
+                      if not manifest:
+                          raise
+                      print(f"❌ Item {idx} failed: {type(item_err).__name__}")
+                      failed.append(idx)
+                      for leftover in (f"/tmp/work/out_{idx}.mp4",):
+                          if os.path.exists(leftover):
+                              os.remove(leftover)
+              if failed:
+                  sys.exit(f"{len(failed)} of {len(expanded_items)} items failed: {failed}")
 
           elif job_type == "whisper_align":
               print("Executing Whisper audio-text alignment pipeline...")
@@ -1133,6 +1235,54 @@ jobs:
               shutil.rmtree("/tmp/rd_work", ignore_errors=True)
               print("✅ Real-Debrid seeding pipeline finished successfully!")
 
+
+          elif job_type == "skip_fingerprint":
+              import posixpath
+              def fingerprint(url, start, length):
+                  base = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", f"{start:.2f}", "-t", f"{length:.2f}", "-i", url,
+                          "-map", "0:a:0", "-vn", "-ac", "1", "-ar", "11025"]
+                  direct = subprocess.run(base + ["-f", "chromaprint", "-fp_format", "raw", "-"], capture_output=True, timeout=1200)
+                  if direct.returncode == 0 and direct.stdout:
+                      out = direct.stdout
+                      return [int.from_bytes(out[i:i + 4], "little") for i in range(0, len(out) - 3, 4)]
+                  wav = "/tmp/skip/window.wav"
+                  subprocess.run(base + [wav], check=True, timeout=1200)
+                  try:
+                      res = subprocess.run(["fpcalc", "-raw", "-json", "-length", str(int(length) + 1), wav],
+                                           capture_output=True, text=True, check=True, timeout=600)
+                      return json.loads(res.stdout)["fingerprint"]
+                  finally:
+                      if os.path.exists(wav):
+                          os.remove(wav)
+
+              results = []
+              os.makedirs("/tmp/skip", exist_ok=True)
+              for n, src in enumerate(payload.get("sources") or []):
+                  path = str(src["path"])
+                  local = f"/tmp/skip/ep{n}{posixpath.splitext(path)[1][:6]}"
+                  try:
+                      subprocess.run(["rclone", "copyto", path, local], check=True)
+                      info = json.loads(subprocess.run(["ffprobe", "-v", "error", "-print_format", "json", "-show_format", "-show_chapters", local],
+                                                       capture_output=True, text=True, check=True).stdout)
+                      duration = float(info["format"]["duration"])
+                      chapters = [{"start": float(c["start_time"]), "end": float(c["end_time"]), "title": (c.get("tags") or {}).get("title", "")}
+                                  for c in info.get("chapters", [])]
+                      intro_len = min(420.0, duration * 0.4)
+                      outro_len = min(300.0, duration * 0.3)
+                      results.append({"id": src["id"], "durationSec": duration, "chapters": chapters,
+                                      "intro": {"offset": 0, "items": fingerprint(local, 0.0, intro_len)},
+                                      "outro": {"offset": duration - outro_len, "items": fingerprint(local, duration - outro_len, outro_len)}})
+                      print(f"Fingerprinted episode {n + 1}")
+                  except Exception as err:
+                      print(f"Episode {n + 1} failed: {type(err).__name__}")
+                  finally:
+                      if os.path.exists(local):
+                          os.remove(local)
+              if not results:
+                  sys.exit("No episode could be fingerprinted")
+              with open("/tmp/skip/result.json", "w") as fh:
+                  json.dump({"items": results}, fh)
+              subprocess.run(["rclone", "copyto", "/tmp/skip/result.json", str(payload["output"])], check=True)
           else:
               print(f"Unknown job type: {job_type}. Finished successfully.")
 
